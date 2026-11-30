@@ -205,6 +205,8 @@ with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     * ⚙️ **[Screener V2.0](/1_Screener_V2)**
     * 📐 **[Fibonacci Watchlist](/2_Fibonacci_Watchlist)**
     * 🔮 **[Money Zone Watchlist (Current)](/3_Money_Zone_Watchlist)**
+    * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
+    * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
     """)
 
 # Stock Universe Presets

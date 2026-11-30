@@ -38,6 +38,10 @@ from screener_v2_engine import (
     fetch_intraday_data_v2
 )
 import swing_optimization_filters
+from fib_confluence_winrate import (
+    enrich_category_dataframe_with_winrate,
+    BENCHMARK_STATS
+)
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
 # ----------------- Streamlit Page Configuration -----------------
@@ -198,6 +202,8 @@ with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     * ⚙️ **[Screener V2.0](/1_Screener_V2)**
     * 📐 **[Fibonacci Watchlist (Current)](/2_Fibonacci_Watchlist)**
     * 🔮 **[Money Zone Watchlist](/3_Money_Zone_Watchlist)**
+    * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
+    * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
     """)
 
 # Stock Universe Presets
@@ -342,18 +348,24 @@ categories_data[2] = {
     }
 }
 
+# Cached intraday data for confluence winrate calculations
+cached_intra = get_intraday_data_cached(selected_symbols, timeframe)
+
 # 3. Volume Profile + Golden Pocket Confluence
 mask_3 = raw_df.get("Vol_Fib_Confluence_Flag", False) == True
 df_cat3 = raw_df[mask_3].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat3, cat3_stats = enrich_category_dataframe_with_winrate(df_cat3, category_num=3, hourly_cache=cached_intra)
 categories_data[3] = {
     "num": 3,
     "icon": "📊",
     "name": "Volume Profile + Golden Pocket Confluence",
     "group": "Part I: Advanced Fibonacci",
-    "desc": "Flags 0.618 Golden Pocket alignment with Volume Profile Point of Control (POC) or Top 3 High Volume Nodes (HVNs) within ±0.5%.",
+    "desc": "Flags 0.618 Golden Pocket alignment with Volume Profile Point of Control (POC) or Top 3 High Volume Nodes (HVNs) within ±0.5%. Includes Option A Target 1 Hit Rate % and Avg R:R backtest metrics.",
     "df": df_cat3,
+    "winrate_stats": cat3_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Fib_0618_1H", "Confluence_Node_Type", "Confluence_Node_Price", "PD_POC",
+        "Symbol", "LTP", "Chg%", "Target 1 Hit Rate %", "Avg R:R", "Historical Setups", "Expected Value (EV)",
+        "Fib_0618_1H", "Confluence_Node_Type", "Confluence_Node_Price", "PD_POC",
         "Spot_Close", "Fut_Close"
     ],
     "fmt": {
@@ -385,15 +397,18 @@ categories_data[4] = {
 # 5. Golden Pivot Confluence (Fib + S1/S2/R1/R2 + Value Area)
 mask_5 = (raw_df.get("Is_Golden_Pivot_Bullish", False) == True) | (raw_df.get("Is_Golden_Pivot_Bearish", False) == True)
 df_cat5 = raw_df[mask_5].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat5, cat5_stats = enrich_category_dataframe_with_winrate(df_cat5, category_num=5, hourly_cache=cached_intra)
 categories_data[5] = {
     "num": 5,
     "icon": "⭐",
     "name": "The 'Golden Pivot' Confluence (Fib + Pivots + Value Area)",
     "group": "Part II: High Beta Confluences",
-    "desc": "High-probability reversal setup where 1H Fib 0.618/0.500 aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC).",
+    "desc": "High-probability reversal setup where 1H Fib 0.618/0.500 aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC). Includes Option A Target 1 Hit Rate % and Avg R:R backtest metrics.",
     "df": df_cat5,
+    "winrate_stats": cat5_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish",
+        "Symbol", "LTP", "Chg%", "Target 1 Hit Rate %", "Avg R:R", "Historical Setups", "Expected Value (EV)",
+        "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish",
         "PD_VAL", "PD_VAH", "Spot_Close"
     ],
     "fmt": {
@@ -692,6 +707,27 @@ for cat_num in categories_to_display:
         f"📋 View Stock List for Category {c_info['num']} ({stock_count} Stocks)",
         expanded=(expand_all and stock_count > 0)
     ):
+        if "winrate_stats" in c_info:
+            ws = c_info["winrate_stats"]
+            st.markdown(f"""
+            <div style="background: linear-gradient(135deg, rgba(38, 166, 154, 0.12) 0%, rgba(41, 98, 255, 0.10) 100%); border: 1px solid #2962FF; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                    <div>
+                        <span style="font-size: 0.72rem; color: #848E9C; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Option A Backtest Edge (Target 1 Hit Rate & Realized R:R)</span>
+                        <div style="font-size: 0.98rem; font-weight: 700; color: #EAECEF; margin-top: 2px;">
+                            🎯 Target 1 Hit Rate: <span style="color: #10B981;">{ws['win_rate_pct']:.1f}%</span> &nbsp;|&nbsp; 
+                            ⚖️ Avg R:R: <span style="color: #64B5F6;">{ws['avg_rr']:.2f}x</span> &nbsp;|&nbsp;
+                            📈 Expectancy: <span style="color: #F59E0B;">+{ws['expectancy_r']:.2f}R</span> &nbsp;|&nbsp;
+                            📦 Sample Setups: <span style="color: #94A3B8;">{ws['sample_size']}</span>
+                        </div>
+                    </div>
+                    <div style="font-size: 0.75rem; background: rgba(59, 130, 246, 0.2); padding: 3px 8px; border-radius: 4px; border: 1px solid #3B82F6; color: #93C5FD; font-weight: 600;">
+                        Option A Verified
+                    </div>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
         if df_cat.empty:
             st.info(f"⚪ No F&O stocks currently qualify under **Category {c_info['num']}: {c_info['name']}** in the active session.")
         else:
