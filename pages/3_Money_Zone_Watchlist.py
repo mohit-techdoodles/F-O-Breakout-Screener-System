@@ -44,6 +44,7 @@ from screener_v2_engine import (
 )
 import swing_optimization_filters
 import monday_r1_rejection_scanner
+import monday_s1_bounce_scanner
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
 # ----------------- Streamlit Page Configuration -----------------
@@ -659,6 +660,47 @@ categories_data[16] = {
     }
 }
 
+# 17. Monday Weekly S1 1st-Hour Support Bounce & Confluences
+ms1_records = []
+for sym in selected_symbols:
+    df_d = d_1y_dict.get(sym)
+    if df_d is not None and isinstance(df_d, pd.DataFrame) and len(df_d) >= 200:
+        df_1h = st.session_state.get("hourly_cache_v2", {}).get(sym)
+        if df_1h is not None and isinstance(df_1h, pd.DataFrame) and not df_1h.empty:
+            res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h)
+            if res is not None:
+                ms1_records.append({
+                    "Symbol": res["symbol"],
+                    "LTP": res["1h_close"],
+                    "Weekly_S1": res["weekly_s1"],
+                    "1H_Low": res["1h_low"],
+                    "Entry_Trigger": res["entry_trigger_above"],
+                    "Stop_Loss": res["stop_loss_below"],
+                    "Risk_%": res["risk_pct"],
+                    "Confluences": res["confluence_count"],
+                    "Overlapping_Levels": res["confluences_str"],
+                    "Pattern": res["pattern_tag"]
+                })
+df_cat17 = pd.DataFrame(ms1_records) if ms1_records else pd.DataFrame(columns=[
+    "Symbol", "LTP", "Weekly_S1", "1H_Low", "Entry_Trigger", "Stop_Loss", "Risk_%", "Confluences", "Overlapping_Levels", "Pattern"
+])
+categories_data[17] = {
+    "num": 17,
+    "icon": "🟢",
+    "name": "Setup 6: Monday Weekly S1 1st-Hour Support Bounce & Confluence",
+    "group": "Part II: Weekly Pivot & Money Zone Matrix",
+    "desc": "Intraday Multi-Timeframe Scanner: Detects Monday opening-hour (09:15-10:15 AM) bullish bounces at Weekly S1 clustering with secondary support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, 100/200 EMAs) within <= 0.75%. Long trigger above 1H High, Stop-loss below 1H Low.",
+    "df": df_cat17,
+    "display_cols": [
+        "Symbol", "LTP", "Weekly_S1", "1H_Low", "Entry_Trigger", "Stop_Loss", "Risk_%",
+        "Confluences", "Overlapping_Levels", "Pattern"
+    ],
+    "fmt": {
+        "LTP": "₹{:.2f}", "Weekly_S1": "₹{:.2f}", "1H_Low": "₹{:.2f}",
+        "Entry_Trigger": "₹{:.2f}", "Stop_Loss": "₹{:.2f}", "Risk_%": "{:.2f}%"
+    }
+}
+
 
 # =====================================================================
 # MAIN PAGE HEADER & CONTROLS
@@ -692,7 +734,7 @@ if search_sym:
             matched_cats.append((k, v["name"], v["group"]))
     
     if matched_cats:
-        st.success(f"✅ **{search_sym}** qualifies in **{len(matched_cats)} of 15** Money Zone categories:")
+        st.success(f"✅ **{search_sym}** qualifies in **{len(matched_cats)} of {len(categories_data)}** Money Zone categories:")
         cols_qual = st.columns(min(len(matched_cats), 4))
         for idx, (c_num, c_name, c_grp) in enumerate(matched_cats):
             with cols_qual[idx % len(cols_qual)]:
@@ -703,20 +745,23 @@ if search_sym:
                 </div>
                 """, unsafe_allow_html=True)
     else:
-        st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the 15 Money Zone setup criteria today.")
+        st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the {len(categories_data)} Money Zone setup criteria today.")
 
 
 # =====================================================================
 # TOP KPI RIBBON (ALL CATEGORY COUNTS AT A GLANCE)
 # =====================================================================
 st.markdown("### 📊 Live Category Summary Ribbon")
-kpi_row1 = st.columns(8)
-kpi_row2 = st.columns(7)
+all_cat_nums = list(categories_data.keys())
+half = (len(all_cat_nums) + 1) // 2
+row1_cats = all_cat_nums[:half]
+row2_cats = all_cat_nums[half:]
 
-for i in range(1, 9):
+kpi_row1 = st.columns(len(row1_cats))
+for idx, i in enumerate(row1_cats):
     c_info = categories_data[i]
     count = len(c_info["df"])
-    with kpi_row1[i - 1]:
+    with kpi_row1[idx]:
         st.markdown(f"""
         <div class="metric-card">
             <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
@@ -725,10 +770,11 @@ for i in range(1, 9):
         </div>
         """, unsafe_allow_html=True)
 
-for i in range(9, 16):
+kpi_row2 = st.columns(len(row2_cats))
+for idx, i in enumerate(row2_cats):
     c_info = categories_data[i]
     count = len(c_info["df"])
-    with kpi_row2[i - 9]:
+    with kpi_row2[idx]:
         st.markdown(f"""
         <div class="metric-card">
             <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>

@@ -23,6 +23,8 @@ import head_and_shoulders_scanner
 import rs_calculator
 import ema_fib_confluence_scanner
 import monday_r1_rejection_scanner
+import monday_s1_bounce_scanner
+import monday_1h_red_followthrough_backtest
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -33,6 +35,8 @@ importlib.reload(head_and_shoulders_scanner)
 importlib.reload(rs_calculator)
 importlib.reload(ema_fib_confluence_scanner)
 importlib.reload(monday_r1_rejection_scanner)
+importlib.reload(monday_s1_bounce_scanner)
+importlib.reload(monday_1h_red_followthrough_backtest)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -632,6 +636,86 @@ def get_monday_r1_rejections_cached(
     out_df = out_df.sort_values(by=["Confluence_Count", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
     return out_df
 
+@st.cache_data(ttl=300, show_spinner=False)
+def get_monday_s1_bounces_cached(
+    syms_tuple: tuple,
+    touch_tol: float,
+    confluence_tol: float,
+    open_at_s1_filter: bool
+) -> pd.DataFrame:
+    daily_cache = st.session_state.get("daily_cache_v2", {})
+    hourly_cache = st.session_state.get("hourly_cache_v2", {})
+    cfg = monday_s1_bounce_scanner.CONFIG.copy()
+    cfg["TOUCH_TOL_PCT"] = touch_tol
+    cfg["CONFLUENCE_TOL_PCT"] = confluence_tol
+    cfg["OPEN_AT_S1_FILTER"] = open_at_s1_filter
+
+    records = []
+    for sym in syms_tuple:
+        df_d = daily_cache.get(sym)
+        if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
+            continue
+        
+        # Check hourly cache or fetch 14d 60m data for Monday 1st-hour isolation
+        df_1h = hourly_cache.get(sym)
+        if df_1h is None or not isinstance(df_1h, pd.DataFrame) or df_1h.empty:
+            try:
+                yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
+                df_1h = yf.download(yf_sym, period="14d", interval="60m", auto_adjust=True, progress=False)
+                if "hourly_cache_v2" not in st.session_state:
+                    st.session_state["hourly_cache_v2"] = {}
+                st.session_state["hourly_cache_v2"][sym] = df_1h
+            except Exception:
+                continue
+
+        res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h, cfg)
+        if res is not None:
+            records.append({
+                "Symbol": res["symbol"],
+                "Monday_Date": res["monday_date"],
+                "Weekly_S1": res["weekly_s1"],
+                "1H_Open": res["1h_open"],
+                "1H_High": res["1h_high"],
+                "1H_Low": res["1h_low"],
+                "1H_Close": res["1h_close"],
+                "Entry_Trigger": res["entry_trigger_above"],
+                "Stop_Loss": res["stop_loss_below"],
+                "Risk_Pts": res["risk_points"],
+                "Risk_%": res["risk_pct"],
+                "Confluence_Count": res["confluence_count"],
+                "Confluences": res["confluences_str"],
+                "Pattern": res["pattern_tag"],
+                "Candle_Time": res["candle_time"]
+            })
+
+    if not records:
+        return pd.DataFrame()
+    out_df = pd.DataFrame(records)
+    out_df = out_df.sort_values(by=["Confluence_Count", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
+    return out_df
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_monday_backtest_cached(
+    syms_tuple: tuple,
+    require_r1: bool,
+    r1_tol: float,
+    min_sig: int,
+    enforce_sl: bool
+):
+    daily_cache = st.session_state.get("daily_cache_v2", {})
+    if "backtest_hourly_cache" not in st.session_state:
+        st.session_state["backtest_hourly_cache"] = {}
+    hourly_cache = st.session_state["backtest_hourly_cache"]
+    return monday_1h_red_followthrough_backtest.run_universe_backtest(
+        symbols=list(syms_tuple),
+        hourly_cache=hourly_cache,
+        daily_cache=daily_cache,
+        require_r1_rejection=require_r1,
+        r1_zone_tolerance=r1_tol,
+        min_signals=min_sig,
+        enforce_sl_invalidation=enforce_sl
+    )
+
 # Refresh Buttons
 c_ref1, c_ref2 = st.sidebar.columns([3, 1])
 with c_ref1:
@@ -642,9 +726,13 @@ with c_ref1:
         get_sector_rs_ranking_cached.clear()
         get_ema_fib_confluence_cached.clear()
         get_monday_r1_rejections_cached.clear()
+        get_monday_s1_bounces_cached.clear()
+        get_monday_backtest_cached.clear()
+        st.session_state.pop("backtest_hourly_cache", None)
 with c_ref2:
     if st.button("⚡ Reset", help="Hard reset all caches including 1Y Daily data"):
         st.cache_data.clear()
+        st.session_state.pop("backtest_hourly_cache", None)
 
 # ----------------- Data Ingestion -----------------
 with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Architecture V2.0)..."):
@@ -808,7 +896,7 @@ with sw_col4:
 tab1, tab2, tab3, tab_fib, tab_swing, tab4, tab5 = st.tabs([
     "🎯 Core MTF Breakouts",
     "📊 Volume & F&O Validations",
-    "🔮 Weekly Money Zone & Monday R1 Rejection",
+    "🔮 Weekly Money Zone, Monday R1 & S1",
     "📐 Advanced Fibonacci & Confluence",
     "🚀 High-Conviction Swing (Spec)",
     "📈 Interactive Chart",
@@ -1142,12 +1230,14 @@ with tab2:
 # TAB 3: WEEKLY PIVOT, MONEY ZONE & MONDAY R1 REJECTION SCANNER
 # =====================================================================
 with tab3:
-    st.markdown("#### 3. Weekly Pivot, Money Zone Matrix & Monday R1 Rejection Engine")
-    st.caption("Module: `Weekly_Pivot_Money_Zone` + `Monday_Weekly_R1_Rejection_Scanner` | Forward-looking Friday-for-Monday setups and live Monday opening-hour (09:15-10:15 AM) Weekly R1 institutional resistance rejection scanner.")
+    st.markdown("#### 3. Weekly Pivot, Money Zone Matrix, Monday R1/S1 & 3-Week Follow-Through Backtest")
+    st.caption("Module: `Weekly_Pivot_Money_Zone` + `Monday_Weekly_R1_Rejection_Scanner` + `Monday_Weekly_S1_Bounce_Scanner` + `Monday_1H_FollowThrough_Backtest` | Forward-looking Friday-for-Monday setups, live Monday opening-hour (09:15-10:15 AM) R1/S1 scanners, and 2-year 3-week follow-through backtest leaderboard.")
 
-    mz_sub1, mz_sub2 = st.tabs([
+    mz_sub1, mz_sub2, mz_sub3, mz_sub4 = st.tabs([
         "🔮 Part I: Weekly Pivot & Money Zone Matrix (Forward Watchlist)",
-        "⚡ Part II: Monday Weekly R1 1st-Hour Rejection & Resistance Confluences"
+        "🔴 Part II: Monday Weekly R1 1st-Hour Rejection (Bearish Confluence)",
+        "🟢 Part III: Monday Weekly S1 1st-Hour Support Bounce (Bullish Confluence)",
+        "📊 Part IV: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
     ])
 
     with mz_sub1:
@@ -1352,6 +1442,344 @@ with tab3:
             - **Short Breakdown Entry Trigger:** Below Monday's 1st-hour low ($L$).
             - **Protective Stop Loss:** Above Monday's 1st-hour high ($H$).
             - **Confluence Condition:** $|V - \text{Weekly\_R1}| / \text{Weekly\_R1} \le 0.75\%$. Setups are ranked by `confluence_count` descending so the tightest institutional clusters appear first.
+            """)
+
+    with mz_sub3:
+        st.markdown("##### 🟢 Monday Weekly S1 1st-Hour (09:15–10:15 AM IST) Support Bounce & Confluence Scanner")
+        st.caption("Module: `Monday_S1_Bounce_Scanner` | Combines Weekly S1 with Monday opening-hour candle action. Detects bullish bounces/absorption at S1 and clusters 8 secondary support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, 100/200 EMAs) within a $\\le 0.75\\%$ band.")
+
+        # Controls
+        col_ms1, col_ms2, col_ms3 = st.columns([1, 1, 1])
+        with col_ms1:
+            touch_tol_s1 = st.slider(
+                "Touch Tolerance % (Section 2)",
+                min_value=0.05,
+                max_value=1.00,
+                value=0.20,
+                step=0.05,
+                key="s1_touch_tol_v2",
+                help="Allowable shortfall above Weekly S1 when 1st-hour low reverses just shy of exact touch (default 0.2%)."
+            ) / 100.0
+        with col_ms2:
+            conf_tol_s1 = st.slider(
+                "Confluence Band % (Section 2)",
+                min_value=0.25,
+                max_value=2.00,
+                value=0.75,
+                step=0.05,
+                key="s1_conf_tol_v2",
+                help="Maximum percentage band around Weekly S1 within which secondary supports qualify as a confluence cluster."
+            ) / 100.0
+        with col_ms3:
+            gap_filter_s1 = st.toggle(
+                "Strict Open <= S1 Filter",
+                value=False,
+                key="s1_gap_filter_v2",
+                help="Section 7: Restricts signals strictly to stocks that opened right at or below Weekly S1 (Open <= S1 * 1.005)."
+            )
+
+        # Call cached scanner
+        ms1_df = get_monday_s1_bounces_cached(
+            tuple(selected_symbols),
+            touch_tol_s1,
+            conf_tol_s1,
+            gap_filter_s1
+        )
+
+        # KPI row
+        sk1, sk2, sk3, sk4 = st.columns(4)
+        with sk1:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Total Support Bounce Setups</div>
+                <div class="metric-val" style="color: #00E676;">{len(ms1_df)}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk2:
+            multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Multi-Support Confluence (≥ 2)</div>
+                <div class="metric-val" style="color: #FFD54F;">{multi_conf_s1}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk3:
+            max_conf_s1 = int(ms1_df["Confluence_Count"].max()) if not ms1_df.empty else 0
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Top Support Confluence</div>
+                <div class="metric-val" style="color: #00E5FF;">{max_conf_s1} Levels</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk4:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Execution Run Window</div>
+                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">Mondays ≥ 10:16 AM</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        if not ms1_df.empty:
+            # Search filter
+            search_ms1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday S1 Bounces:", "", key="search_ms1_v2").strip().upper()
+            filtered_ms1 = ms1_df
+            if search_ms1:
+                filtered_ms1 = filtered_ms1[
+                    filtered_ms1["Symbol"].str.contains(search_ms1) |
+                    filtered_ms1["Confluences"].str.upper().str.contains(search_ms1)
+                ]
+
+            h_ms1_tbl = min(500, max(260, 55 + len(filtered_ms1) * 38))
+            st.dataframe(
+                filtered_ms1.style.format({
+                    "Weekly_S1": "₹{:.2f}",
+                    "1H_Open": "₹{:.2f}",
+                    "1H_High": "₹{:.2f}",
+                    "1H_Low": "₹{:.2f}",
+                    "1H_Close": "₹{:.2f}",
+                    "Entry_Trigger": "₹{:.2f}",
+                    "Stop_Loss": "₹{:.2f}",
+                    "Risk_Pts": "₹{:.2f}",
+                    "Risk_%": "{:.2f}%"
+                }),
+                width="stretch",
+                height=h_ms1_tbl,
+                column_config={
+                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
+                    "Monday_Date": st.column_config.TextColumn("Monday Date", width="small"),
+                    "Weekly_S1": st.column_config.TextColumn("Weekly S1", width="small"),
+                    "1H_Close": st.column_config.TextColumn("1H Close", width="small"),
+                    "Entry_Trigger": st.column_config.TextColumn("Entry (> 1H High)", help="Long breakout execution trigger: Buy above Monday's 1st-hour high.", width="small"),
+                    "Stop_Loss": st.column_config.TextColumn("Stop Loss (< 1H Low)", help="Protective invalidation anchor: Stop-loss below Monday's 1st-hour low.", width="small"),
+                    "Risk_%": st.column_config.TextColumn("Risk %", width="small"),
+                    "Confluence_Count": st.column_config.NumberColumn("Confluences", help="Number of secondary support levels within tolerance band.", width="small"),
+                    "Confluences": st.column_config.TextColumn("Overlapping Supports", help="List of overlapping support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, EMA 100/200) ordered closest first.", width="large"),
+                    "Pattern": st.column_config.TextColumn("Bounce Anatomy", width="medium"),
+                    "Candle_Time": st.column_config.TextColumn("1H Candle Time (IST)", width="medium")
+                }
+            )
+
+            # CSV Download
+            csv_ms1 = filtered_ms1.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Export Monday Weekly S1 Bounce Setups (CSV)",
+                data=csv_ms1,
+                file_name=f"Monday_Weekly_S1_Bounces_{base_meta.get('live_date', 'today')}.csv",
+                mime="text/csv",
+                width="stretch",
+                key="btn_dl_s1_v2"
+            )
+        else:
+            st.info("ℹ️ No Monday Weekly S1 Support Bounce setups detected for the current filter criteria and selected universe. (Scanner evaluates the 09:15–10:15 AM IST hourly candle on Mondays).")
+
+        # Developer documentation expander
+        with st.expander("📖 Developer Documentation: Monday Weekly S1 1st-Hour Support Bounce & Confluence Architecture"):
+            st.markdown(r"""
+            #### 1. System Overview & Strict No-Lookahead Guarantee
+            - **Run Window:** Mondays at/after 10:16 AM IST once the 09:15–10:15 AM 60-minute candle is finalized.
+            - **Strict No-Lookahead Guarantee:** All pivot, swing, and moving-average levels are computed strictly prior to Monday (`date < target_monday.date()`). Monthly pivots further filter for prior completed month (`to_period("M") < target_monday.to_period("M")`).
+
+            #### 2. Multi-Timeframe Support Calculations (9 Derived Levels)
+            - **Weekly S1 (Primary Anchor):** $P_w = (H_w + L_w + C_w) / 3$; $S_1 = 2 P_w - H_w$.
+            - **PWL (Structural Demand):** Previous completed week Low ($L_w$).
+            - **PDL (Short-Term Support):** Previous trading day Low (Friday).
+            - **Weekly Camarilla L3 & L4:** $C_w - (R_w \times 1.1 / 4)$ and $C_w - (R_w \times 1.1 / 2)$.
+            - **Monthly Pivot & S1:** Prior completed month Macro Pivot $(H_m + L_m + C_m) / 3$ and $2 \times \text{PP}_m - H_m$.
+            - **100-Day & 200-Day Daily EMAs:** Exponential moving averages computed on daily closes (`adjust=False`).
+
+            #### 3. Core Support Bounce Criteria (All 3 Must Pass)
+            1. **Test or Undercut Weekly S1:** $L \le \text{Weekly\_S1} \times (1 + \text{TOUCH\_TOL\_PCT})$ (default $0.2\%$).
+            2. **Close Back Above Weekly S1:** $C > \text{Weekly\_S1}$.
+            3. **Bullish Reversal Structure:** Green candle ($C > O$) OR lower rejection wick $\ge$ real body ($\min(O,C) - L \ge |C-O|$).
+
+            #### 4. Execution Levels & Confluence Clustering
+            - **Long Breakout Entry Trigger:** Above Monday's 1st-hour high ($H$).
+            - **Protective Stop Loss:** Below Monday's 1st-hour low ($L$).
+            - **Confluence Condition:** $|V - \text{Weekly\_S1}| / \text{Weekly\_S1} \le 0.75\%$. Setups are ranked by `confluence_count` descending so the tightest institutional support clusters appear first.
+            """)
+
+    with mz_sub4:
+        st.markdown("##### 📊 Monday 1st-Hour Red Candle & 3-Week Short Follow-Through Backtest Leaderboard")
+        st.caption("Module: `Monday_1H_Red_FollowThrough_Backtest` | Evaluates 2-year historical performance (~100 Mondays) of Monday 10:15 AM short entries across Week 1 (same week), Week 2, and Week 3. Decouples intraday signal detection from forward tracking.")
+
+        # Controls & Filter Row
+        c_bt1, c_bt2, c_bt3, c_bt4 = st.columns([1.5, 1, 1, 1])
+        with c_bt1:
+            bt_req_r1 = st.toggle(
+                "Require Weekly R1 Rejection",
+                value=False,
+                key="bt_req_r1_v2",
+                help="If enabled, restricts backtested signals strictly to Mondays where 1H tested Weekly R1 and closed below. If off, tests all Monday 1H red candles."
+            )
+        with c_bt2:
+            bt_min_sig = st.slider(
+                "Min Signals:",
+                min_value=2,
+                max_value=20,
+                value=3,
+                step=1,
+                key="bt_min_sig_v2",
+                help="Filters out tickers with fewer historical Monday trade signals."
+            )
+        with c_bt3:
+            bt_r1_tol = st.slider(
+                "R1 Zone Tol %:",
+                min_value=0.05,
+                max_value=1.00,
+                value=0.20,
+                step=0.05,
+                key="bt_r1_tol_v2",
+                help="Proximity buffer below Weekly R1 to qualify as a resistance test."
+            ) / 100.0
+        with c_bt4:
+            bt_enforce_sl = st.toggle(
+                "Enforce Hard SL Invalidation",
+                value=False,
+                key="bt_enforce_sl_v2",
+                help="Invalidates W2/W3 follow-through if Week 1 High breaches Monday's 1st-hour High."
+            )
+
+        with st.spinner("Executing 2-Year 3-Week Follow-Through Backtest across F&O Universe..."):
+            leaderboard_df, signals_map = get_monday_backtest_cached(
+                tuple(selected_symbols),
+                bt_req_r1,
+                bt_r1_tol,
+                bt_min_sig,
+                bt_enforce_sl
+            )
+
+        if not leaderboard_df.empty:
+            # Metric KPI Cards
+            tot_tested = len(leaderboard_df)
+            avg_w1_wr = round(float(leaderboard_df["W1_Win_Rate_%"].mean()), 1)
+            avg_w1_ret = round(float(leaderboard_df["W1_Avg_Ret_%"].mean()), 2)
+            avg_w1_drop = round(float(leaderboard_df["W1_Avg_Max_Drop_%"].mean()), 2)
+            best_ticker = leaderboard_df.iloc[0]["Ticker"]
+            best_wr = leaderboard_df.iloc[0]["W1_Win_Rate_%"]
+
+            bk1, bk2, bk3, bk4 = st.columns(4)
+            with bk1:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-lbl">Tested F&O Tickers</div>
+                    <div class="metric-val" style="color: #00E5FF;">{tot_tested} Stocks</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with bk2:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-lbl">Average W1 Short Win Rate</div>
+                    <div class="metric-val" style="color: {'#00E676' if avg_w1_wr >= 50 else '#FF5252'};">{avg_w1_wr}%</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with bk3:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-lbl">Avg W1 Close Drop (Profit)</div>
+                    <div class="metric-val" style="color: #FFD54F;">+{avg_w1_ret}% (MFE: +{avg_w1_drop}%)</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with bk4:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-lbl">Top Consistent Winner</div>
+                    <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{best_ticker} ({best_wr}%)</div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            # Search filter
+            search_bt = st.text_input("🔍 Search Stock in Backtest Leaderboard:", "", key="search_bt_v2").strip().upper()
+            filtered_lb = leaderboard_df
+            if search_bt:
+                filtered_lb = filtered_lb[filtered_lb["Ticker"].str.contains(search_bt)]
+
+            h_bt_tbl = min(500, max(260, 55 + len(filtered_lb) * 38))
+            st.dataframe(
+                filtered_lb.style.format({
+                    "W1_Win_Rate_%": "{:.1f}%",
+                    "W1_Avg_Ret_%": "{:+.2f}%",
+                    "W1_Avg_Max_Drop_%": "{:+.2f}%",
+                    "W2_Win_Rate_%": "{:.1f}%",
+                    "W2_Avg_Ret_%": "{:+.2f}%",
+                    "W2_Continuation_%": "{:.1f}%",
+                    "W3_Win_Rate_%": "{:.1f}%",
+                    "W3_Avg_Ret_%": "{:+.2f}%",
+                    "W3_Continuation_%": "{:.1f}%"
+                }),
+                width="stretch",
+                height=h_bt_tbl,
+                column_config={
+                    "Ticker": st.column_config.TextColumn("Ticker", width="small"),
+                    "Total_Signals": st.column_config.NumberColumn("Total Mondays", help="Count of qualifying Monday 1st-hour red setups over 2-year window.", width="small"),
+                    "W1_Win_Rate_%": st.column_config.TextColumn("W1 Win Rate", help="Same-week short win rate (Friday close < Monday 10:15 entry).", width="small"),
+                    "W1_Avg_Ret_%": st.column_config.TextColumn("W1 Avg Drop %", help="Mean close-to-close short return (positive = profitable drop).", width="small"),
+                    "W1_Avg_Max_Drop_%": st.column_config.TextColumn("W1 Max Drop (MFE)", help="Mean Maximum Favorable Excursion (intraday low drop) during Week 1.", width="small"),
+                    "W2_Win_Rate_%": st.column_config.TextColumn("W2 Win Rate", help="Next-week Friday close short win rate.", width="small"),
+                    "W2_Avg_Ret_%": st.column_config.TextColumn("W2 Avg Ret %", help="Next-week mean return from Monday entry.", width="small"),
+                    "W2_Continuation_%": st.column_config.TextColumn("W2 Cont %", help="Percentage of Week 1 winners that remained in profit through Week 2.", width="small"),
+                    "W3_Win_Rate_%": st.column_config.TextColumn("W3 Win Rate", help="Third-week Friday close short win rate.", width="small"),
+                    "W3_Avg_Ret_%": st.column_config.TextColumn("W3 Avg Ret %", help="Third-week mean return from Monday entry.", width="small"),
+                    "W3_Continuation_%": st.column_config.TextColumn("W3 Cont %", help="Percentage of Week 2 winners that remained in profit through Week 3.", width="small")
+                }
+            )
+
+            # CSV Download
+            csv_bt = filtered_lb.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Export 3-Week Follow-Through Backtest Leaderboard (CSV)",
+                data=csv_bt,
+                file_name=f"Monday_1H_3Week_FollowThrough_Backtest_{base_meta.get('live_date', 'today')}.csv",
+                mime="text/csv",
+                width="stretch",
+                key="btn_dl_bt_v2"
+            )
+
+            # Trade-by-trade drilldown
+            st.markdown("---")
+            st.markdown("##### 🔬 Trade-by-Trade Historical Drill-Down")
+            st.caption("Inspect individual Monday signals, entry prices, and multi-week returns for any selected F&O stock.")
+            ticker_list = filtered_lb["Ticker"].tolist()
+            if ticker_list:
+                sel_ticker = st.selectbox("Select Ticker for Detailed Trade Log:", ticker_list, index=0, key="sel_bt_ticker_v2")
+                stock_signals = signals_map.get(sel_ticker, pd.DataFrame())
+                if not stock_signals.empty:
+                    st.dataframe(
+                        stock_signals.style.format({
+                            "1H_Open": "₹{:.2f}",
+                            "1H_High": "₹{:.2f}",
+                            "1H_Low": "₹{:.2f}",
+                            "1H_Close": "₹{:.2f}",
+                            "entry_price": "₹{:.2f}",
+                            "Prev_W_R1": "₹{:.2f}",
+                            "W1_Close": "₹{:.2f}",
+                            "W1_Close_Ret_%": "{:+.2f}%",
+                            "W1_Max_Drop_%": "{:+.2f}%",
+                            "W2_Close": "₹{:.2f}",
+                            "W2_Close_Ret_%": "{:+.2f}%",
+                            "W2_Max_Drop_%": "{:+.2f}%",
+                            "W3_Close": "₹{:.2f}",
+                            "W3_Close_Ret_%": "{:+.2f}%",
+                            "W3_Max_Drop_%": "{:+.2f}%"
+                        }),
+                        width="stretch",
+                        height=min(400, 55 + len(stock_signals) * 38)
+                    )
+        else:
+            st.info("ℹ️ No stocks met the backtest criteria with the current minimum signal threshold. Try reducing 'Min Signals' or loosening R1 tolerance.")
+
+        # Documentation expander
+        with st.expander("📖 Developer Documentation: 3-Week Short Follow-Through Backtest Architecture"):
+            st.markdown(r"""
+            #### 1. Architecture & Execution Flow
+            - **Decoupled Timeframes:** Uses 1-Hour candles strictly to identify Monday 09:15–10:15 AM red bars and anchor entry at 10:15 AM Open (`Open.shift(-1)`). Forward multi-week returns are measured against completed Friday closes (`W-FRI`).
+            - **Zero Look-Ahead Guarantee:** Weekly pivots ($W\_P = (H_w + L_w + C_w)/3$) and Resistance 1 ($W\_R1 = 2W\_P - L_w$) are strictly shifted by 1 week (`shift(1)`) before aligning with Monday intraday bars.
+            - **Short Follow-Through Formulas:**
+              $$\text{Close Return } (W_w) = \frac{\text{Entry} - W_w\text{ Close}}{\text{Entry}} \times 100$$
+              $$\text{Max Drop / MFE } (W_w) = \frac{\text{Entry} - W_w\text{ Low}}{\text{Entry}} \times 100$$
+              $$\text{Bearish Outcome } (W_w) = (W_w\text{ Close} < \text{Entry})$$
+            - **Continuation Rates:**
+              - $W_2\text{ Continuation } \% = \frac{\sum (W_1\text{ Red} \land W_2\text{ Red})}{\sum W_1\text{ Red}} \times 100$
+              - $W_3\text{ Continuation } \% = \frac{\sum (W_2\text{ Red} \land W_3\text{ Red})}{\sum W_2\text{ Red}} \times 100$
             """)
 
 
