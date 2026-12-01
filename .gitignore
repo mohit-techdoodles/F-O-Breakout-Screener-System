@@ -15,3 +15,7 @@ __pycache__/
 .streamlit/*
 !.streamlit/config.toml
 
+# Local cache & parquet snapshots
+.cache/
+*.parquet
+

@@ -39,6 +39,7 @@ from screener_v2_engine import (
 )
 import swing_optimization_filters
 from fib_confluence_winrate import (
+    fetch_2y_data_for_symbols,
     enrich_category_dataframe_with_winrate,
     BENCHMARK_STATS
 )
@@ -290,6 +291,7 @@ with c_ref1:
     if st.button("🔄 Refresh Data", width="stretch"):
         get_intraday_data_cached.clear()
         get_v2_data.clear()
+        get_2y_hist_for_winrate_cached.clear()
 with c_ref2:
     if st.button("⚡ Reset", help="Clear all market caches"):
         st.cache_data.clear()
@@ -348,28 +350,49 @@ categories_data[2] = {
     }
 }
 
-# Cached intraday data for confluence winrate calculations
-cached_intra = get_intraday_data_cached(selected_symbols, timeframe)
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_2y_hist_for_winrate_cached(syms_tuple):
+    return fetch_2y_data_for_symbols(list(syms_tuple))
 
-# 3. Volume Profile + Golden Pocket Confluence
+
+# 3. Volume Profile + Golden Pocket Confluence & 5. Golden Pivot Confluence (Pre-filter to fetch 730d 1H+1D data only for qualified symbols)
 mask_3 = raw_df.get("Vol_Fib_Confluence_Flag", False) == True
-df_cat3 = raw_df[mask_3].copy().sort_values(by="Symbol").reset_index(drop=True)
-df_cat3, cat3_stats = enrich_category_dataframe_with_winrate(df_cat3, category_num=3, hourly_cache=cached_intra)
+df_cat3_raw = raw_df[mask_3].copy().sort_values(by="Symbol").reset_index(drop=True)
+
+mask_5 = (raw_df.get("Is_Golden_Pivot_Bullish", False) == True) | (raw_df.get("Is_Golden_Pivot_Bearish", False) == True)
+df_cat5_raw = raw_df[mask_5].copy().sort_values(by="Symbol").reset_index(drop=True)
+
+qual_syms_c3_c5 = tuple(sorted(set(
+    (df_cat3_raw["Symbol"].tolist() if not df_cat3_raw.empty else []) +
+    (df_cat5_raw["Symbol"].tolist() if not df_cat5_raw.empty else [])
+)))
+
+if qual_syms_c3_c5:
+    with st.spinner(f"Running 2-Year (730d 1H + 1D) backtest for {len(qual_syms_c3_c5)} Category 3 & 5 qualified stocks..."):
+        hist_2y_cache = get_2y_hist_for_winrate_cached(qual_syms_c3_c5)
+else:
+    hist_2y_cache = {}
+
+df_cat3, cat3_stats = enrich_category_dataframe_with_winrate(df_cat3_raw, category_num=3, hist_data_cache=hist_2y_cache)
 categories_data[3] = {
     "num": 3,
     "icon": "📊",
     "name": "Volume Profile + Golden Pocket Confluence",
     "group": "Part I: Advanced Fibonacci",
-    "desc": "Flags 0.618 Golden Pocket alignment with Volume Profile Point of Control (POC) or Top 3 High Volume Nodes (HVNs) within ±0.5%. Includes Option A Target 1 Hit Rate % and Avg R:R backtest metrics.",
+    "desc": "Flags 0.618 Golden Pocket alignment with Volume Profile Point of Control (POC) or Top 3 High Volume Nodes (HVNs) within ±0.5%. Includes live 2-Year (730d) Target 1 (1.272) & Target 2 (1.618) backtest win rates.",
     "df": df_cat3,
     "winrate_stats": cat3_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Target 1 Hit Rate %", "Avg R:R", "Historical Setups", "Expected Value (EV)",
+        "Symbol", "LTP", "Chg%",
+        "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)", "Historical Setups",
+        "Target 1 (₹)", "Target 2 (₹)",
         "Fib_0618_1H", "Confluence_Node_Type", "Confluence_Node_Price", "PD_POC",
         "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Fib_0618_1H": "₹{:.2f}", "Confluence_Node_Price": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%",
+        "Target 1 (₹)": "₹{:.2f}", "Target 2 (₹)": "₹{:.2f}",
+        "Fib_0618_1H": "₹{:.2f}", "Confluence_Node_Price": "₹{:.2f}",
         "PD_POC": "₹{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
@@ -395,24 +418,26 @@ categories_data[4] = {
 }
 
 # 5. Golden Pivot Confluence (Fib + S1/S2/R1/R2 + Value Area)
-mask_5 = (raw_df.get("Is_Golden_Pivot_Bullish", False) == True) | (raw_df.get("Is_Golden_Pivot_Bearish", False) == True)
-df_cat5 = raw_df[mask_5].copy().sort_values(by="Symbol").reset_index(drop=True)
-df_cat5, cat5_stats = enrich_category_dataframe_with_winrate(df_cat5, category_num=5, hourly_cache=cached_intra)
+df_cat5, cat5_stats = enrich_category_dataframe_with_winrate(df_cat5_raw, category_num=5, hist_data_cache=hist_2y_cache)
 categories_data[5] = {
     "num": 5,
     "icon": "⭐",
     "name": "The 'Golden Pivot' Confluence (Fib + Pivots + Value Area)",
     "group": "Part II: High Beta Confluences",
-    "desc": "High-probability reversal setup where 1H Fib 0.618/0.500 aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC). Includes Option A Target 1 Hit Rate % and Avg R:R backtest metrics.",
+    "desc": "High-probability reversal setup where 1H Fib 0.618/0.500 aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC). Includes live 2-Year (730d) Target 1 (1.272) & Target 2 (1.618) backtest win rates.",
     "df": df_cat5,
     "winrate_stats": cat5_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Target 1 Hit Rate %", "Avg R:R", "Historical Setups", "Expected Value (EV)",
+        "Symbol", "LTP", "Chg%",
+        "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)", "Historical Setups",
+        "Target 1 (₹)", "Target 2 (₹)",
         "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish",
         "PD_VAL", "PD_VAH", "Spot_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Golden_Pivot_Zone": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%",
+        "Target 1 (₹)": "₹{:.2f}", "Target 2 (₹)": "₹{:.2f}",
+        "Golden_Pivot_Zone": "₹{:.2f}",
         "PD_VAL": "₹{:.2f}", "PD_VAH": "₹{:.2f}", "Spot_Close": "₹{:.2f}"
     }
 }
@@ -709,20 +734,22 @@ for cat_num in categories_to_display:
     ):
         if "winrate_stats" in c_info:
             ws = c_info["winrate_stats"]
+            ev_sign = "+" if ws.get("expectancy_r", 0.0) >= 0 else ""
             st.markdown(f"""
             <div style="background: linear-gradient(135deg, rgba(38, 166, 154, 0.12) 0%, rgba(41, 98, 255, 0.10) 100%); border: 1px solid #2962FF; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                     <div>
-                        <span style="font-size: 0.72rem; color: #848E9C; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Option A Backtest Edge (Target 1 Hit Rate & Realized R:R)</span>
+                        <span style="font-size: 0.72rem; color: #848E9C; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Option 1 Backtest Edge ({ws.get('lookback_label', '2-Year 730d')}) | T1 = 1.272 & T2 = 1.618</span>
                         <div style="font-size: 0.98rem; font-weight: 700; color: #EAECEF; margin-top: 2px;">
-                            🎯 Target 1 Hit Rate: <span style="color: #10B981;">{ws['win_rate_pct']:.1f}%</span> &nbsp;|&nbsp; 
-                            ⚖️ Avg R:R: <span style="color: #64B5F6;">{ws['avg_rr']:.2f}x</span> &nbsp;|&nbsp;
-                            📈 Expectancy: <span style="color: #F59E0B;">+{ws['expectancy_r']:.2f}R</span> &nbsp;|&nbsp;
-                            📦 Sample Setups: <span style="color: #94A3B8;">{ws['sample_size']}</span>
+                            🎯 T1 Hit Rate: <span style="color: #10B981;">{ws.get('t1_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
+                            🚀 T2 Hit Rate: <span style="color: #00E5FF;">{ws.get('t2_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
+                            ⚖️ Avg R:R (T1 / T2): <span style="color: #64B5F6;">{ws.get('avg_rr_t1', 0.0):.2f}x / {ws.get('avg_rr_t2', 0.0):.2f}x</span> &nbsp;|&nbsp;
+                            📈 EV: <span style="color: #F59E0B;">{ev_sign}{ws.get('expectancy_r', 0.0):.2f}R</span> &nbsp;|&nbsp;
+                            📦 Historical Setups: <span style="color: #94A3B8;">{ws.get('sample_size', 0)}</span>
                         </div>
                     </div>
                     <div style="font-size: 0.75rem; background: rgba(59, 130, 246, 0.2); padding: 3px 8px; border-radius: 4px; border: 1px solid #3B82F6; color: #93C5FD; font-weight: 600;">
-                        Option A Verified
+                        730d Live Backtest
                     </div>
                 </div>
             </div>
@@ -740,7 +767,7 @@ for cat_num in categories_to_display:
 
             h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
             st.dataframe(
-                view_sub_df.style.format(fmt),
+                view_sub_df.style.format(fmt, na_rep="N/A"),
                 width="stretch",
                 height=h_cat
             )

@@ -6,6 +6,7 @@ Target Execution: Indian Equities (NSE) & F&O
 
 import datetime
 import importlib
+from typing import Dict, Any
 from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
@@ -21,6 +22,7 @@ import screener_v2_engine
 import swing_optimization_filters
 import head_and_shoulders_scanner
 import rs_calculator
+import sector_rotation_engine
 import ema_fib_confluence_scanner
 import monday_r1_rejection_scanner
 import monday_s1_bounce_scanner
@@ -33,6 +35,7 @@ importlib.reload(screener_v2_engine)
 importlib.reload(swing_optimization_filters)
 importlib.reload(head_and_shoulders_scanner)
 importlib.reload(rs_calculator)
+importlib.reload(sector_rotation_engine)
 importlib.reload(ema_fib_confluence_scanner)
 importlib.reload(monday_r1_rejection_scanner)
 importlib.reload(monday_s1_bounce_scanner)
@@ -454,6 +457,29 @@ range_pos_choice = st.sidebar.selectbox(
     help="Filters stocks closing at the upper extremes of the day's high-low range (Close - Low) / (High - Low) >= 0.70 or 0.75 for both Spot and Futures with NSE tick precision (.70, .75)."
 )
 
+st.sidebar.markdown("---")
+st.sidebar.subheader("6. Top-Down Sector Rotation Gatekeeper")
+
+sector_gate_mode = st.sidebar.selectbox(
+    "🔄 Top-Down Sector Gatekeeper",
+    [
+        "Off (Show All Stocks)",
+        "Bullish Gatekeeper (Improving/Leading + Breadth > 60%)",
+        "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)",
+        "Dual Directional Gatekeeper (Bullish or Bearish Confirmed)"
+    ],
+    index=0,
+    help="Spec Section 6: Restricts Screener V2 results to stocks whose parent NSE sector passes 4-Quadrant RRG Rotation + Internal Breadth (>20 EMA) confirmation."
+)
+
+rot_bench_choice = st.sidebar.selectbox(
+    "Sector Rotation Benchmark",
+    ["Nifty 500 (^CRSLDX)", "Nifty 50 (^NSEI)"],
+    index=0,
+    help="Benchmark index used for 4-Quadrant RS-Ratio & RS-Momentum rotation calculations."
+)
+rot_bench_ticker = "^CRSLDX" if "CRSLDX" in rot_bench_choice else "^NSEI"
+
 # Two-tier optimized caching:
 # 1. Daily 1-year data cached for 2 hours (historical bars don't change intraday)
 # 2. Intraday 5-day data cached for 120 seconds
@@ -496,6 +522,21 @@ def get_sector_rs_ranking_cached() -> pd.DataFrame:
         return res["ranking_table"]
     except Exception:
         return pd.DataFrame()
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_sector_rotation_summary_cached(b_ticker: str) -> Dict[str, Any]:
+    try:
+        r_cfg = sector_rotation_engine.RotationConfig(benchmark_ticker=b_ticker)
+        daily_1y_all = get_daily_1y_data_cached(tuple(fo_stocks.VERIFIED_FO_STOCKS))
+        return sector_rotation_engine.run_sector_rotation_pipeline(
+            cfg=r_cfg,
+            daily_stock_data=daily_1y_all,
+            period="6mo",
+            include_extended_sectors=True,
+            use_parquet_cache=True,
+        )
+    except Exception:
+        return {"summary_df": pd.DataFrame(), "history_dict": {}}
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_ema_fib_confluence_cached(
@@ -724,6 +765,7 @@ with c_ref1:
         get_v2_data.clear()
         get_classical_patterns_cached.clear()
         get_sector_rs_ranking_cached.clear()
+        get_sector_rotation_summary_cached.clear()
         get_ema_fib_confluence_cached.clear()
         get_monday_r1_rejections_cached.clear()
         get_monday_s1_bounces_cached.clear()
@@ -765,6 +807,27 @@ all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
     range_pos_filter=range_pos_choice
 )
 all_df = ensure_decimal_columns(all_df)
+
+# Top-Down Sector Rotation Annotation & Optional Gatekeeper (Spec Section 6)
+rot_pipeline_res = get_sector_rotation_summary_cached(rot_bench_ticker)
+rot_summary_df = rot_pipeline_res.get("summary_df", pd.DataFrame())
+if not rot_summary_df.empty:
+    pre_gate_cnt = len(all_df)
+    all_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(all_df, rot_summary_df, symbol_col="Symbol")
+    bull_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(bull_df, rot_summary_df, symbol_col="Symbol")
+    bear_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(bear_df, rot_summary_df, symbol_col="Symbol")
+
+    if sector_gate_mode != "Off (Show All Stocks)":
+        all_df = sector_rotation_engine.apply_sector_gatekeeper(all_df, sector_gate_mode)
+        bull_df = sector_rotation_engine.apply_sector_gatekeeper(bull_df, sector_gate_mode)
+        bear_df = sector_rotation_engine.apply_sector_gatekeeper(bear_df, sector_gate_mode)
+        stats["total_scanned"] = len(all_df)
+        stats["bullish_count"] = len(bull_df)
+        stats["bearish_count"] = len(bear_df)
+        st.info(
+            f"🔄 **Top-Down Sector Gatekeeper Active ({sector_gate_mode}):** "
+            f"Filtered **{pre_gate_cnt}** stocks down to **{len(all_df)}** stocks aligned with confirmed institutional sector rotation."
+        )
 
 # ----------------- Top Metric Cards Row -----------------
 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -911,25 +974,29 @@ with tab1:
     st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
 
     mtf_cols = [
-        "Symbol", "LTP", "Chg%", "PDH", "PDL", "IB_Close", "IB_High", "IB_Low",
-        "VWAP", "Dist_VWAP%", "MTF_VWAP_Status", "Opt_A_Status", "Opt_B_Status", "Opt_C_Status", "MTF_Signal"
+        "Symbol", "LTP", "Chg%", "Parent_Sector", "Sector_Quadrant", "Sector_Breadth%",
+        "PDH", "PDL", "IB_Close", "IB_High", "IB_Low",
+        "VWAP", "Dist_VWAP%", "MTF_VWAP_Status", "Opt_A_Status", "Opt_B_Status", "Opt_C_Status",
+        "MTF_Signal", "Sector_Gate_Status"
     ]
-    
-    view_df = all_df[mtf_cols].copy() if not all_df.empty else pd.DataFrame(columns=mtf_cols)
+    avail_mtf_cols = [c for c in mtf_cols if c in all_df.columns]
+    view_df = all_df[avail_mtf_cols].copy() if not all_df.empty else pd.DataFrame(columns=avail_mtf_cols)
 
     # Format dataframe
+    mtf_fmt = {
+        "LTP": "₹{:.2f}",
+        "Chg%": "{:+.2f}%",
+        "Sector_Breadth%": "{:.1f}%",
+        "PDH": "₹{:.2f}",
+        "PDL": "₹{:.2f}",
+        "IB_Close": "₹{:.2f}",
+        "IB_High": "₹{:.2f}",
+        "IB_Low": "₹{:.2f}",
+        "VWAP": "₹{:.2f}",
+        "Dist_VWAP%": "{:+.2f}%"
+    }
     st.dataframe(
-        view_df.style.format({
-            "LTP": "₹{:.2f}",
-            "Chg%": "{:+.2f}%",
-            "PDH": "₹{:.2f}",
-            "PDL": "₹{:.2f}",
-            "IB_Close": "₹{:.2f}",
-            "IB_High": "₹{:.2f}",
-            "IB_Low": "₹{:.2f}",
-            "VWAP": "₹{:.2f}",
-            "Dist_VWAP%": "{:+.2f}%"
-        }),
+        view_df.style.format({k: v for k, v in mtf_fmt.items() if k in view_df.columns}, na_rep="N/A"),
         width="stretch",
         height=480
     )
@@ -1333,6 +1400,16 @@ with tab3:
             gap_filter
         )
 
+        # Annotate with Sector Rotation & apply Bearish Gatekeeper if active
+        if not mr1_df.empty and not rot_summary_df.empty:
+            mr1_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
+                mr1_df, rot_summary_df, symbol_col="Symbol"
+            )
+            if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
+                mr1_df = sector_rotation_engine.apply_sector_gatekeeper(
+                    mr1_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
+                )
+
         # KPI row
         k1, k2, k3, k4 = st.columns(4)
         with k1:
@@ -1647,6 +1724,15 @@ with tab3:
                 bt_min_sig,
                 bt_enforce_sl
             )
+
+        if not leaderboard_df.empty and not rot_summary_df.empty:
+            leaderboard_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
+                leaderboard_df, rot_summary_df, symbol_col="Ticker"
+            )
+            if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
+                leaderboard_df = sector_rotation_engine.apply_sector_gatekeeper(
+                    leaderboard_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
+                )
 
         if not leaderboard_df.empty:
             # Metric KPI Cards
@@ -2286,6 +2372,71 @@ with tab_swing:
             st.info("ℹ️ No symbols currently in NR7 or BB Squeeze compression state.")
 
     with sw_sub_sec:
+        st.markdown("##### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth Gatekeeper")
+        st.caption(
+            f"Benchmark: {rot_bench_choice}. Evaluates RS-Ratio vs. RS-Momentum centered at (100, 100), "
+            "10-day Rank Delta velocity, and % F&O constituents > 20-Day EMA. Full interactive controls available on Page 4."
+        )
+
+        if not rot_summary_df.empty:
+            rot_disp = rot_summary_df[[
+                c for c in [
+                    "Momentum_Rank", "Sector_Name", "Quadrant", "RS_Ratio", "RS_Momentum",
+                    "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
+                ] if c in rot_summary_df.columns
+            ]].copy()
+            st.dataframe(
+                rot_disp.style.format({
+                    "RS_Ratio": "{:.2f}",
+                    "RS_Momentum": "{:.2f}",
+                    "Rank_Delta": "{:+d}",
+                    "Breadth_%": "{:.1f}%"
+                }, na_rep="N/A"),
+                width="stretch",
+                height=min(460, 55 + len(rot_disp) * 36),
+                hide_index=True
+            )
+
+            # Compact 4-Quadrant RRG Scatter Plot (5-Day Trailing Tails)
+            rot_hist_dict = rot_pipeline_res.get("history_dict", {})
+            t_rat = rot_hist_dict.get("ratio", pd.DataFrame()).tail(5)
+            t_mom = rot_hist_dict.get("momentum", pd.DataFrame()).tail(5)
+            if not t_rat.empty and not t_mom.empty:
+                fig_sw_rrg = go.Figure()
+                fig_sw_rrg.add_vline(x=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
+                fig_sw_rrg.add_hline(y=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
+                q_c = {"Leading": "#00E676", "Improving": "#29B6F6", "Weakening": "#FFD54F", "Lagging": "#FF5252"}
+                for _, sr in rot_summary_df.iterrows():
+                    sk = sr["Sector_Key"]
+                    if sk in t_rat.columns and sk in t_mom.columns:
+                        xs = t_rat[sk].dropna()
+                        ys = t_mom[sk].loc[xs.index].dropna()
+                        c_i = xs.index.intersection(ys.index)
+                        if len(c_i) > 0:
+                            col_hex = q_c.get(sr["Quadrant"], "#EAECEF")
+                            s_lbl = sr["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
+                            fig_sw_rrg.add_trace(go.Scatter(
+                                x=xs.loc[c_i].values, y=ys.loc[c_i].values,
+                                mode="lines+markers", line=dict(color=col_hex, width=1.8),
+                                marker=dict(size=5, color=col_hex), showlegend=False
+                            ))
+                            fig_sw_rrg.add_trace(go.Scatter(
+                                x=[float(xs.loc[c_i].iloc[-1])], y=[float(ys.loc[c_i].iloc[-1])],
+                                mode="markers+text", text=[s_lbl], textposition="top center",
+                                textfont=dict(color=col_hex, size=10),
+                                marker=dict(size=10, color=col_hex), showlegend=False
+                            ))
+                fig_sw_rrg.update_layout(
+                    title="NSE Sector Rotation (5-Day Trailing Tails) | (100, 100) Crosshairs",
+                    xaxis_title="RS-Ratio (Relative Trend)",
+                    yaxis_title="RS-Momentum (Relative Velocity)",
+                    template="plotly_dark",
+                    height=440,
+                    margin=dict(l=30, r=20, t=45, b=30)
+                )
+                st.plotly_chart(fig_sw_rrg, width="stretch")
+
+        st.markdown("---")
         st.markdown("##### 🏛️ Sector Relative Strength vs. Nifty 750 (Institutional Capital Rotation)")
         st.caption("Benchmark: Nifty Total Market Index (750 stocks). Shows Mansfield RS and 50-day Signal MA status across all 13 NSE Sectoral Indices. Trade long setups whose parent sectors display positive RS tailwinds! Full interactive charts available on Page 4 in the sidebar.")
         

@@ -14,6 +14,7 @@ and Production Safeguards from the Technical Implementation Guide:
 
 import datetime
 from pathlib import Path
+from typing import Dict, Any
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -30,6 +31,12 @@ from rs_calculator import (
     resample_weekly,
     compute_relative_strength,
     save_ranking_csv
+)
+import sector_rotation_engine
+from sector_rotation_engine import (
+    RotationConfig,
+    STOCK_SECTOR_MAP,
+    run_sector_rotation_pipeline,
 )
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
@@ -132,6 +139,26 @@ cfg = RSConfig(
     composite_weights={13: w_3m, 26: w_6m, 52: w_12m} if is_weekly else {63: w_3m, 126: w_6m, 252: w_12m}
 )
 
+with st.sidebar.expander("🔄 4-Quadrant Rotation & Breadth", expanded=False):
+    rot_window = st.slider("Z-Score Window (days):", 7, 30, 14, 1)
+    rot_smooth = st.slider("Smoothing / ROC Window (days):", 2, 10, 5, 1)
+    rot_rank_lb = st.slider("Velocity Rank Lookback (days):", 3, 20, 10, 1)
+    rot_ema_period = st.slider("Breadth EMA Period:", 10, 50, 20, 5)
+    rot_bull_breadth = st.slider("Bullish Breadth Min (%):", 40.0, 80.0, 60.0, 5.0)
+    rot_bear_breadth = st.slider("Bearish Breadth Max (%):", 20.0, 60.0, 40.0, 5.0)
+    rot_tail_days = st.slider("RRG Trailing Tail (sessions):", 3, 12, 5, 1)
+    rot_include_ext = st.checkbox("Include Extended F&O Sectors (Fin/Cons/MNC)", value=True)
+
+rot_cfg = RotationConfig(
+    window=rot_window,
+    smooth=rot_smooth,
+    rank_lookback=rot_rank_lb,
+    breadth_ema_period=rot_ema_period,
+    bullish_breadth_min=rot_bull_breadth,
+    bearish_breadth_max=rot_bear_breadth,
+    benchmark_ticker=bench_ticker,
+)
+
 if st.sidebar.button("🔄 Refresh Market Data", width="stretch"):
     st.cache_data.clear()
 
@@ -143,6 +170,34 @@ def get_aligned_data_cached(b_ticker: str, weekly_mode: bool) -> pd.DataFrame:
     if weekly_mode:
         return resample_weekly(raw_df)
     return raw_df
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_sector_rotation_cached(
+    b_ticker: str,
+    window: int,
+    smooth: int,
+    rank_lb: int,
+    ema_p: int,
+    bull_min: float,
+    bear_max: float,
+    include_ext: bool,
+) -> Dict[str, Any]:
+    r_cfg = RotationConfig(
+        window=window,
+        smooth=smooth,
+        rank_lookback=rank_lb,
+        breadth_ema_period=ema_p,
+        bullish_breadth_min=bull_min,
+        bearish_breadth_max=bear_max,
+        benchmark_ticker=b_ticker,
+    )
+    return run_sector_rotation_pipeline(
+        cfg=r_cfg,
+        period="6mo",
+        include_extended_sectors=include_ext,
+        use_parquet_cache=True,
+    )
 
 
 with st.spinner("Synchronizing EOD data for Nifty 750 and 13 NSE Sectoral Indices..."):
@@ -242,8 +297,9 @@ with m6:
 # =====================================================================
 # MAIN VIEW: RANKING TABLE & VISUAL ANALYTICS
 # =====================================================================
-tab_tbl, tab_mrs, tab_ratio, tab_excess, tab_stocks, tab_upload, tab_spec = st.tabs([
+tab_tbl, tab_rrg, tab_mrs, tab_ratio, tab_excess, tab_stocks, tab_upload, tab_spec = st.tabs([
     "📋 Sector RS Ranking Table",
+    "🔄 4-Quadrant Rotation (RRG)",
     "📈 Mansfield RS (Zero-Line)",
     "🎯 Simple RS Ratio & 50 SMA",
     "📊 Multi-Horizon Excess Returns",
@@ -324,7 +380,194 @@ with tab_tbl:
     )
 
 
-# ----------------- TAB 2: MANSFIELD RS CHART (ZERO-LINE) -----------------
+# ----------------- TAB 2: 4-QUADRANT SECTOR ROTATION (RRG) -----------------
+with tab_rrg:
+    st.markdown("#### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth")
+    st.caption(
+        "RRG-style rotational analytics centered at (100, 100) using RS-Ratio (Relative Trend) vs. RS-Momentum (Velocity). "
+        "Paired with 10-day Rank Delta and Internal Sector Breadth (% constituents > 20-Day EMA). Media uses a custom equal-weight F&O proxy (SUNTV, PVRINOX)."
+    )
+
+    with st.spinner("Computing 4-Quadrant Sector Rotation & F&O Constituent Breadth (cached daily in parquet)..."):
+        try:
+            rot_res = get_sector_rotation_cached(
+                bench_ticker,
+                rot_window,
+                rot_smooth,
+                rot_rank_lb,
+                rot_ema_period,
+                rot_bull_breadth,
+                rot_bear_breadth,
+                rot_include_ext,
+            )
+            rot_summary_df = rot_res["summary_df"]
+            rot_history = rot_res["history_dict"]
+        except Exception as e:
+            rot_summary_df = pd.DataFrame()
+            rot_history = {"ratio": pd.DataFrame(), "momentum": pd.DataFrame()}
+            st.error(f"❌ Error running Sector Rotation Engine: {e}")
+
+    if not rot_summary_df.empty:
+        # Quadrant KPI Strip
+        q_counts = rot_summary_df["Quadrant"].value_counts().to_dict()
+        bull_gate_n = int(rot_summary_df["Bullish_Gate_Pass"].sum())
+        bear_gate_n = int(rot_summary_df["Bearish_Gate_Pass"].sum())
+
+        qk1, qk2, qk3, qk4, qk5, qk6 = st.columns(6)
+        qk1.metric("🌱 Improving", f"{q_counts.get('Improving', 0)}", "Early Accumulation")
+        qk2.metric("🚀 Leading", f"{q_counts.get('Leading', 0)}", "Markup / Expansion")
+        qk3.metric("⚠️ Weakening", f"{q_counts.get('Weakening', 0)}", "Early Distribution")
+        qk4.metric("🔻 Lagging", f"{q_counts.get('Lagging', 0)}", "Markdown / Short")
+        qk5.metric("🟢 Bullish Gate Pass", f"{bull_gate_n}", f"Breadth > {rot_bull_breadth:.0f}%")
+        qk6.metric("🔴 Bearish Gate Pass", f"{bear_gate_n}", f"Breadth < {rot_bear_breadth:.0f}%")
+
+        # Plotly 4-Quadrant Scatter Plot with N-day Trailing Tails
+        ratio_hist = rot_history.get("ratio", pd.DataFrame())
+        mom_hist = rot_history.get("momentum", pd.DataFrame())
+
+        if not ratio_hist.empty and not mom_hist.empty:
+            tail_ratio = ratio_hist.tail(rot_tail_days)
+            tail_mom = mom_hist.tail(rot_tail_days)
+
+            # Axis bounds symmetric around 100
+            all_x = tail_ratio.values.flatten()
+            all_y = tail_mom.values.flatten()
+            all_x = all_x[~np.isnan(all_x)]
+            all_y = all_y[~np.isnan(all_y)]
+            pad_x = max(5.0, float(np.max(np.abs(all_x - 100.0))) + 2.0) if len(all_x) else 10.0
+            pad_y = max(5.0, float(np.max(np.abs(all_y - 100.0))) + 2.0) if len(all_y) else 10.0
+            x_min, x_max = 100.0 - pad_x, 100.0 + pad_x
+            y_min, y_max = 100.0 - pad_y, 100.0 + pad_y
+
+            fig_rrg = go.Figure()
+
+            # Shaded Quadrants
+            fig_rrg.add_shape(type="rect", x0=100, y0=100, x1=x_max, y1=y_max,
+                              fillcolor="rgba(0, 230, 118, 0.08)", line_width=0, layer="below")
+            fig_rrg.add_shape(type="rect", x0=x_min, y0=100, x1=100, y1=y_max,
+                              fillcolor="rgba(41, 182, 246, 0.08)", line_width=0, layer="below")
+            fig_rrg.add_shape(type="rect", x0=100, y0=y_min, x1=x_max, y1=100,
+                              fillcolor="rgba(255, 213, 79, 0.08)", line_width=0, layer="below")
+            fig_rrg.add_shape(type="rect", x0=x_min, y0=y_min, x1=100, y1=100,
+                              fillcolor="rgba(255, 82, 82, 0.08)", line_width=0, layer="below")
+
+            # Dashed Reference Crosshairs at (100, 100)
+            fig_rrg.add_vline(x=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
+            fig_rrg.add_hline(y=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
+
+            # Corner Quadrant Labels
+            fig_rrg.add_annotation(x=x_max - 0.5, y=y_max - 0.5, text="<b>LEADING</b><br>(Markup)",
+                                   showarrow=False, xanchor="right", yanchor="top", font=dict(color="#00E676", size=12))
+            fig_rrg.add_annotation(x=x_min + 0.5, y=y_max - 0.5, text="<b>IMPROVING</b><br>(Accumulation)",
+                                   showarrow=False, xanchor="left", yanchor="top", font=dict(color="#29B6F6", size=12))
+            fig_rrg.add_annotation(x=x_max - 0.5, y=y_min + 0.5, text="<b>WEAKENING</b><br>(Distribution)",
+                                   showarrow=False, xanchor="right", yanchor="bottom", font=dict(color="#FFD54F", size=12))
+            fig_rrg.add_annotation(x=x_min + 0.5, y=y_min + 0.5, text="<b>LAGGING</b><br>(Markdown)",
+                                   showarrow=False, xanchor="left", yanchor="bottom", font=dict(color="#FF5252", size=12))
+
+            quad_color_map = {
+                "Leading": "#00E676",
+                "Improving": "#29B6F6",
+                "Weakening": "#FFD54F",
+                "Lagging": "#FF5252",
+            }
+
+            for _, s_row in rot_summary_df.iterrows():
+                sec_key = s_row["Sector_Key"]
+                if sec_key not in tail_ratio.columns or sec_key not in tail_mom.columns:
+                    continue
+                xs = tail_ratio[sec_key].dropna()
+                ys = tail_mom[sec_key].loc[xs.index].dropna()
+                common_tail_idx = xs.index.intersection(ys.index)
+                if len(common_tail_idx) == 0:
+                    continue
+                xs = xs.loc[common_tail_idx]
+                ys = ys.loc[common_tail_idx]
+                c_hex = quad_color_map.get(s_row["Quadrant"], "#EAECEF")
+                short_lbl = s_row["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
+
+                # Trailing tail line + intermediate points
+                fig_rrg.add_trace(go.Scatter(
+                    x=xs.values,
+                    y=ys.values,
+                    mode="lines+markers",
+                    name=f"{short_lbl} ({s_row['Quadrant']})",
+                    line=dict(color=c_hex, width=2),
+                    marker=dict(size=6, color=c_hex, opacity=0.7),
+                    hovertemplate=(
+                        f"<b>{s_row['Sector_Name']}</b><br>"
+                        "Date: %{customdata}<br>"
+                        "RS-Ratio: %{x:.2f}<br>"
+                        "RS-Momentum: %{y:.2f}<extra></extra>"
+                    ),
+                    customdata=[d.strftime("%Y-%m-%d") for d in common_tail_idx],
+                    showlegend=False,
+                ))
+
+                # Highlighted current head marker + label
+                fig_rrg.add_trace(go.Scatter(
+                    x=[float(xs.iloc[-1])],
+                    y=[float(ys.iloc[-1])],
+                    mode="markers+text",
+                    text=[short_lbl],
+                    textposition="top center",
+                    textfont=dict(color=c_hex, size=11, family="Arial Black"),
+                    marker=dict(size=12, color=c_hex, line=dict(width=1.5, color="#0E1117")),
+                    hovertemplate=(
+                        f"<b>{s_row['Sector_Name']} (Current)</b><br>"
+                        f"Quadrant: {s_row['Quadrant']}<br>"
+                        f"RS-Ratio: {s_row['RS_Ratio']:.2f} | RS-Mom: {s_row['RS_Momentum']:.2f}<br>"
+                        f"Rank Delta (10d): {s_row['Rank_Delta']:+d}<br>"
+                        f"Breadth (>20 EMA): {s_row['Breadth_%']:.1f}%<extra></extra>"
+                    ),
+                    showlegend=False,
+                ))
+
+            fig_rrg.update_layout(
+                title=f"NSE Sector Rotation Quadrant Plot ({rot_tail_days}-Day Trailing Tails) vs. {bench_choice}",
+                xaxis_title="RS-Ratio (Relative Trend | >100 Outperforming)",
+                yaxis_title="RS-Momentum (Relative Velocity | >100 Accelerating)",
+                xaxis=dict(range=[x_min, x_max], zeroline=False, gridcolor="#1E222D"),
+                yaxis=dict(range=[y_min, y_max], zeroline=False, gridcolor="#1E222D"),
+                template="plotly_dark",
+                height=620,
+                margin=dict(l=40, r=30, t=55, b=40),
+            )
+            st.plotly_chart(fig_rrg, width="stretch")
+
+        st.markdown("##### 📊 Sector Rotation Velocity & Internal Breadth Matrix")
+        disp_cols = [
+            "Momentum_Rank", "Sector_Name", "Quadrant", "Institutional_Phase",
+            "RS_Ratio", "RS_Momentum", "Prior_Rank", "Rank_Delta", "Velocity_Trigger",
+            "Breadth_%", "Above_EMA20", "Valid_Constituents", "Breadth_Status",
+            "Gatekeeper_Status", "Swing_Action"
+        ]
+        avail_rot_cols = [c for c in disp_cols if c in rot_summary_df.columns]
+        rot_view = rot_summary_df[avail_rot_cols].copy()
+        rot_fmt = {
+            "RS_Ratio": "{:.2f}",
+            "RS_Momentum": "{:.2f}",
+            "Rank_Delta": "{:+d}",
+            "Breadth_%": "{:.1f}%",
+        }
+        st.dataframe(
+            rot_view.style.format(rot_fmt, na_rep="N/A"),
+            width="stretch",
+            height=min(560, 60 + len(rot_view) * 36),
+            hide_index=True,
+        )
+
+        csv_rot = rot_summary_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Export Sector Rotation & Breadth Matrix (CSV)",
+            data=csv_rot,
+            file_name=f"sector_rotation_matrix_{rot_summary_df['Latest_Session'].iloc[0]}.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+
+
+# ----------------- TAB 3: MANSFIELD RS CHART (ZERO-LINE) -----------------
 with tab_mrs:
     st.markdown("#### 📈 Mansfield Relative Strength (Zero-Line Centered Comparison)")
     st.caption("Standardizes sectors regardless of absolute point scales. Green bars indicate institutional leadership (> 0); Red bars indicate structural lag (< 0).")
@@ -454,93 +697,12 @@ with tab_excess:
     st.plotly_chart(fig_heat, width="stretch")
 
 
-# ----------------- TAB 5: F&O STOCK-TO-SECTOR MATRIX -----------------
+# ----------------- TAB 6: F&O STOCK-TO-SECTOR MATRIX -----------------
 with tab_stocks:
     st.markdown("#### 🔍 Stock-to-Sector Relative Strength Alignment")
     st.caption("Pair breakout setups with sector leadership tailwinds. High-conviction trades occur when both the stock and its sector outperform Nifty 750.")
 
-    # Comprehensive 180+ active F&O stock-to-sector mapping across 13 sectoral indices
-    stock_sector_map = {
-        # NIFTY IT
-        "INFY": "NIFTY_IT", "TCS": "NIFTY_IT", "HCLTECH": "NIFTY_IT", "WIPRO": "NIFTY_IT",
-        "TECHM": "NIFTY_IT", "COFORGE": "NIFTY_IT", "PERSISTENT": "NIFTY_IT", "BSOFT": "NIFTY_IT",
-        "MPHASIS": "NIFTY_IT", "OFSS": "NIFTY_IT", "NAUKRI": "NIFTY_IT", "INDIAMART": "NIFTY_IT",
-        "TATACOMM": "NIFTY_IT",
-        # NIFTY BANK
-        "HDFCBANK": "NIFTY_BANK", "ICICIBANK": "NIFTY_BANK", "KOTAKBANK": "NIFTY_BANK",
-        "AXISBANK": "NIFTY_BANK", "INDUSINDBK": "NIFTY_BANK", "AUBANK": "NIFTY_BANK",
-        "BANDHANBNK": "NIFTY_BANK", "FEDERALBNK": "NIFTY_BANK", "IDFCFIRSTB": "NIFTY_BANK",
-        "RBLBANK": "NIFTY_BANK", "CUB": "NIFTY_BANK",
-        # NIFTY PSU BANK
-        "SBIN": "NIFTY_PSU_BANK", "BANKBARODA": "NIFTY_PSU_BANK", "PNB": "NIFTY_PSU_BANK",
-        "CANBK": "NIFTY_PSU_BANK",
-        # NIFTY FINANCIAL SERVICES
-        "BAJFINANCE": "NIFTY_FIN_SERVICE", "BAJAJFINSV": "NIFTY_FIN_SERVICE", "CHOLAFIN": "NIFTY_FIN_SERVICE",
-        "MUTHOOTFIN": "NIFTY_FIN_SERVICE", "SHRIRAMFIN": "NIFTY_FIN_SERVICE", "PFC": "NIFTY_FIN_SERVICE",
-        "RECLTD": "NIFTY_FIN_SERVICE", "SBICARD": "NIFTY_FIN_SERVICE", "SBILIFE": "NIFTY_FIN_SERVICE",
-        "HDFCLIFE": "NIFTY_FIN_SERVICE", "HDFCAMC": "NIFTY_FIN_SERVICE", "ICICIGI": "NIFTY_FIN_SERVICE",
-        "LICI": "NIFTY_FIN_SERVICE", "LICHSGFIN": "NIFTY_FIN_SERVICE", "M&MFIN": "NIFTY_FIN_SERVICE",
-        "MANAPPURAM": "NIFTY_FIN_SERVICE", "ABCAPITAL": "NIFTY_FIN_SERVICE", "CANFINHOME": "NIFTY_FIN_SERVICE",
-        "LTF": "NIFTY_FIN_SERVICE", "MFSL": "NIFTY_FIN_SERVICE", "MCX": "NIFTY_FIN_SERVICE",
-        "IEX": "NIFTY_FIN_SERVICE",
-        # NIFTY AUTO
-        "MARUTI": "NIFTY_AUTO", "M&M": "NIFTY_AUTO", "BAJAJ-AUTO": "NIFTY_AUTO",
-        "EICHERMOT": "NIFTY_AUTO", "TATAMOTORS": "NIFTY_AUTO", "TVSMOTOR": "NIFTY_AUTO",
-        "HEROMOTOCO": "NIFTY_AUTO", "ASHOKLEY": "NIFTY_AUTO", "BHARATFORG": "NIFTY_AUTO",
-        "BALKRISIND": "NIFTY_AUTO", "APOLLOTYRE": "NIFTY_AUTO", "MRF": "NIFTY_AUTO",
-        "BOSCHLTD": "NIFTY_AUTO", "MOTHERSON": "NIFTY_AUTO", "ESCORTS": "NIFTY_AUTO",
-        "EXIDEIND": "NIFTY_AUTO",
-        # NIFTY METAL
-        "TATASTEEL": "NIFTY_METAL", "JSWSTEEL": "NIFTY_METAL", "HINDALCO": "NIFTY_METAL",
-        "JINDALSTEL": "NIFTY_METAL", "VEDL": "NIFTY_METAL", "SAIL": "NIFTY_METAL",
-        "NMDC": "NIFTY_METAL", "NATIONALUM": "NIFTY_METAL", "HINDCOPPER": "NIFTY_METAL",
-        # NIFTY PHARMA & HEALTHCARE
-        "SUNPHARMA": "NIFTY_PHARMA", "CIPLA": "NIFTY_PHARMA", "DRREDDY": "NIFTY_PHARMA",
-        "DIVISLAB": "NIFTY_PHARMA", "LUPIN": "NIFTY_PHARMA", "AUROPHARMA": "NIFTY_PHARMA",
-        "ALKEM": "NIFTY_PHARMA", "BIOCON": "NIFTY_PHARMA", "GRANULES": "NIFTY_PHARMA",
-        "GLENMARK": "NIFTY_PHARMA", "IPCALAB": "NIFTY_PHARMA", "LAURUSLABS": "NIFTY_PHARMA",
-        "TORNTPHARM": "NIFTY_PHARMA", "ZYDUSLIFE": "NIFTY_PHARMA", "ABBOTINDIA": "NIFTY_PHARMA",
-        "SYNGENE": "NIFTY_PHARMA", "LALPATHLAB": "NIFTY_PHARMA", "METROPOLIS": "NIFTY_PHARMA",
-        "MAXHEALTH": "NIFTY_PHARMA", "APOLLOHOSP": "NIFTY_PHARMA",
-        # NIFTY FMCG
-        "ITC": "NIFTY_FMCG", "HINDUNILVR": "NIFTY_FMCG", "NESTLEIND": "NIFTY_FMCG",
-        "BRITANNIA": "NIFTY_FMCG", "TATACONSUM": "NIFTY_FMCG", "DABUR": "NIFTY_FMCG",
-        "COLPAL": "NIFTY_FMCG", "GODREJCP": "NIFTY_FMCG", "MARICO": "NIFTY_FMCG",
-        "VBL": "NIFTY_FMCG", "UBL": "NIFTY_FMCG", "UNITDSPR": "NIFTY_FMCG",
-        "BALRAMCHIN": "NIFTY_FMCG",
-        # NIFTY ENERGY
-        "RELIANCE": "NIFTY_ENERGY", "ONGC": "NIFTY_ENERGY", "NTPC": "NIFTY_ENERGY",
-        "POWERGRID": "NIFTY_ENERGY", "COALINDIA": "NIFTY_ENERGY", "BPCL": "NIFTY_ENERGY",
-        "IOC": "NIFTY_ENERGY", "HINDPETRO": "NIFTY_ENERGY", "GAIL": "NIFTY_ENERGY",
-        "TATAPOWER": "NIFTY_ENERGY", "IGL": "NIFTY_ENERGY", "MGL": "NIFTY_ENERGY",
-        "PETRONET": "NIFTY_ENERGY",
-        # NIFTY REALTY
-        "DLF": "NIFTY_REALTY", "GODREJPROP": "NIFTY_REALTY", "OBEROIRLTY": "NIFTY_REALTY",
-        # NIFTY INFRA & INDUSTRIAL
-        "LT": "NIFTY_INFRA", "ULTRACEMCO": "NIFTY_INFRA", "AMBUJACEM": "NIFTY_INFRA",
-        "ACC": "NIFTY_INFRA", "GRASIM": "NIFTY_INFRA", "DALBHARAT": "NIFTY_INFRA",
-        "SHREECEM": "NIFTY_INFRA", "JKCEMENT": "NIFTY_INFRA", "RAMCOCEM": "NIFTY_INFRA",
-        "INDIACEM": "NIFTY_INFRA", "ADANIPORTS": "NIFTY_INFRA", "GMRAIRPORT": "NIFTY_INFRA",
-        "CONCOR": "NIFTY_INFRA", "BHEL": "NIFTY_INFRA", "SIEMENS": "NIFTY_INFRA",
-        "ABB": "NIFTY_INFRA", "CUMMINSIND": "NIFTY_INFRA", "DELHIVERY": "NIFTY_INFRA",
-        "INDUSTOWER": "NIFTY_INFRA", "HAL": "NIFTY_INFRA", "BEL": "NIFTY_INFRA",
-        "ADANIENT": "NIFTY_INFRA", "BHARTIARTL": "NIFTY_INFRA", "IDEA": "NIFTY_INFRA",
-        "INDIGO": "NIFTY_INFRA",
-        # NIFTY CONSUMPTION
-        "TITAN": "NIFTY_CONSUMPTION", "TRENT": "NIFTY_CONSUMPTION", "ASIANPAINT": "NIFTY_CONSUMPTION",
-        "BERGEPAINT": "NIFTY_CONSUMPTION", "HAVELLS": "NIFTY_CONSUMPTION", "POLYCAB": "NIFTY_CONSUMPTION",
-        "VOLTAS": "NIFTY_CONSUMPTION", "CROMPTON": "NIFTY_CONSUMPTION", "DIXON": "NIFTY_CONSUMPTION",
-        "PVRINOX": "NIFTY_CONSUMPTION", "JUBLFOOD": "NIFTY_CONSUMPTION", "BATAINDIA": "NIFTY_CONSUMPTION",
-        "ABFRL": "NIFTY_CONSUMPTION", "PAGEIND": "NIFTY_CONSUMPTION", "KALYANKJIL": "NIFTY_CONSUMPTION",
-        "INDHOTEL": "NIFTY_CONSUMPTION", "IRCTC": "NIFTY_CONSUMPTION", "SUNTV": "NIFTY_CONSUMPTION",
-        # NIFTY MNC & CHEMICALS
-        "AARTIIND": "NIFTY_MNC", "ATUL": "NIFTY_MNC", "DEEPAKNTR": "NIFTY_MNC",
-        "NAVINFLUOR": "NIFTY_MNC", "PIIND": "NIFTY_MNC", "SRF": "NIFTY_MNC",
-        "TATACHEM": "NIFTY_MNC", "UPL": "NIFTY_MNC", "COROMANDEL": "NIFTY_MNC",
-        "CHAMBLFERT": "NIFTY_MNC", "GNFC": "NIFTY_MNC", "ASTRAL": "NIFTY_MNC",
-        "PIDILITIND": "NIFTY_MNC", "SOLARINDS": "NIFTY_MNC"
-    }
-
+    stock_sector_map = STOCK_SECTOR_MAP
     all_symbols = sorted(list(stock_sector_map.keys()))
 
     # Dual Search Box + Dropdown Selector
@@ -585,8 +747,23 @@ with tab_stocks:
         st.session_state["last_selected_sec_stk"] = sym_inspect
 
     matched_sector = stock_sector_map.get(sym_inspect, "NIFTY_50")
+    rs_lookup_sec = "NIFTY_PSU_BANK" if matched_sector == "NIFTY_PSUBANK" else matched_sector
 
-    sector_rank_row = ranking_df[ranking_df["sector"] == matched_sector]
+    # Lookup 4-Quadrant Rotation status
+    rot_lookup = {}
+    if not rot_summary_df.empty:
+        for _, rr in rot_summary_df.iterrows():
+            rot_lookup[rr["Sector_Key"]] = rr.to_dict()
+
+    rot_sec_info = rot_lookup.get(matched_sector)
+    if rot_sec_info:
+        rc1, rc2, rc3, rc4 = st.columns(4)
+        rc1.metric(f"{sym_inspect} Parent Sector", rot_sec_info.get("Sector_Name", matched_sector))
+        rc2.metric("Rotation Quadrant", rot_sec_info.get("Quadrant", "N/A"), f"Rank Δ: {rot_sec_info.get('Rank_Delta', 0):+d}")
+        rc3.metric("Internal Breadth (>20 EMA)", f"{rot_sec_info.get('Breadth_%', 0.0):.1f}%")
+        rc4.metric("Gatekeeper Status", rot_sec_info.get("Gatekeeper_Status", "N/A"))
+
+    sector_rank_row = ranking_df[ranking_df["sector"] == rs_lookup_sec]
     if not sector_rank_row.empty:
         s_row = sector_rank_row.iloc[0]
         s_rank = int(s_row["rank"])
@@ -620,23 +797,32 @@ with tab_stocks:
         univ_data = []
         for s in all_symbols:
             sec = stock_sector_map.get(s, "NIFTY_50")
-            r_row = ranking_df[ranking_df["sector"] == sec]
+            sec_rs = "NIFTY_PSU_BANK" if sec == "NIFTY_PSUBANK" else sec
+            r_row = ranking_df[ranking_df["sector"] == sec_rs]
+            rot_info = rot_lookup.get(sec, {})
             if not r_row.empty:
                 r_val = r_row.iloc[0]
                 rank_n = int(r_val["rank"])
                 mrs_n = float(r_val["mansfield_rs"])
                 ma_n = "🟢 Bullish" if bool(r_val["above_signal_ma"]) else "🔴 Lagging"
                 tag = "🚀 Top 3 Leader" if (rank_n <= 3 and mrs_n > 0) else ("🟢 Outperforming" if mrs_n > 0 else "🔴 Lagging")
-                univ_data.append({
-                    "Symbol": s,
-                    "Parent Sector": sec,
-                    "Sector Rank": f"#{rank_n}",
-                    "Mansfield RS": round(mrs_n, 2),
-                    "50D Signal MA": ma_n,
-                    "Sector Status": tag
-                })
+            else:
+                rank_n = 99
+                mrs_n = np.nan
+                ma_n = "Custom F&O Proxy"
+                tag = rot_info.get("Gatekeeper_Status", "Custom Proxy")
+            univ_data.append({
+                "Symbol": s,
+                "Parent Sector": sec,
+                "Quadrant": rot_info.get("Quadrant", "N/A"),
+                "Breadth %": rot_info.get("Breadth_%", np.nan),
+                "Sector Rank": f"#{rank_n}" if rank_n < 99 else "Proxy",
+                "Mansfield RS": round(mrs_n, 2) if pd.notna(mrs_n) else np.nan,
+                "50D Signal MA": ma_n,
+                "Sector Status": tag
+            })
         if univ_data:
-            univ_df = pd.DataFrame(univ_data).sort_values(by=["Sector Rank", "Symbol"])
+            univ_df = pd.DataFrame(univ_data).sort_values(by=["Parent Sector", "Symbol"])
             st.dataframe(univ_df, width="stretch", height=min(450, 60 + len(univ_df) * 35))
 
 
