@@ -40,6 +40,7 @@ from screener_v2_engine import (
 import swing_optimization_filters
 from fib_confluence_winrate import (
     fetch_2y_data_for_symbols,
+    precompute_prior_day_maps_for_cache,
     enrich_category_dataframe_with_winrate,
     BENCHMARK_STATS
 )
@@ -205,6 +206,7 @@ with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     * 🔮 **[Money Zone Watchlist](/3_Money_Zone_Watchlist)**
     * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
     * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
+    * 📈 **[Index Command Center](/6_Index_Tracker)**
     """)
 
 # Stock Universe Presets
@@ -271,6 +273,14 @@ def get_intraday_data_cached(syms, tf):
 def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
+@st.cache_data(ttl=7200, show_spinner=False)
+def get_benchmark_3y_data_cached(b_key):
+    return swing_optimization_filters.fetch_benchmark_daily_data(b_key, period="3y")
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_2y_hist_for_winrate_cached(syms_tuple):
+    return fetch_2y_data_for_symbols(list(syms_tuple))
+
 @st.cache_data(ttl=120, show_spinner=False)
 def get_v2_data(syms, tf, b_key):
     d_1y = get_daily_1y_data_cached(syms)
@@ -306,33 +316,90 @@ if raw_df.empty:
 
 
 # =====================================================================
-# FILTERING ENGINE: BUILD THE 13 CATEGORY DATAFRAMES
+# FILTERING ENGINE: BUILD ALL 13 CATEGORY DATAFRAMES + 730d BACKTEST
 # =====================================================================
 categories_data: Dict[int, Dict[str, Any]] = {}
 
-# 1. MTF Fibonacci Cluster (1H & 15m)
-mask_1 = raw_df.get("Is_Cluster_Active", False) == True
-df_cat1 = raw_df[mask_1].copy().sort_values(by="Symbol").reset_index(drop=True)
+# Pre-filter all 13 categories so we fetch 730d 1H + 3Y 1D data ONCE across unique qualifying symbols
+raw_masks = {
+    1: raw_df.get("Is_Cluster_Active", False) == True,
+    2: raw_df.get("Is_Ext_Breakout", False) == True,
+    3: raw_df.get("Vol_Fib_Confluence_Flag", False) == True,
+    4: raw_df.get("Is_Fib_Rejection", False) == True,
+    5: (raw_df.get("Is_Golden_Pivot_Bullish", False) == True) | (raw_df.get("Is_Golden_Pivot_Bearish", False) == True),
+    6: (raw_df.get("Is_Camarilla_Trap_Bull", False) == True) | (raw_df.get("Is_Camarilla_Trap_Bear", False) == True),
+    7: (raw_df.get("Is_Prem_Disc_Oversold", False) == True) | (raw_df.get("Is_Prem_Disc_Overbought", False) == True),
+    8: (raw_df.get("Is_Macro_Anchor_Bull", False) == True) | (raw_df.get("Is_Macro_Anchor_Bear", False) == True),
+    9: raw_df.get("Weekly_CPR_Squeeze_Active", False) == True,
+    10: (raw_df.get("Is_Inside_Week_GP_Bull", False) == True) | (raw_df.get("Is_Inside_Week_GP_Bear", False) == True),
+    11: (raw_df.get("Is_Long_Buildup_2D", False) == True) | (raw_df.get("Is_Short_Buildup_2D", False) == True),
+    12: raw_df.get("Is_RS_Outperforming", False) == True,
+    13: raw_df.get("Is_Coiled_Spring", False) == True,
+}
+
+raw_cat_dfs: Dict[int, pd.DataFrame] = {}
+all_qual_syms_set = set()
+for c_num, c_mask in raw_masks.items():
+    sub = raw_df[c_mask].copy()
+    if c_num == 12 and "RS_Alpha%" in sub.columns:
+        sub = sub.sort_values(by="RS_Alpha%", ascending=False).reset_index(drop=True)
+    else:
+        sub = sub.sort_values(by="Symbol").reset_index(drop=True)
+    raw_cat_dfs[c_num] = sub
+    if not sub.empty:
+        all_qual_syms_set.update(sub["Symbol"].tolist())
+
+qual_syms_all = tuple(sorted(all_qual_syms_set))
+if qual_syms_all:
+    with st.spinner(f"Running 2-Year (730d 1H + Daily) Option 1 backtest across {len(qual_syms_all)} unique qualified F&O stocks..."):
+        hist_2y_cache = get_2y_hist_for_winrate_cached(qual_syms_all)
+        precomputed_maps = precompute_prior_day_maps_for_cache(hist_2y_cache)
+        bench_3y_df = get_benchmark_3y_data_cached(bench_key)
+else:
+    hist_2y_cache = {}
+    precomputed_maps = {}
+    bench_3y_df = pd.DataFrame()
+
+_COMMON_WINRATE_COLS = [
+    "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)",
+    "Historical Setups", "Target 1 (₹)", "Target 2 (₹)"
+]
+_COMMON_WINRATE_FMT = {
+    "Target 1 (₹)": "₹{:.2f}",
+    "Target 2 (₹)": "₹{:.2f}",
+}
+
+def _enrich(cat_idx: int):
+    return enrich_category_dataframe_with_winrate(
+        raw_cat_dfs[cat_idx],
+        category_num=cat_idx,
+        hist_data_cache=hist_2y_cache,
+        benchmark_daily=bench_3y_df,
+        precomputed_maps=precomputed_maps,
+    )
+
+# 1. MTF Fibonacci Cluster (1H & 15m -> Choice A 730d 1H Proxy)
+df_cat1, cat1_stats = _enrich(1)
 categories_data[1] = {
     "num": 1,
     "icon": "🎯",
     "name": "MTF Fibonacci Cluster (1H & 15m Confluence)",
     "group": "Part I: Advanced Fibonacci",
-    "desc": "Institutional support/resistance zones where Macro (1H) and Micro (15m) Fibonacci retracements align within ±0.5%.",
+    "desc": "Institutional support/resistance zones where Macro (1H) and Micro (15m) Fibonacci retracements align within ±0.5%. Backtested via 1H Proxy across 730d.",
     "df": df_cat1,
+    "winrate_stats": cat1_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Cluster_Level_Price", "Cluster_Labels", "Swing_Type_1H",
-        "Spot_Close", "Fut_Close", "Spot_Range_Pos"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Cluster_Level_Price", "Cluster_Labels", "Swing_Type_1H", "Spot_Close", "Fut_Close", "Spot_Range_Pos"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Cluster_Level_Price": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT, "Cluster_Level_Price": "₹{:.2f}",
         "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}", "Spot_Range_Pos": "{:.2f}"
     }
 }
 
 # 2. Fibonacci Extension Breakouts & Downside Breakdowns (1.272 & 1.618)
-mask_2 = raw_df.get("Is_Ext_Breakout", False) == True
-df_cat2 = raw_df[mask_2].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat2, cat2_stats = _enrich(2)
 categories_data[2] = {
     "num": 2,
     "icon": "🚀",
@@ -340,40 +407,19 @@ categories_data[2] = {
     "group": "Part I: Advanced Fibonacci",
     "desc": "Projects 1st (1.272) and 2nd (1.618) profit-booking targets for both upside Blue Sky breakouts (> 1.0) and downside breakdown trends (< 0.0) with volume confirmation.",
     "df": df_cat2,
+    "winrate_stats": cat2_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Swing_Type_1H", "Fib_0618_1H", "Ext_Target_1", "Ext_Target_2", "Dist_To_Ext_1%", "Ext_Setup_Tag",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Swing_Type_1H", "Fib_0618_1H", "Dist_To_Ext_1%", "Ext_Setup_Tag", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Fib_0618_1H": "₹{:.2f}", "Ext_Target_1": "₹{:.2f}", "Ext_Target_2": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT, "Fib_0618_1H": "₹{:.2f}",
         "Dist_To_Ext_1%": "{:+.2f}%", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_2y_hist_for_winrate_cached(syms_tuple):
-    return fetch_2y_data_for_symbols(list(syms_tuple))
-
-
-# 3. Volume Profile + Golden Pocket Confluence & 5. Golden Pivot Confluence (Pre-filter to fetch 730d 1H+1D data only for qualified symbols)
-mask_3 = raw_df.get("Vol_Fib_Confluence_Flag", False) == True
-df_cat3_raw = raw_df[mask_3].copy().sort_values(by="Symbol").reset_index(drop=True)
-
-mask_5 = (raw_df.get("Is_Golden_Pivot_Bullish", False) == True) | (raw_df.get("Is_Golden_Pivot_Bearish", False) == True)
-df_cat5_raw = raw_df[mask_5].copy().sort_values(by="Symbol").reset_index(drop=True)
-
-qual_syms_c3_c5 = tuple(sorted(set(
-    (df_cat3_raw["Symbol"].tolist() if not df_cat3_raw.empty else []) +
-    (df_cat5_raw["Symbol"].tolist() if not df_cat5_raw.empty else [])
-)))
-
-if qual_syms_c3_c5:
-    with st.spinner(f"Running 2-Year (730d 1H + 1D) backtest for {len(qual_syms_c3_c5)} Category 3 & 5 qualified stocks..."):
-        hist_2y_cache = get_2y_hist_for_winrate_cached(qual_syms_c3_c5)
-else:
-    hist_2y_cache = {}
-
-df_cat3, cat3_stats = enrich_category_dataframe_with_winrate(df_cat3_raw, category_num=3, hist_data_cache=hist_2y_cache)
+# 3. Volume Profile + Golden Pocket Confluence
+df_cat3, cat3_stats = _enrich(3)
 categories_data[3] = {
     "num": 3,
     "icon": "📊",
@@ -383,42 +429,39 @@ categories_data[3] = {
     "df": df_cat3,
     "winrate_stats": cat3_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%",
-        "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)", "Historical Setups",
-        "Target 1 (₹)", "Target 2 (₹)",
-        "Fib_0618_1H", "Confluence_Node_Type", "Confluence_Node_Price", "PD_POC",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Fib_0618_1H", "Confluence_Node_Type", "Confluence_Node_Price", "PD_POC", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%",
-        "Target 1 (₹)": "₹{:.2f}", "Target 2 (₹)": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
         "Fib_0618_1H": "₹{:.2f}", "Confluence_Node_Price": "₹{:.2f}",
         "PD_POC": "₹{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
-# 4. Fibonacci 15m Rejection Wick Scanner (>= 60%)
-mask_4 = raw_df.get("Is_Fib_Rejection", False) == True
-df_cat4 = raw_df[mask_4].copy().sort_values(by="Symbol").reset_index(drop=True)
+# 4. Fibonacci 15m Rejection Wick Scanner (>= 60% -> Choice A 730d 1H Proxy)
+df_cat4, cat4_stats = _enrich(4)
 categories_data[4] = {
     "num": 4,
     "icon": "🕯️",
     "name": "Fibonacci Rejection (15m Wick Scanner >= 60%)",
     "group": "Part I: Advanced Fibonacci",
-    "desc": "15-minute candlestick anatomy detecting institutional absorption: candle touches 0.500 or 0.618 with lower/upper wick making up >= 60% of candle range.",
+    "desc": "Candlestick anatomy detecting institutional absorption at 0.500 or 0.618 with rejection wick >= 60% of candle range. Backtested via 1H Proxy across 730d.",
     "df": df_cat4,
+    "winrate_stats": cat4_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Rejection_Tag", "Rejection_Level", "Rejection_Wick%",
-        "Spot_Close", "Fut_Close", "Spot_Range_Pos"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Rejection_Tag", "Rejection_Level", "Rejection_Wick%", "Spot_Close", "Fut_Close", "Spot_Range_Pos"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Rejection_Level": "₹{:.2f}", "Rejection_Wick%": "{:.1f}%",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Rejection_Level": "₹{:.2f}", "Rejection_Wick%": "{:.1f}%",
         "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}", "Spot_Range_Pos": "{:.2f}"
     }
 }
 
 # 5. Golden Pivot Confluence (Fib + S1/S2/R1/R2 + Value Area)
-df_cat5, cat5_stats = enrich_category_dataframe_with_winrate(df_cat5_raw, category_num=5, hist_data_cache=hist_2y_cache)
+df_cat5, cat5_stats = _enrich(5)
 categories_data[5] = {
     "num": 5,
     "icon": "⭐",
@@ -428,43 +471,37 @@ categories_data[5] = {
     "df": df_cat5,
     "winrate_stats": cat5_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%",
-        "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)", "Historical Setups",
-        "Target 1 (₹)", "Target 2 (₹)",
-        "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish",
-        "PD_VAL", "PD_VAH", "Spot_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish", "PD_VAL", "PD_VAH", "Spot_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%",
-        "Target 1 (₹)": "₹{:.2f}", "Target 2 (₹)": "₹{:.2f}",
-        "Golden_Pivot_Zone": "₹{:.2f}",
-        "PD_VAL": "₹{:.2f}", "PD_VAH": "₹{:.2f}", "Spot_Close": "₹{:.2f}"
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Golden_Pivot_Zone": "₹{:.2f}", "PD_VAL": "₹{:.2f}", "PD_VAH": "₹{:.2f}", "Spot_Close": "₹{:.2f}"
     }
 }
 
-# 6. High Beta Camarilla Reversal Trap (L3/H3 Trap)
-mask_6 = (raw_df.get("Is_Camarilla_Trap_Bull", False) == True) | (raw_df.get("Is_Camarilla_Trap_Bear", False) == True)
-df_cat6 = raw_df[mask_6].copy().sort_values(by="Symbol").reset_index(drop=True)
+# 6. High Beta Camarilla Reversal Trap (L3/H3 Trap -> Choice A 730d 1H Proxy)
+df_cat6, cat6_stats = _enrich(6)
 categories_data[6] = {
     "num": 6,
     "icon": "⚡",
     "name": "High Beta Camarilla Reversal Trap (L3/H3 Trap)",
     "group": "Part II: High Beta Confluences",
-    "desc": "Captures institutional stop hunts: 15m candle breaches Camarilla L3/H3 overlapping with 1H Fib 0.618 / 1.272, then immediately closes back inside the Money Zone.",
+    "desc": "Captures institutional stop hunts: candle breaches Camarilla L3/H3 overlapping with 1H Fib 0.618 / 1.272, then closes back inside the Money Zone. Backtested via 1H Proxy across 730d.",
     "df": df_cat6,
+    "winrate_stats": cat6_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Camarilla_Trap_Tag", "Camarilla_Trap_Level", "Is_Camarilla_Trap_Bull", "Is_Camarilla_Trap_Bear",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Camarilla_Trap_Tag", "Camarilla_Trap_Level", "Is_Camarilla_Trap_Bull", "Is_Camarilla_Trap_Bear", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Camarilla_Trap_Level": "₹{:.2f}",
-        "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Camarilla_Trap_Level": "₹{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 7. Institutional Premium/Discount Oscillator (Extreme ATR overextension)
-mask_7 = (raw_df.get("Is_Prem_Disc_Oversold", False) == True) | (raw_df.get("Is_Prem_Disc_Overbought", False) == True)
-df_cat7 = raw_df[mask_7].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat7, cat7_stats = _enrich(7)
 categories_data[7] = {
     "num": 7,
     "icon": "🌊",
@@ -472,19 +509,19 @@ categories_data[7] = {
     "group": "Part II: High Beta Confluences",
     "desc": "Detects 'rubber band' overextensions where price distance from Daily POC exceeds 2x ATR14 combined with S3/R3 and Fib -0.618 / 1.618 extensions.",
     "df": df_cat7,
+    "winrate_stats": cat7_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Prem_Disc_Status", "Dist_From_POC_ATR", "PD_POC",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Prem_Disc_Status", "Dist_From_POC_ATR", "PD_POC", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Dist_From_POC_ATR": "{:.2f}x", "PD_POC": "₹{:.2f}",
-        "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Dist_From_POC_ATR": "{:.2f}x", "PD_POC": "₹{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 8. The Macro Anchor (Monthly MPOC + Weekly Fib)
-mask_8 = (raw_df.get("Is_Macro_Anchor_Bull", False) == True) | (raw_df.get("Is_Macro_Anchor_Bear", False) == True)
-df_cat8 = raw_df[mask_8].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat8, cat8_stats = _enrich(8)
 categories_data[8] = {
     "num": 8,
     "icon": "⚓",
@@ -492,19 +529,19 @@ categories_data[8] = {
     "group": "Part II: High Beta Confluences",
     "desc": "Designed for 3-15 day swing holds: deep structural pullbacks into heavy institutional liquidity established at Previous Month POC (MPOC) and Weekly Fib 0.618.",
     "df": df_cat8,
+    "winrate_stats": cat8_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Macro_Anchor_Tag", "Macro_Anchor_Zone", "Is_Macro_Anchor_Bull", "Is_Macro_Anchor_Bear",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Macro_Anchor_Tag", "Macro_Anchor_Zone", "Is_Macro_Anchor_Bull", "Is_Macro_Anchor_Bear", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Macro_Anchor_Zone": "₹{:.2f}",
-        "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Macro_Anchor_Zone": "₹{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 9. Weekly CPR Squeeze & Fib Expansion
-mask_9 = raw_df.get("Weekly_CPR_Squeeze_Active", False) == True
-df_cat9 = raw_df[mask_9].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat9, cat9_stats = _enrich(9)
 categories_data[9] = {
     "num": 9,
     "icon": "📐",
@@ -512,20 +549,20 @@ categories_data[9] = {
     "group": "Part II: High Beta Confluences",
     "desc": "Extreme weekly volatility compression (Weekly CPR < 0.5% width) projecting targets +1.272 / +1.618 on upside breakout, or -0.272 / -0.618 on downside breakdown.",
     "df": df_cat9,
+    "winrate_stats": cat9_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Fib_0618_1H", "Weekly_Fib_Target_1", "Weekly_Fib_Target_2", "Weekly_CPR_Width%",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Fib_0618_1H", "Weekly_CPR_Width%", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Fib_0618_1H": "₹{:.2f}", "Weekly_CPR_Width%": "{:.3f}%",
-        "Weekly_Fib_Target_1": "₹{:.2f}", "Weekly_Fib_Target_2": "₹{:.2f}",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "Fib_0618_1H": "₹{:.2f}", "Weekly_CPR_Width%": "{:.3f}%",
         "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 10. Inside Week + Golden Pocket Compression
-mask_10 = (raw_df.get("Is_Inside_Week_GP_Bull", False) == True) | (raw_df.get("Is_Inside_Week_GP_Bear", False) == True)
-df_cat10 = raw_df[mask_10].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat10, cat10_stats = _enrich(10)
 categories_data[10] = {
     "num": 10,
     "icon": "📦",
@@ -533,38 +570,39 @@ categories_data[10] = {
     "group": "Part II: High Beta Confluences",
     "desc": "Geometric pause setup: Inside Week candle with Close within ±1% of Macro 0.618 Fib, and Weekly POC in the bottom 30% (Accumulation) or top 30% (Distribution).",
     "df": df_cat10,
+    "winrate_stats": cat10_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Inside_Week_GP_Status", "Is_Inside_Week_GP_Bull", "Is_Inside_Week_GP_Bear",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Inside_Week_GP_Status", "Is_Inside_Week_GP_Bull", "Is_Inside_Week_GP_Bear", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT, "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
-# 11. 2-Day Rolling Derivatives OI Buildup (>= 5%)
-mask_11 = (raw_df.get("Is_Long_Buildup_2D", False) == True) | (raw_df.get("Is_Short_Buildup_2D", False) == True)
-df_cat11 = raw_df[mask_11].copy().sort_values(by="Symbol").reset_index(drop=True)
+# 11. 2-Day Rolling Derivatives OI Buildup (>= 5% -> Price+Volume Proxy 730d)
+df_cat11, cat11_stats = _enrich(11)
 categories_data[11] = {
     "num": 11,
     "icon": "📈",
     "name": "2-Day Rolling Derivatives OI Buildup (>= 5%)",
     "group": "Part III: Swing Trade Optimizations",
-    "desc": "Filters for genuine institutional commitments where Futures Open Interest expanded by >= 5.0% over a 2-day rolling window with price confirmation.",
+    "desc": "Filters for genuine institutional commitments where Open Interest expanded by >= 5.0% over a 2-day rolling window with price confirmation. Backtested via Price+Volume Proxy (730d).",
     "df": df_cat11,
+    "winrate_stats": cat11_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "OI_2D_Change%", "OI_Buildup_2D", "OI_Change%", "PCR",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "OI_2D_Change%", "OI_Buildup_2D", "OI_Change%", "PCR", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "OI_2D_Change%": "{:+.2f}%", "OI_Change%": "{:+.2f}%",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "OI_2D_Change%": "{:+.2f}%", "OI_Change%": "{:+.2f}%",
         "PCR": "{:.2f}", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 12. 14-Day Relative Strength Leaders (RS Alpha Outperforming vs Index)
-mask_12 = raw_df.get("Is_RS_Outperforming", False) == True
-df_cat12 = raw_df[mask_12].copy().sort_values(by="RS_Alpha%", ascending=False).reset_index(drop=True) if "RS_Alpha%" in raw_df.columns else raw_df[mask_12].copy().reset_index(drop=True)
+df_cat12, cat12_stats = _enrich(12)
 categories_data[12] = {
     "num": 12,
     "icon": "🦁",
@@ -572,19 +610,20 @@ categories_data[12] = {
     "group": "Part III: Swing Trade Optimizations",
     "desc": "Isolates market leaders demonstrating true momentum outperformance: 14-Day Stock Return exceeds Benchmark Return (Alpha > 0%).",
     "df": df_cat12,
+    "winrate_stats": cat12_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "RS_Alpha%", "Ret_Stock_14D%", "Ret_Index_14D%", "RS_Status",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "RS_Alpha%", "Ret_Stock_14D%", "Ret_Index_14D%", "RS_Status", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "RS_Alpha%": "{:+.2f}%", "Ret_Stock_14D%": "{:+.2f}%",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "RS_Alpha%": "{:+.2f}%", "Ret_Stock_14D%": "{:+.2f}%",
         "Ret_Index_14D%": "{:+.2f}%", "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
 
 # 13. Coiled Spring Volatility Compression (NR7 + 120D BB Squeeze)
-mask_13 = raw_df.get("Is_Coiled_Spring", False) == True
-df_cat13 = raw_df[mask_13].copy().sort_values(by="Symbol").reset_index(drop=True)
+df_cat13, cat13_stats = _enrich(13)
 categories_data[13] = {
     "num": 13,
     "icon": "🌀",
@@ -592,12 +631,14 @@ categories_data[13] = {
     "group": "Part III: Swing Trade Optimizations",
     "desc": "Extreme volatility contraction directly at key levels: True Range is narrowest of past 7 days (NR7) OR Bollinger Band Width is below its 120-day historical average.",
     "df": df_cat13,
+    "winrate_stats": cat13_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", "Coiled_Spring_Tag", "Is_NR7", "Is_BB_Squeeze", "BB_Width%", "BB_Width_120_Avg%",
-        "Spot_Close", "Fut_Close"
+        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Coiled_Spring_Tag", "Is_NR7", "Is_BB_Squeeze", "BB_Width%", "BB_Width_120_Avg%", "Spot_Close", "Fut_Close"
     ],
     "fmt": {
-        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", "BB_Width%": "{:.2f}%", "BB_Width_120_Avg%": "{:.2f}%",
+        "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,
+        "BB_Width%": "{:.2f}%", "BB_Width_120_Avg%": "{:.2f}%",
         "Spot_Close": "₹{:.2f}", "Fut_Close": "₹{:.2f}"
     }
 }
@@ -801,6 +842,12 @@ for k, v in categories_data.items():
                 "Symbol": row.get("Symbol", ""),
                 "LTP": row.get("LTP", np.nan),
                 "Chg%": row.get("Chg%", np.nan),
+                "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
+                "Target 2 Hit Rate %": row.get("Target 2 Hit Rate %", ""),
+                "Avg R:R (T1 & T2)": row.get("Avg R:R (T1 & T2)", ""),
+                "Historical Setups": row.get("Historical Setups", 0),
+                "Target 1 (₹)": row.get("Target 1 (₹)", np.nan),
+                "Target 2 (₹)": row.get("Target 2 (₹)", np.nan),
                 "Spot_Close": row.get("Spot_Close", np.nan),
                 "Fut_Close": row.get("Fut_Close", np.nan),
                 "Spot_Range_Pos": row.get("Spot_Range_Pos", np.nan),

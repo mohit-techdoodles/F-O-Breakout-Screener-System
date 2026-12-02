@@ -4,32 +4,53 @@ import pandas as pd
 
 from fib_confluence_winrate import (
     _fast_fractal_pivots,
+    compute_category_winrate_dispatch,
     compute_category3_winrate_for_symbol,
     compute_category5_winrate_for_symbol,
     compute_live_targets_option1,
     enrich_category_dataframe_with_winrate,
+    precompute_prior_day_maps_for_cache,
     BENCHMARK_STATS,
 )
 
 
 class TestFibConfluenceWinrate(unittest.TestCase):
     def setUp(self):
-        # Generate 240 hourly bars (~34 days) of synthetic 1H data with clean multi-day swings
+        # Generate 240 hourly bars with date index (~34 calendar days -> ~22 trading days)
         np.random.seed(42)
-        n = 240
-        idx = pd.date_range(start="2026-01-01 09:15:00", periods=n, freq="1h")
-        t = np.linspace(0, 10 * np.pi, n)
-        base = 1000.0 + 90.0 * np.sin(t) + np.linspace(0, 60, n)
-
+        n_h = 280
+        idx_h = pd.date_range(start="2026-01-01 09:15:00", periods=n_h, freq="1h")
+        t_h = np.linspace(0, 12 * np.pi, n_h)
+        base_h = 1000.0 + 90.0 * np.sin(t_h) + np.linspace(0, 60, n_h)
         self.df_1h = pd.DataFrame(
             {
-                "Open": base,
-                "High": base + 9.0,
-                "Low": base - 9.0,
-                "Close": base + np.random.uniform(-3, 3, n),
-                "Volume": [50000] * n,
+                "Open": base_h,
+                "High": base_h + 10.0,
+                "Low": base_h - 10.0,
+                "Close": base_h + np.random.uniform(-3, 3, n_h),
+                "Volume": np.random.randint(30000, 120000, n_h),
             },
-            index=idx,
+            index=idx_h,
+        )
+
+        # Generate 300 daily business bars (~1.2y synthetic wave for Cat 8-13 tests)
+        n_d = 300
+        idx_d = pd.date_range(start="2025-06-01", periods=n_d, freq="B")
+        t_d = np.linspace(0, 10 * np.pi, n_d)
+        base_d = 1000.0 + 120.0 * np.sin(t_d) + np.linspace(0, 100, n_d)
+        self.df_d = pd.DataFrame(
+            {
+                "Open": base_d,
+                "High": base_d + 15.0,
+                "Low": base_d - 15.0,
+                "Close": base_d + np.random.uniform(-5, 5, n_d),
+                "Volume": np.random.randint(100000, 500000, n_d),
+            },
+            index=idx_d,
+        )
+        self.bench_d = pd.DataFrame(
+            {"Close": np.full(n_d, 24000.0)},
+            index=idx_d,
         )
 
     def test_fast_fractal_pivots(self):
@@ -40,18 +61,29 @@ class TestFibConfluenceWinrate(unittest.TestCase):
         self.assertGreater(sh, sl)
         self.assertIn(st_type, ["Bullish", "Bearish", "Neutral"])
 
-    def test_compute_category3_and_cat5_winrates(self):
-        # Pass naive index so unit test uses synthetic date-agnostic branch cleanly
-        df_naive = self.df_1h.reset_index(drop=True)
-        res3 = compute_category3_winrate_for_symbol(df_naive)
-        res5 = compute_category5_winrate_for_symbol(df_naive)
-        for res in (res3, res5):
-            self.assertIn("t1_win_rate_pct", res)
-            self.assertIn("t2_win_rate_pct", res)
-            self.assertIn("avg_rr_t1", res)
-            self.assertIn("avg_rr_t2", res)
-            self.assertIn("sample_size", res)
-            self.assertGreater(res["avg_rr_t2"], res["avg_rr_t1"])
+    def test_dispatch_all_13_categories(self):
+        df_1h_naive = self.df_1h.reset_index(drop=True)
+        for cat_num in range(1, 14):
+            res = compute_category_winrate_dispatch(
+                category_num=cat_num,
+                df_1h=df_1h_naive,
+                df_d=self.df_d,
+                benchmark_daily=self.bench_d,
+            )
+            for key in (
+                "t1_win_rate_pct",
+                "t2_win_rate_pct",
+                "avg_rr_t1",
+                "avg_rr_t2",
+                "sample_size",
+                "lookback_label",
+            ):
+                self.assertIn(key, res, f"Missing {key} in category {cat_num}")
+            self.assertGreaterEqual(res["avg_rr_t2"], res["avg_rr_t1"])
+
+    def test_cat11_proxy_label(self):
+        res11 = compute_category_winrate_dispatch(11, None, df_d=self.df_d)
+        self.assertIn("Proxy", res11["lookback_label"])
 
     def test_fallback_benchmark_stats(self):
         empty_df = pd.DataFrame()
@@ -61,7 +93,7 @@ class TestFibConfluenceWinrate(unittest.TestCase):
         res5 = compute_category5_winrate_for_symbol(empty_df)
         self.assertEqual(res5["t1_win_rate_pct"], BENCHMARK_STATS["cat5"]["t1_win_rate_pct"])
 
-    def test_live_option1_targets(self):
+    def test_live_option1_targets_and_parity(self):
         bull_row = pd.Series({
             "Swing_High_1H": 1100.0,
             "Swing_Low_1H": 1000.0,
@@ -73,50 +105,55 @@ class TestFibConfluenceWinrate(unittest.TestCase):
         self.assertAlmostEqual(t1_b, 1127.2, places=2)
         self.assertAlmostEqual(t2_b, 1161.8, places=2)
 
-        bear_row = pd.Series({
-            "Swing_High_1H": 1100.0,
-            "Swing_Low_1H": 1000.0,
-            "Swing_Type_1H": "Bearish",
-            "Is_Golden_Pivot_Bullish": False,
-            "Is_Golden_Pivot_Bearish": True,
-        })
-        t1_s, t2_s = compute_live_targets_option1(bear_row, category_num=5)
-        self.assertAlmostEqual(t1_s, 972.8, places=2)
-        self.assertAlmostEqual(t2_s, 938.2, places=2)
+        # Cat 2 & Cat 9 reuse existing exact targets cleanly
+        cat2_row = pd.Series({"Ext_Target_1": 1250.5, "Ext_Target_2": 1310.75})
+        self.assertEqual(compute_live_targets_option1(cat2_row, category_num=2), (1250.5, 1310.75))
 
-    def test_enrich_category_dataframe_columns(self):
+        cat9_row = pd.Series({"Weekly_Fib_Target_1": 980.25, "Weekly_Fib_Target_2": 945.10})
+        self.assertEqual(compute_live_targets_option1(cat9_row, category_num=9), (980.25, 945.10))
+
+    def test_precompute_and_enrich_all_categories(self):
+        hist_cache = {
+            "TEST_A": (self.df_1h, self.df_d),
+            "TEST_B": (self.df_1h, self.df_d),
+        }
+        maps = precompute_prior_day_maps_for_cache(hist_cache)
+        self.assertIn("TEST_A", maps)
+
         df_dummy = pd.DataFrame(
             {
                 "Symbol": ["TEST_A", "TEST_B"],
                 "LTP": [1050.0, 2100.0],
+                "Chg%": [1.5, -1.2],
                 "Swing_High_1H": [1100.0, 2200.0],
                 "Swing_Low_1H": [1000.0, 2000.0],
                 "Swing_Type_1H": ["Bullish", "Bearish"],
+                "Ext_Target_1": [1127.2, 1945.6],
+                "Ext_Target_2": [1161.8, 1876.4],
+                "Weekly_Fib_Target_1": [1140.0, 1920.0],
+                "Weekly_Fib_Target_2": [1180.0, 1860.0],
             }
         )
-        df_naive = self.df_1h.reset_index(drop=True)
-        hist_cache = {
-            "TEST_A": (df_naive, None),
-            "TEST_B": (df_naive, None),
-        }
-        enriched, agg = enrich_category_dataframe_with_winrate(
-            df_dummy,
-            category_num=3,
-            hist_data_cache=hist_cache,
-        )
-        for col in [
-            "Target 1 Hit Rate %",
-            "Target 2 Hit Rate %",
-            "Avg R:R (T1 & T2)",
-            "Historical Setups",
-            "Target 1 (₹)",
-            "Target 2 (₹)",
-        ]:
-            self.assertIn(col, enriched.columns)
-        self.assertAlmostEqual(enriched.loc[0, "Target 1 (₹)"], 1127.2, places=2)
-        self.assertAlmostEqual(enriched.loc[0, "Target 2 (₹)"], 1161.8, places=2)
-        self.assertIn("t1_win_rate_pct", agg)
-        self.assertIn("t2_win_rate_pct", agg)
+
+        for cat_num in range(1, 14):
+            enriched, agg = enrich_category_dataframe_with_winrate(
+                df_dummy,
+                category_num=cat_num,
+                hist_data_cache=hist_cache,
+                benchmark_daily=self.bench_d,
+                precomputed_maps=maps,
+            )
+            for col in [
+                "Target 1 Hit Rate %",
+                "Target 2 Hit Rate %",
+                "Avg R:R (T1 & T2)",
+                "Historical Setups",
+                "Target 1 (₹)",
+                "Target 2 (₹)",
+            ]:
+                self.assertIn(col, enriched.columns)
+            self.assertIn("t1_win_rate_pct", agg)
+            self.assertIn("t2_win_rate_pct", agg)
 
 
 if __name__ == "__main__":

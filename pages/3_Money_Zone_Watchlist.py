@@ -207,6 +207,7 @@ with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     * 🔮 **[Money Zone Watchlist (Current)](/3_Money_Zone_Watchlist)**
     * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
     * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
+    * 📈 **[Index Command Center](/6_Index_Tracker)**
     """)
 
 # Stock Universe Presets
