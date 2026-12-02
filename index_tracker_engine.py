@@ -12,10 +12,19 @@ spanning both groups cleanly without duplicate rows, plus equal-weight F&O proxy
   - Intraday (15m / 1H) and Daily / Weekly Candlestick OHLC ingestion for deep-dive charts.
 """
 
+import importlib
 from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+import fibonacci_screener_v2
+import monthly_pivot_engine
+import sector_rotation_engine
+
+importlib.reload(fibonacci_screener_v2)
+importlib.reload(monthly_pivot_engine)
+importlib.reload(sector_rotation_engine)
 
 from fibonacci_screener_v2 import calculate_fractal_pivots, get_fibonacci_array
 from monthly_pivot_engine import _compute_floor_pivot_dict, calculate_monthly_pivots, standardize_columns

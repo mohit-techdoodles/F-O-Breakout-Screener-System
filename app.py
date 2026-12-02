@@ -1177,7 +1177,7 @@ with tab3:
 
     with tab3_sub2:
         st.subheader("🔴 Monday Weekly R1 1st-Hour Rejection & Resistance Confluence Scanner")
-        st.caption("Module: `Monday_R1_Rejection_Scanner` | Detects opening-hour (09:15-10:15 AM IST) bearish rejections at Weekly R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
+        st.caption(r"Module: `Monday_R1_Rejection_Scanner` | Detects opening-hour (09:15-10:15 AM IST) bearish rejections at Weekly R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
 
         c1, c2, c3 = st.columns(3)
         with c1:

@@ -25,6 +25,7 @@ This page runs completely independently and leaves existing screener pages (app.
 """
 
 import datetime
+import importlib
 from zoneinfo import ZoneInfo
 from typing import Dict, List, Any
 import numpy as np
@@ -32,12 +33,19 @@ import pandas as pd
 import streamlit as st
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
+import screener_v2_engine
+import swing_optimization_filters
+import fib_confluence_winrate
+
+importlib.reload(screener_v2_engine)
+importlib.reload(swing_optimization_filters)
+importlib.reload(fib_confluence_winrate)
+
 from screener_v2_engine import (
     fetch_universe_data_v2,
     fetch_daily_1y_data_v2,
     fetch_intraday_data_v2
 )
-import swing_optimization_filters
 from fib_confluence_winrate import (
     fetch_2y_data_for_symbols,
     precompute_prior_day_maps_for_cache,

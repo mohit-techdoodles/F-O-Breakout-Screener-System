@@ -43,7 +43,7 @@ def normalize_1h_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     # Standardize column casing
     col_map = {c: c.capitalize() for c in out.columns}
-    out.rename(columns=col_map, inplace=True)
+    out = out.rename(columns=col_map)
 
     out = out.dropna(subset=["Open", "High", "Low", "Close"]).copy()
     if out.empty:

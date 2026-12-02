@@ -1363,7 +1363,7 @@ with tab3:
 
     with mz_sub2:
         st.markdown("##### ⚡ Monday Weekly R1 1st-Hour (09:15–10:15 AM IST) Rejection & Resistance Confluence Scanner")
-        st.caption("Module: `Monday_R1_Rejection_Scanner` | Combines Weekly R1 with Monday opening-hour candle action. Detects bearish rejections at R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
+        st.caption(r"Module: `Monday_R1_Rejection_Scanner` | Combines Weekly R1 with Monday opening-hour candle action. Detects bearish rejections at R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
 
         # Controls
         col_mr1, col_mr2, col_mr3 = st.columns([1, 1, 1])

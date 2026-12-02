@@ -14,11 +14,18 @@ Option 1 (Full Index Command Center):
 """
 
 import datetime
+import importlib
 from typing import Dict, List, Any
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+
+import index_tracker_engine
+import sector_rotation_engine
+
+importlib.reload(index_tracker_engine)
+importlib.reload(sector_rotation_engine)
 
 from index_tracker_engine import (
     INDEX_UNIVERSE_CONFIG,
@@ -26,7 +33,6 @@ from index_tracker_engine import (
     fetch_index_chart_ohlc,
     build_index_command_center_snapshot,
 )
-import sector_rotation_engine
 from sector_rotation_engine import RotationConfig, load_rotation_parquet
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
