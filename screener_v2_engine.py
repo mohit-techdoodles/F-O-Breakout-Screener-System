@@ -1305,6 +1305,7 @@ def fetch_universe_data_v2(
             "Is_Golden_Pivot_Bullish": fib_v2["is_golden_pivot_bullish"],
             "Is_Golden_Pivot_Bearish": fib_v2["is_golden_pivot_bearish"],
             "Golden_Pivot_Zone": fib_v2["golden_pivot_zone"],
+            "Golden_Pivot_Tag": fib_v2.get("golden_pivot_tag", "None"),
             "Is_Camarilla_Trap_Bull": fib_v2["is_camarilla_trap_bull"],
             "Is_Camarilla_Trap_Bear": fib_v2["is_camarilla_trap_bear"],
             "Camarilla_Trap_Level": fib_v2["camarilla_trap_level"],

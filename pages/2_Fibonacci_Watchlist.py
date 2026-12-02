@@ -475,12 +475,12 @@ categories_data[5] = {
     "icon": "⭐",
     "name": "The 'Golden Pivot' Confluence (Fib + Pivots + Value Area)",
     "group": "Part II: High Beta Confluences",
-    "desc": "High-probability reversal setup where 1H Fib 0.618/0.500 aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC). Includes live 2-Year (730d) Target 1 (1.272) & Target 2 (1.618) backtest win rates.",
+    "desc": "Breakout & reversal confluence where 1H Fib aligns within ±0.5% of Daily Support/Resistance Pivots AND Previous Day Value Area (VAL/VAH/POC). Crossing above Resistance GP flips Bullish; breaking below Support GP flips Bearish. Includes live 2-Year (730d) Target 1 (1.272) & Target 2 (1.618) backtest win rates.",
     "df": df_cat5,
     "winrate_stats": cat5_stats,
     "display_cols": [
         "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
-        "Golden_Pivot_Zone", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish", "PD_VAL", "PD_VAH", "Spot_Close"
+        "Golden_Pivot_Zone", "Golden_Pivot_Tag", "Is_Golden_Pivot_Bullish", "Is_Golden_Pivot_Bearish", "PD_VAL", "PD_VAH", "Spot_Close"
     ],
     "fmt": {
         "LTP": "₹{:.2f}", "Chg%": "{:+.2f}%", **_COMMON_WINRATE_FMT,

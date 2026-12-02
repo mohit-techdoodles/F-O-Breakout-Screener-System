@@ -644,6 +644,7 @@ def compute_category5_winrate_for_symbol(
     df_1h = standardize_columns(df_1h)
     highs = df_1h["High"].values.astype(float)
     lows = df_1h["Low"].values.astype(float)
+    closes = df_1h["Close"].values.astype(float)
     n = len(df_1h)
 
     if hasattr(df_1h.index, "date"):
@@ -685,23 +686,38 @@ def compute_category5_winrate_for_symbol(
 
         if vp is not None and piv_ohlc is not None:
             ph, pl, pc = piv_ohlc
+            bar_close = float(closes[i])
             is_b, is_s, gp_zone = calculate_golden_pivot_confluence(
                 f500, f618, f786, ph, pl, pc,
                 vp.get("PD_VAL", np.nan), vp.get("PD_VAH", np.nan), vp.get("PD_POC", np.nan),
                 tolerance_pct=tolerance_pct,
+                ltp=bar_close,
             )
             if not (is_b or is_s) or np.isnan(gp_zone):
                 continue
             dir5 = 1 if (is_b and not is_s) else (-1 if (is_s and not is_b) else direction)
-            entry_lvl = float(gp_zone)
+            zone_lvl = float(gp_zone)
+            entry_lvl = bar_close
         else:
             dir5 = direction
-            entry_lvl = float((f500 + f618) / 2.0)
+            zone_lvl = float((f500 + f618) / 2.0)
+            entry_lvl = zone_lvl
 
-        if lows[i] <= entry_lvl * 1.005 and highs[i] >= entry_lvl * 0.995:
-            t1_5 = (sl_val + 1.272 * rng) if dir5 == 1 else (sh - 1.272 * rng)
-            t2_5 = (sl_val + 1.618 * rng) if dir5 == 1 else (sh - 1.618 * rng)
-            sl_5 = (sl_val * 0.998) if dir5 == 1 else (sh * 1.002)
+        if lows[i] <= zone_lvl * 1.005 and highs[i] >= zone_lvl * 0.995:
+            if dir5 == 1:
+                t1_5 = sl_val + 1.272 * rng
+                t2_5 = sl_val + 1.618 * rng
+                if t1_5 <= entry_lvl:
+                    t1_5 = entry_lvl + 0.272 * rng
+                    t2_5 = entry_lvl + 0.618 * rng
+                sl_5 = min(sl_val * 0.998, zone_lvl * 0.995)
+            else:
+                t1_5 = sh - 1.272 * rng
+                t2_5 = sh - 1.618 * rng
+                if t1_5 >= entry_lvl:
+                    t1_5 = entry_lvl - 0.272 * rng
+                    t2_5 = entry_lvl - 0.618 * rng
+                sl_5 = max(sh * 1.002, zone_lvl * 1.005)
 
             sim = _simulate_option1_trade(dir5, i, entry_lvl, sl_5, t1_5, t2_5, highs, lows)
             if sim is not None:

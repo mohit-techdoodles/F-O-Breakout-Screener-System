@@ -350,6 +350,90 @@ def calculate_fib_rejection_wicks(
 # PART II: HIGH BETA F&O CONFLUENCE FILTERS (POINTS 5 - 10)
 # =====================================================================
 
+def evaluate_golden_pivot_confluence(
+    fib_0500: float,
+    fib_0618: float,
+    fib_0786: float,
+    prev_h: float,
+    prev_l: float,
+    prev_c: float,
+    pd_val: float,
+    pd_vah: float,
+    pd_poc: float,
+    tolerance_pct: float = 0.005,
+    ltp: Optional[float] = None
+) -> Tuple[bool, bool, float, str]:
+    """
+    Point 5: Intraday: The "Golden Pivot" Confluence Filter (Breakout + Reversal Aware)
+    1. Support Confluence: 1H Fib 0.618 or 0.500 within ±0.5% of Daily Support Pivot (S1 or S2)
+       AND within ±0.5% of Previous Day's VAL or POC.
+       - LTP >= Zone (or LTP omitted): Bullish Support Bounce / Hold
+       - LTP < Zone: Bearish Breakdown below Support Golden Pivot
+    2. Resistance Confluence: 1H Fib 0.618 or 0.786 within ±0.5% of Daily Resistance Pivot (R1 or R2)
+       AND within ±0.5% of Previous Day's VAH.
+       - LTP > Zone: Bullish Breakout (Crossed above Resistance Golden Pivot)
+       - LTP <= Zone (or LTP omitted): Bearish Rejection at Resistance Golden Pivot
+    """
+    if any(np.isnan([prev_h, prev_l, prev_c])) or prev_h <= prev_l:
+        return False, False, np.nan, "None"
+
+    # Standard Floor Pivots
+    p = (prev_h + prev_l + prev_c) / 3.0
+    s1 = 2.0 * p - prev_h
+    s2 = p - (prev_h - prev_l)
+    r1 = 2.0 * p - prev_l
+    r2 = p + (prev_h - prev_l)
+
+    support_zone = np.nan
+    resist_zone = np.nan
+
+    # 1. Support Golden Pivot check (Fib 0.618/0.500 + S1/S2 + VAL/POC)
+    for fib in [fib_0618, fib_0500]:
+        if np.isnan(fib) or fib <= 0:
+            continue
+        s_match = next((s for s in (s1, s2) if abs(fib - s) / fib <= tolerance_pct), None)
+        va_match = next(
+            (va for va in (pd_val, pd_poc) if not np.isnan(va) and va > 0 and abs(fib - va) / fib <= tolerance_pct),
+            None,
+        )
+        if s_match is not None and va_match is not None:
+            support_zone = round(float(np.median([fib, s_match, va_match])), 2)
+            break
+
+    # 2. Resistance Golden Pivot check (Fib 0.618/0.786 + R1/R2 + VAH)
+    for fib in [fib_0618, fib_0786]:
+        if np.isnan(fib) or fib <= 0:
+            continue
+        r_match = next((r for r in (r1, r2) if abs(fib - r) / fib <= tolerance_pct), None)
+        va_match = pd_vah if (not np.isnan(pd_vah) and pd_vah > 0 and abs(fib - pd_vah) / fib <= tolerance_pct) else None
+        if r_match is not None and va_match is not None:
+            resist_zone = round(float(np.median([fib, r_match, va_match])), 2)
+            break
+
+    has_sup = not np.isnan(support_zone)
+    has_res = not np.isnan(resist_zone)
+    if not has_sup and not has_res:
+        return False, False, np.nan, "None"
+
+    has_ltp = ltp is not None and not np.isnan(ltp) and float(ltp) > 0
+    ltp_val = float(ltp) if has_ltp else np.nan
+
+    if has_sup and has_res and has_ltp:
+        use_support = abs(ltp_val - support_zone) <= abs(ltp_val - resist_zone)
+    else:
+        use_support = has_sup
+
+    if use_support:
+        if has_ltp and ltp_val < support_zone:
+            return False, True, support_zone, "🔻 Bearish Breakdown (< Support GP)"
+        return True, False, support_zone, "🟢 Bullish Support (At/Above Support GP)"
+
+    # Resistance Golden Pivot: crossing above flips to Bullish Breakout
+    if has_ltp and ltp_val > resist_zone:
+        return True, False, resist_zone, "🚀 Bullish Breakout (> Resistance GP)"
+    return False, True, resist_zone, "🔴 Bearish Rejection (At/Below Resistance GP)"
+
+
 def calculate_golden_pivot_confluence(
     fib_0500: float,
     fib_0618: float,
@@ -360,72 +444,26 @@ def calculate_golden_pivot_confluence(
     pd_val: float,
     pd_vah: float,
     pd_poc: float,
-    tolerance_pct: float = 0.005
+    tolerance_pct: float = 0.005,
+    ltp: Optional[float] = None
 ) -> Tuple[bool, bool, float]:
     """
-    Point 5: Intraday: The "Golden Pivot" Confluence Filter
-    Bullish Setup: 1H Fib 0.618 or 0.500 within ±0.5% of Daily Support Pivot (S1 or S2)
-                   AND within ±0.5% of Previous Day's VAL or POC.
-    Bearish Setup: 1H Fib 0.618 or 0.786 within ±0.5% of Daily Resistance Pivot (R1 or R2)
-                   AND within ±0.5% of Previous Day's VAH.
+    Backward-compatible 3-tuple wrapper around `evaluate_golden_pivot_confluence`.
     """
-    if any(np.isnan([prev_h, prev_l, prev_c])) or prev_h <= prev_l:
-        return False, False, np.nan
-
-    # Standard Floor Pivots
-    p = (prev_h + prev_l + prev_c) / 3.0
-    s1 = 2.0 * p - prev_h
-    s2 = p - (prev_h - prev_l)
-    r1 = 2.0 * p - prev_l
-    r2 = p + (prev_h - prev_l)
-
-    is_bull = False
-    is_bear = False
-    zone_prices = []
-
-    # Bullish check
-    for fib in [fib_0618, fib_0500]:
-        if np.isnan(fib) or fib <= 0:
-            continue
-        # Support pivot match
-        s_match = None
-        for s in [s1, s2]:
-            if abs(fib - s) / fib <= tolerance_pct:
-                s_match = s
-                break
-        # Value Area match (VAL or POC)
-        va_match = None
-        for va in [pd_val, pd_poc]:
-            if not np.isnan(va) and va > 0 and abs(fib - va) / fib <= tolerance_pct:
-                va_match = va
-                break
-
-        if s_match is not None and va_match is not None:
-            is_bull = True
-            zone_prices = [fib, s_match, va_match]
-            break
-
-    # Bearish check
-    if not is_bull:
-        for fib in [fib_0618, fib_0786]:
-            if np.isnan(fib) or fib <= 0:
-                continue
-            r_match = None
-            for r in [r1, r2]:
-                if abs(fib - r) / fib <= tolerance_pct:
-                    r_match = r
-                    break
-            va_match = None
-            if not np.isnan(pd_vah) and pd_vah > 0 and abs(fib - pd_vah) / fib <= tolerance_pct:
-                va_match = pd_vah
-
-            if r_match is not None and va_match is not None:
-                is_bear = True
-                zone_prices = [fib, r_match, va_match]
-                break
-
-    zone = float(np.median(zone_prices)) if zone_prices else np.nan
-    return is_bull, is_bear, round(zone, 2) if not np.isnan(zone) else np.nan
+    is_bull, is_bear, zone, _ = evaluate_golden_pivot_confluence(
+        fib_0500=fib_0500,
+        fib_0618=fib_0618,
+        fib_0786=fib_0786,
+        prev_h=prev_h,
+        prev_l=prev_l,
+        prev_c=prev_c,
+        pd_val=pd_val,
+        pd_vah=pd_vah,
+        pd_poc=pd_poc,
+        tolerance_pct=tolerance_pct,
+        ltp=ltp,
+    )
+    return is_bull, is_bear, zone
 
 
 def calculate_camarilla_reversal_trap(
@@ -842,6 +880,7 @@ def calculate_fibonacci_v2_enhancements(
         "is_golden_pivot_bullish": False,
         "is_golden_pivot_bearish": False,
         "golden_pivot_zone": np.nan,
+        "golden_pivot_tag": "None",
         # Point 6: Camarilla Trap
         "is_camarilla_trap_bull": False,
         "is_camarilla_trap_bear": False,
@@ -1011,13 +1050,15 @@ def calculate_fibonacci_v2_enhancements(
     pd_vah = vp.get("PD_VAH", np.nan)
     pd_poc = vp.get("PD_POC", poc_val)
 
-    # Point 5: Golden Pivot Confluence
-    is_gp_bull, is_gp_bear, gp_zone = calculate_golden_pivot_confluence(
-        fib_0500, fib_0618, fib_0786, prev_h, prev_l, prev_c, pd_val, pd_vah, pd_poc, tolerance_pct=cluster_tol
+    # Point 5: Golden Pivot Confluence (Breakout + Reversal Aware)
+    is_gp_bull, is_gp_bear, gp_zone, gp_tag = evaluate_golden_pivot_confluence(
+        fib_0500, fib_0618, fib_0786, prev_h, prev_l, prev_c, pd_val, pd_vah, pd_poc,
+        tolerance_pct=cluster_tol, ltp=ltp
     )
     default_res["is_golden_pivot_bullish"] = is_gp_bull
     default_res["is_golden_pivot_bearish"] = is_gp_bear
     default_res["golden_pivot_zone"] = gp_zone
+    default_res["golden_pivot_tag"] = gp_tag
 
     # Point 6: Camarilla Reversal Trap
     is_cam_bull, is_cam_bear, cam_trap_lvl, cam_tag = calculate_camarilla_reversal_trap(
