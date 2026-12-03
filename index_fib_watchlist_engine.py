@@ -1,0 +1,573 @@
+"""
+Module: index_fib_watchlist_engine.py
+Index & Sector Fibonacci Watchlist Engine (20 Directional NSE Indices — Excludes India VIX).
+
+Reuses the core multi-timeframe, Fibonacci V2, Volume/TPO Profile, Swing Optimization,
+and 2-Year (730d) Option 1 Backtest engines from:
+  - screener_v2_engine.py
+  - fibonacci_screener_v2.py
+  - swing_optimization_filters.py
+  - fib_confluence_winrate.py
+  - index_tracker_engine.py
+"""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import importlib
+from typing import Dict, List, Optional, Tuple, Any
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+import index_tracker_engine
+import sector_rotation_engine
+import screener_v2_engine
+import fibonacci_screener_v2
+import swing_optimization_filters
+import fib_confluence_winrate
+import volume_profile
+
+importlib.reload(index_tracker_engine)
+importlib.reload(sector_rotation_engine)
+importlib.reload(screener_v2_engine)
+importlib.reload(fibonacci_screener_v2)
+importlib.reload(swing_optimization_filters)
+importlib.reload(fib_confluence_winrate)
+importlib.reload(volume_profile)
+
+from index_tracker_engine import INDEX_UNIVERSE_CONFIG, _slice_ticker_ohlc
+from sector_rotation_engine import MEDIA_PROXY_CONSTITUENTS
+from screener_v2_engine import (
+    calculate_mtf_v2,
+    calculate_volume_and_derivatives_v2,
+    calculate_weekly_money_zone_v2,
+)
+from volume_profile import calculate_volume_profile
+from fib_confluence_winrate import (
+    BENCHMARK_STATS,
+    standardize_columns,
+    precompute_prior_day_maps_for_cache,
+    enrich_category_dataframe_with_winrate,
+)
+
+
+# =====================================================================
+# 1. DIRECTIONAL INDEX UNIVERSE (20 INDICES — INDIA VIX EXCLUDED)
+# =====================================================================
+
+INDEX_FIB_UNIVERSE: Dict[str, Dict[str, Any]] = {
+    k: v for k, v in INDEX_UNIVERSE_CONFIG.items() if k != "INDIA_VIX"
+}
+
+BROAD_INDEX_KEYS: List[str] = [
+    k for k, v in INDEX_FIB_UNIVERSE.items() if v.get("is_broad")
+]
+
+SECTOR_INDEX_KEYS: List[str] = [
+    k for k, v in INDEX_FIB_UNIVERSE.items() if v.get("is_sector")
+]
+
+
+def get_index_fib_keys(scope_choice: str) -> List[str]:
+    """Returns directional index keys matching the sidebar universe scope."""
+    if scope_choice.startswith("Broad Market"):
+        return list(BROAD_INDEX_KEYS)
+    if scope_choice.startswith("Sectoral"):
+        return list(SECTOR_INDEX_KEYS)
+    return list(INDEX_FIB_UNIVERSE.keys())
+
+
+# =====================================================================
+# 2. EQUAL-WEIGHT MEDIA PROXY & MULTI-TIMEFRAME DATA INGESTION
+# =====================================================================
+
+def synthesize_equal_weight_ohlcv(
+    constituent_dfs: Dict[str, pd.DataFrame],
+    base_value: float = 1000.0
+) -> pd.DataFrame:
+    """
+    Constructs an equal-weight normalized OHLCV DataFrame (anchored at base_value)
+    from Media F&O constituents (`SUNTV`, `PVRINOX`), preserving combined Volume when available.
+    """
+    valid: Dict[str, pd.DataFrame] = {}
+    for sym, d in constituent_dfs.items():
+        if d is None or d.empty:
+            continue
+        std = standardize_columns(d)
+        if not all(c in std.columns for c in ("Open", "High", "Low", "Close")):
+            continue
+        cols = ["Open", "High", "Low", "Close"] + (["Volume"] if "Volume" in std.columns else [])
+        clean = std[cols].dropna(subset=["Open", "High", "Low", "Close"]).copy()
+        if "Volume" not in clean.columns:
+            clean["Volume"] = 0.0
+        else:
+            clean["Volume"] = clean["Volume"].fillna(0.0)
+        if clean.index.tz is not None:
+            clean.index = clean.index.tz_localize(None)
+        clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+        if len(clean) >= 5 and float(clean["Close"].iloc[0]) > 0:
+            base_c = float(clean["Close"].iloc[0])
+            norm = pd.DataFrame(index=clean.index)
+            for c in ("Open", "High", "Low", "Close"):
+                norm[c] = clean[c].astype(float) / base_c * float(base_value)
+            norm["Volume"] = clean["Volume"].astype(float)
+            valid[sym] = norm
+
+    if not valid:
+        return pd.DataFrame()
+
+    common_idx = None
+    for df_c in valid.values():
+        common_idx = df_c.index if common_idx is None else common_idx.intersection(df_c.index)
+    if common_idx is None or len(common_idx) < 5:
+        return pd.DataFrame()
+
+    common_idx = common_idx.sort_values()
+    n_parts = float(len(valid))
+    ohlc_sum = sum(df_c.loc[common_idx, ["Open", "High", "Low", "Close"]] for df_c in valid.values()) / n_parts
+    vol_sum = sum(df_c.loc[common_idx, "Volume"] for df_c in valid.values())
+
+    synth = ohlc_sum.copy()
+    synth["Volume"] = vol_sum
+    synth["High"] = np.maximum(synth["High"], np.maximum(synth["Open"], synth["Close"]))
+    synth["Low"] = np.minimum(synth["Low"], np.minimum(synth["Open"], synth["Close"]))
+    return synth
+
+
+def _slice_ohlcv_ticker(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """Slices a 5-column OHLCV DataFrame for a single ticker from a batch download."""
+    df = _slice_ticker_ohlc(raw, ticker)
+    if df.empty:
+        return df
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    else:
+        df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def fetch_index_live_data(
+    index_keys: List[str],
+    timeframe: str = "5m"
+) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
+    """
+    Batch-downloads 5d intraday (`timeframe`) and 1y daily OHLCV DataFrames
+    for the requested directional NSE Indices.
+    Returns `(intra_map, daily_map)` keyed by `index_key`.
+    """
+    clean_keys = [k for k in index_keys if k in INDEX_FIB_UNIVERSE]
+    if not clean_keys:
+        return {}, {}
+
+    tickers = [
+        INDEX_FIB_UNIVERSE[k]["feed_symbol"]
+        for k in clean_keys
+        if INDEX_FIB_UNIVERSE[k]["feed_symbol"] != "CUSTOM_EW_MEDIA"
+    ]
+    needs_media = "NIFTY_MEDIA" in clean_keys
+    media_tickers = [f"{s}.NS" for s in MEDIA_PROXY_CONSTITUENTS] if needs_media else []
+    all_tickers = list(dict.fromkeys(tickers + media_tickers))
+
+    intra_period = "5d" if timeframe in ("5m", "15m") else "1mo"
+
+    try:
+        raw_intra = yf.download(all_tickers, period=intra_period, interval=timeframe, auto_adjust=True, progress=False, threads=True)
+    except Exception:
+        raw_intra = pd.DataFrame()
+
+    try:
+        raw_daily = yf.download(all_tickers, period="1y", interval="1d", auto_adjust=True, progress=False, threads=True)
+    except Exception:
+        raw_daily = pd.DataFrame()
+
+    intra_map: Dict[str, pd.DataFrame] = {}
+    daily_map: Dict[str, pd.DataFrame] = {}
+
+    for k in clean_keys:
+        feed = INDEX_FIB_UNIVERSE[k]["feed_symbol"]
+        if feed == "CUSTOM_EW_MEDIA":
+            continue
+        df_i = _slice_ohlcv_ticker(raw_intra, feed)
+        if df_i.empty:
+            try:
+                df_i = _slice_ohlcv_ticker(
+                    yf.download(feed, period=intra_period, interval=timeframe, auto_adjust=True, progress=False),
+                    feed,
+                )
+            except Exception:
+                df_i = pd.DataFrame()
+        df_d = _slice_ohlcv_ticker(raw_daily, feed)
+        if df_d.empty:
+            try:
+                df_d = _slice_ohlcv_ticker(
+                    yf.download(feed, period="1y", interval="1d", auto_adjust=True, progress=False),
+                    feed,
+                )
+            except Exception:
+                df_d = pd.DataFrame()
+
+        if not df_i.empty:
+            intra_map[k] = df_i
+        if not df_d.empty:
+            daily_map[k] = df_d
+
+    if needs_media:
+        m_intra_parts = {s: _slice_ohlcv_ticker(raw_intra, f"{s}.NS") for s in MEDIA_PROXY_CONSTITUENTS}
+        m_daily_parts = {s: _slice_ohlcv_ticker(raw_daily, f"{s}.NS") for s in MEDIA_PROXY_CONSTITUENTS}
+        m_intra = synthesize_equal_weight_ohlcv(m_intra_parts, base_value=1000.0)
+        m_daily = synthesize_equal_weight_ohlcv(m_daily_parts, base_value=1000.0)
+        if not m_intra.empty:
+            intra_map["NIFTY_MEDIA"] = m_intra
+        if not m_daily.empty:
+            daily_map["NIFTY_MEDIA"] = m_daily
+
+    return intra_map, daily_map
+
+
+def fetch_index_2y_data_for_winrate(
+    index_keys: List[str],
+    max_workers: int = 6
+) -> Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]:
+    """
+    Fetches 730d 1-hour (`60m`) and 3y daily (`1d`) bars for qualifying NSE indices.
+    Returns `Dict[index_key -> (df_1h, df_d)]`.
+    """
+    unique_keys = sorted(set(k for k in index_keys if k in INDEX_FIB_UNIVERSE))
+    results: Dict[str, Tuple[pd.DataFrame, pd.DataFrame]] = {}
+    if not unique_keys:
+        return results
+
+    def _download_one(idx_key: str) -> Tuple[str, pd.DataFrame, pd.DataFrame]:
+        feed = INDEX_FIB_UNIVERSE[idx_key]["feed_symbol"]
+        if feed == "CUSTOM_EW_MEDIA":
+            m_tickers = [f"{s}.NS" for s in MEDIA_PROXY_CONSTITUENTS]
+            try:
+                raw_h = yf.download(m_tickers, period="730d", interval="60m", auto_adjust=True, progress=False, threads=True)
+                df_1h = synthesize_equal_weight_ohlcv({s: _slice_ohlcv_ticker(raw_h, f"{s}.NS") for s in MEDIA_PROXY_CONSTITUENTS})
+            except Exception:
+                df_1h = pd.DataFrame()
+            try:
+                raw_d = yf.download(m_tickers, period="3y", interval="1d", auto_adjust=True, progress=False, threads=True)
+                df_d = synthesize_equal_weight_ohlcv({s: _slice_ohlcv_ticker(raw_d, f"{s}.NS") for s in MEDIA_PROXY_CONSTITUENTS})
+            except Exception:
+                df_d = pd.DataFrame()
+            return idx_key, df_1h, df_d
+
+        try:
+            df_1h = _slice_ohlcv_ticker(
+                yf.download(feed, period="730d", interval="60m", auto_adjust=True, progress=False),
+                feed,
+            )
+        except Exception:
+            df_1h = pd.DataFrame()
+        try:
+            df_d = _slice_ohlcv_ticker(
+                yf.download(feed, period="3y", interval="1d", auto_adjust=True, progress=False),
+                feed,
+            )
+        except Exception:
+            df_d = pd.DataFrame()
+
+        if (df_d is None or df_d.empty) and df_1h is not None and not df_1h.empty:
+            try:
+                df_d = df_1h.resample("1D").agg({
+                    "Open": "first",
+                    "High": "max",
+                    "Low": "min",
+                    "Close": "last",
+                    "Volume": "sum",
+                }).dropna(subset=["Close"])
+            except Exception:
+                pass
+        return idx_key, df_1h, df_d
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_keys))) as executor:
+        futures = [executor.submit(_download_one, k) for k in unique_keys]
+        for fut in as_completed(futures):
+            try:
+                k, df_1h, df_d = fut.result()
+                results[k] = (df_1h, df_d)
+            except Exception:
+                pass
+
+    return results
+
+
+# =====================================================================
+# 3. FULL 13-CATEGORY INDEX UNIVERSE EVALUATION
+# =====================================================================
+
+def evaluate_index_universe_v2(
+    index_keys: List[str],
+    timeframe: str = "5m",
+    intra_map: Optional[Dict[str, pd.DataFrame]] = None,
+    daily_map: Optional[Dict[str, pd.DataFrame]] = None,
+    df_benchmark: Optional[pd.DataFrame] = None,
+    benchmark_name: str = "NIFTY_TOTAL_MARKET",
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Runs the complete 13-category Fibonacci, Confluence & Swing Optimization pipeline
+    across all directional NSE Indices & Sectors (excluding India VIX).
+    Uses identical math/filters to `screener_v2_engine.fetch_universe_data_v2`,
+    replacing equity futures fields with Index Category Group & Role.
+    """
+    clean_keys = [k for k in index_keys if k in INDEX_FIB_UNIVERSE]
+    if not clean_keys:
+        return pd.DataFrame(), {}
+
+    if intra_map is None or daily_map is None:
+        dl_intra, dl_daily = fetch_index_live_data(clean_keys, timeframe=timeframe)
+        if intra_map is None:
+            intra_map = dl_intra
+        if daily_map is None:
+            daily_map = dl_daily
+
+    if df_benchmark is None or df_benchmark.empty:
+        try:
+            df_benchmark = swing_optimization_filters.fetch_benchmark_daily_data(benchmark_name)
+        except Exception:
+            df_benchmark = pd.DataFrame()
+
+    records: List[Dict[str, Any]] = []
+    live_date_str = "N/A"
+
+    for idx_key in clean_keys:
+        meta_cfg = INDEX_FIB_UNIVERSE[idx_key]
+        sub_intra = intra_map.get(idx_key, pd.DataFrame())
+        sub_1y = daily_map.get(idx_key, pd.DataFrame())
+
+        if sub_intra is None or sub_intra.empty or len(sub_intra) < 5:
+            continue
+
+        dates = sorted(list(set(sub_intra.index.date)))
+        if len(dates) < 2:
+            continue
+
+        curr_date = dates[-1]
+        prev_date = dates[-2]
+        live_date_str = str(curr_date)
+
+        prev_candles = sub_intra[sub_intra.index.date == prev_date]
+        curr_candles = sub_intra[sub_intra.index.date == curr_date]
+        if prev_candles.empty or curr_candles.empty:
+            continue
+
+        vp = calculate_volume_profile(prev_candles)
+        if np.isnan(vp["PD_VAH"]) or np.isnan(vp["PD_VAL"]):
+            continue
+
+        ltp = round(float(curr_candles["Close"].iloc[-1]), 2)
+        day_high = round(float(curr_candles["High"].max()), 2)
+        day_low = round(float(curr_candles["Low"].min()), 2)
+        prev_close = round(float(prev_candles["Close"].iloc[-1]), 2)
+        chg_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+        day_vol = float(curr_candles["Volume"].sum()) if "Volume" in curr_candles.columns else 0.0
+        if day_vol <= 0 and sub_1y is not None and not sub_1y.empty and "Volume" in sub_1y.columns:
+            day_vol = float(sub_1y["Volume"].iloc[-1])
+
+        prev_h = float(prev_candles["High"].max())
+        prev_l = float(prev_candles["Low"].min())
+        mtf_info = calculate_mtf_v2(sub_intra, pdh_fallback=prev_h, pdl_fallback=prev_l)
+
+        day_range = max(day_high - day_low, 1e-6)
+        spot_range_pos = round((ltp - day_low) / day_range, 2) if day_high > day_low else 0.5
+
+        df_w = None
+        if sub_1y is not None and not sub_1y.empty and len(sub_1y) >= 15:
+            try:
+                df_w = sub_1y.resample("W-FRI").agg({
+                    "Open": "first",
+                    "High": "max",
+                    "Low": "min",
+                    "Close": "last",
+                    "Volume": "sum",
+                }).dropna(subset=["Close"])
+            except Exception:
+                df_w = None
+
+        vol_deriv = calculate_volume_and_derivatives_v2(sub_1y, curr_day_vol=day_vol, ltp=ltp, prev_close=prev_close)
+        weekly_mz = calculate_weekly_money_zone_v2(sub_1y, ltp=ltp, df_w=df_w)
+
+        try:
+            fib_v2 = fibonacci_screener_v2.calculate_fibonacci_v2_enhancements(
+                sub_intra=sub_intra,
+                sub_1y=sub_1y,
+                prev_candles=prev_candles,
+                curr_candles=curr_candles,
+                ltp=ltp,
+                vp=vp,
+                is_opt_c_breakin=mtf_info.get("opt_c_breakin", False),
+                df_w=df_w,
+                df_15m=mtf_info.get("df_15m_all"),
+            )
+        except TypeError:
+            fib_v2 = fibonacci_screener_v2.calculate_fibonacci_v2_enhancements(
+                sub_intra=sub_intra,
+                sub_1y=sub_1y,
+                prev_candles=prev_candles,
+                curr_candles=curr_candles,
+                ltp=ltp,
+                vp=vp,
+                is_opt_c_breakin=mtf_info.get("opt_c_breakin", False),
+            )
+
+        try:
+            swing_opt = swing_optimization_filters.evaluate_swing_optimization(
+                stock_df=sub_1y,
+                benchmark_df=df_benchmark,
+                fib_v2=fib_v2,
+                weekly_mz=weekly_mz,
+                ltp=ltp,
+                prev_close=prev_close,
+                rvol=vol_deriv.get("rvol", 1.0),
+            )
+        except Exception:
+            swing_opt = {
+                "is_long_buildup_2d": False, "is_short_buildup_2d": False,
+                "oi_2d_change_pct": 0.0, "price_2d_delta_pct": 0.0, "oi_buildup_2d": "Neutral",
+                "is_rs_outperforming": False, "is_rs_underperforming": False,
+                "rs_alpha_pct": 0.0, "ret_stock_14d": 0.0, "ret_index_14d": 0.0, "rs_status": "Neutral",
+                "is_nr7": False, "is_bb_squeeze": False, "is_coiled_spring": False,
+                "bb_width_pct": 0.0, "bb_width_120_avg_pct": 0.0, "coiled_spring_tag": "Normal",
+            }
+
+        records.append({
+            "Index_Key": idx_key,
+            "Symbol": meta_cfg["name"],
+            "Feed_Symbol": meta_cfg["feed_symbol"],
+            "Category_Group": meta_cfg["group"],
+            "Index_Role": meta_cfg["role"],
+            "Is_Broad": bool(meta_cfg["is_broad"]),
+            "Is_Sector": bool(meta_cfg["is_sector"]),
+            "LTP": ltp,
+            "Chg%": round(chg_pct, 2),
+            "Spot_Close": ltp,
+            "Spot_Range_Pos": spot_range_pos,
+            "Day_High": day_high,
+            "Day_Low": day_low,
+            "PD_VAH": round(float(vp["PD_VAH"]), 2),
+            "PD_VAL": round(float(vp["PD_VAL"]), 2),
+            "PD_POC": round(float(vp["PD_POC"]), 2),
+            "RVOL": vol_deriv["rvol"],
+            "RVOL_Tag": f"🔥 {vol_deriv['rvol']}x" if vol_deriv["is_rvol_valid"] else f"{vol_deriv['rvol']}x",
+            "Is_Cluster_Active": fib_v2["is_cluster_active"],
+            "Cluster_Level_Price": fib_v2["cluster_level_price"],
+            "Cluster_Labels": fib_v2["cluster_labels"],
+            "Is_Ext_Breakout": fib_v2["is_ext_breakout"],
+            "Ext_Target_1": fib_v2["ext_target_1"],
+            "Ext_Target_2": fib_v2["ext_target_2"],
+            "Dist_To_Ext_1%": fib_v2["dist_to_ext_1_pct"],
+            "Ext_Setup_Tag": fib_v2["ext_setup_tag"],
+            "Vol_Fib_Confluence_Flag": fib_v2["vol_fib_confluence_flag"],
+            "Confluence_Node_Type": fib_v2["confluence_node_type"],
+            "Confluence_Node_Price": fib_v2["confluence_node_price"],
+            "Is_Fib_Rejection": fib_v2["is_fib_rejection"],
+            "Rejection_Level": fib_v2["rejection_level"],
+            "Rejection_Wick%": fib_v2["rejection_wick_pct"],
+            "Rejection_Tag": fib_v2["rejection_tag"],
+            "Is_Golden_Pivot_Bullish": fib_v2["is_golden_pivot_bullish"],
+            "Is_Golden_Pivot_Bearish": fib_v2["is_golden_pivot_bearish"],
+            "Golden_Pivot_Zone": fib_v2["golden_pivot_zone"],
+            "Golden_Pivot_Tag": fib_v2.get("golden_pivot_tag", "None"),
+            "Is_Camarilla_Trap_Bull": fib_v2["is_camarilla_trap_bull"],
+            "Is_Camarilla_Trap_Bear": fib_v2["is_camarilla_trap_bear"],
+            "Camarilla_Trap_Level": fib_v2["camarilla_trap_level"],
+            "Camarilla_Trap_Tag": fib_v2["camarilla_trap_tag"],
+            "Is_Prem_Disc_Oversold": fib_v2["is_prem_disc_oversold"],
+            "Is_Prem_Disc_Overbought": fib_v2["is_prem_disc_overbought"],
+            "Prem_Disc_Status": fib_v2["prem_disc_status"],
+            "Dist_From_POC_ATR": fib_v2["dist_from_poc_atr"],
+            "Is_Macro_Anchor_Bull": fib_v2["is_macro_anchor_bull"],
+            "Is_Macro_Anchor_Bear": fib_v2["is_macro_anchor_bear"],
+            "Macro_Anchor_Zone": fib_v2["macro_anchor_zone"],
+            "Macro_Anchor_Tag": fib_v2["macro_anchor_tag"],
+            "Weekly_CPR_Squeeze_Active": fib_v2["weekly_cpr_squeeze_active"],
+            "Weekly_Fib_Target_1": fib_v2["weekly_fib_target_1"],
+            "Weekly_Fib_Target_2": fib_v2["weekly_fib_target_2"],
+            "Weekly_CPR_Width%": weekly_mz["next_w_cpr_width_pct"],
+            "Is_Inside_Week_GP_Bull": fib_v2["is_inside_week_gp_bull"],
+            "Is_Inside_Week_GP_Bear": fib_v2["is_inside_week_gp_bear"],
+            "Inside_Week_GP_Status": fib_v2["inside_week_gp_status"],
+            "Swing_High_1H": fib_v2["swing_high_1h"],
+            "Swing_Low_1H": fib_v2["swing_low_1h"],
+            "Swing_Type_1H": fib_v2["swing_type_1h"],
+            "Fib_0618_1H": fib_v2["fib_0618_1h"],
+            "Fib_0500_1H": fib_v2["fib_0500_1h"],
+            "RS_Alpha%": swing_opt["rs_alpha_pct"],
+            "Is_RS_Outperforming": swing_opt["is_rs_outperforming"],
+            "Ret_Index_Cand_14D%": swing_opt["ret_stock_14d"],
+            "Ret_Bench_14D%": swing_opt["ret_index_14d"],
+            "RS_Status": swing_opt["rs_status"],
+            "OI_2D_Change%": swing_opt["oi_2d_change_pct"],
+            "Price_2D_Delta%": swing_opt["price_2d_delta_pct"],
+            "Is_Long_Buildup_2D": swing_opt["is_long_buildup_2d"],
+            "Is_Short_Buildup_2D": swing_opt["is_short_buildup_2d"],
+            "Momentum_2D_Label": swing_opt["oi_buildup_2d"],
+            "Is_NR7": swing_opt["is_nr7"],
+            "Is_BB_Squeeze": swing_opt["is_bb_squeeze"],
+            "Is_Coiled_Spring": swing_opt["is_coiled_spring"],
+            "BB_Width%": swing_opt["bb_width_pct"],
+            "BB_Width_120_Avg%": swing_opt["bb_width_120_avg_pct"],
+            "Coiled_Spring_Tag": swing_opt["coiled_spring_tag"],
+        })
+
+    if not records:
+        return pd.DataFrame(), {"live_date": live_date_str, "total_scanned": 0}
+
+    return pd.DataFrame(records), {"live_date": live_date_str, "total_scanned": len(records)}
+
+
+# =====================================================================
+# 4. 2-YEAR BACKTEST ENRICHMENT IN INDEX POINTS
+# =====================================================================
+
+def precompute_index_prior_day_maps(
+    hist_2y_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]]
+) -> Dict[str, Any]:
+    """Precomputes prior-day VP, Pivots & ATR once per unique Index."""
+    return precompute_prior_day_maps_for_cache(hist_2y_cache)
+
+
+def enrich_index_category_dataframe(
+    df_cat: pd.DataFrame,
+    category_num: int,
+    hist_2y_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]] = None,
+    benchmark_daily: Optional[pd.DataFrame] = None,
+    precomputed_maps: Optional[Dict[str, Any]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Runs the shared 730d Option 1 backtest enrichment on an Index category DataFrame,
+    converting Target 1 / Target 2 columns into Index Points (no `₹`) and labeling
+    Category 11 as `Daily RVOL Proxy (730d)`.
+    """
+    if df_cat is None or df_cat.empty:
+        stats = BENCHMARK_STATS.get(f"cat{category_num}", BENCHMARK_STATS["cat3"]).copy()
+        if category_num == 11:
+            stats["lookback_label"] = "Daily RVOL Proxy (Fallback Baseline)"
+        return df_cat, stats
+
+    # Map Symbol (display name) -> Index_Key so shared enrich_category_dataframe_with_winrate
+    # looks up history by key transparently without modifying fib_confluence_winrate.py.
+    keyed_df = df_cat.copy()
+    orig_symbols = keyed_df["Symbol"].tolist()
+    if "Index_Key" in keyed_df.columns:
+        keyed_df["Symbol"] = keyed_df["Index_Key"]
+
+    enriched_df, stats = enrich_category_dataframe_with_winrate(
+        keyed_df,
+        category_num=category_num,
+        hist_data_cache=hist_2y_cache,
+        benchmark_daily=benchmark_daily,
+        precomputed_maps=precomputed_maps,
+    )
+
+    enriched_df["Symbol"] = orig_symbols
+    if "Target 1 (₹)" in enriched_df.columns:
+        enriched_df = enriched_df.rename(columns={"Target 1 (₹)": "Target 1", "Target 2 (₹)": "Target 2"})
+
+    if category_num == 11 and "lookback_label" in stats:
+        stats["lookback_label"] = str(stats["lookback_label"]).replace("Price+Volume Proxy", "Daily RVOL Proxy")
+
+    return enriched_df, stats

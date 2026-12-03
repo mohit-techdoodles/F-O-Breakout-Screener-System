@@ -154,45 +154,56 @@ else:
     universe_symbols = get_fo_universe()
 
 proximity_tol_pct = st.sidebar.slider(
-    "Proximity / Trigger Tolerance %",
+    "S1 / R1 Proximity Tolerance %",
     min_value=0.10,
     max_value=2.50,
     value=0.75,
     step=0.05,
-    help="Tolerance band for near-level flags and Option A bounce/rejection triggers at S1, Pivot, and R1."
+    help="Tolerance band used to flag whether price is near or testing Last-Month / Active S1 or R1."
 ) / 100.0
-
-include_camarilla = st.sidebar.checkbox(
-    "Include Monthly Camarilla Levels (H3, H4, L3, L4)",
-    value=False,
-    help="When enabled, adds Monthly Camarilla H3, H4, L3, L4 boundary levels to the matrix."
-)
-
-pivot_trend_filter = st.sidebar.selectbox(
-    "Filter by Last-Month Pivot Trend",
-    ["All Trends", "📈 Ascending Pivots", "📉 Descending Pivots", "⚖️ Inside / Mixed"],
-    index=0,
-    help="Compares Active Month Pivots against Historical Last Month's Pivots."
-)
-
-zone_filter = st.sidebar.selectbox(
-    "Filter by Macro Zone",
-    [
-        "All Zones",
-        "🚀 Above R2 (Macro Breakout)",
-        "🐂 R1–R2 Bullish Zone",
-        "⚖️ S1–R1 Equilibrium Neutral Zone",
-        "🐻 S1–S2 Bearish Zone",
-        "🔻 Below S2 (Macro Breakdown)"
-    ],
-    index=0
-)
 
 symbol_search = st.sidebar.text_input(
     "🔍 Filter by Symbol",
     value="",
     placeholder="e.g. RELIANCE, TRENT, TCS..."
 ).strip().upper()
+
+show_full_dashboard = st.sidebar.checkbox(
+    "🔓 Show Full Advanced View (All Tabs & Banners)",
+    value=False,
+    help="Hidden by default per client view. Enable to view alert banners, metric cards, and all 5 advanced tabs."
+)
+
+include_camarilla = False
+pivot_trend_filter = "All Trends"
+zone_filter = "All Zones"
+
+if show_full_dashboard:
+    include_camarilla = st.sidebar.checkbox(
+        "Include Monthly Camarilla Levels (H3, H4, L3, L4)",
+        value=False,
+        help="When enabled, adds Monthly Camarilla H3, H4, L3, L4 boundary levels to the matrix."
+    )
+
+    pivot_trend_filter = st.sidebar.selectbox(
+        "Filter by Last-Month Pivot Trend",
+        ["All Trends", "📈 Ascending Pivots", "📉 Descending Pivots", "⚖️ Inside / Mixed"],
+        index=0,
+        help="Compares Active Month Pivots against Historical Last Month's Pivots."
+    )
+
+    zone_filter = st.sidebar.selectbox(
+        "Filter by Macro Zone",
+        [
+            "All Zones",
+            "🚀 Above R2 (Macro Breakout)",
+            "🐂 R1–R2 Bullish Zone",
+            "⚖️ S1–R1 Equilibrium Neutral Zone",
+            "🐻 S1–S2 Bearish Zone",
+            "🔻 Below S2 (Macro Breakdown)"
+        ],
+        index=0
+    )
 
 if st.sidebar.button("🔄 Refresh Monthly Data", width="stretch"):
     st.cache_data.clear()
@@ -228,16 +239,125 @@ def apply_common_filters(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _evaluate_simple_s1_r1_status(row: pd.Series, tol_pct: float) -> tuple[bool, str]:
+    """Evaluates whether Current price is at/near/triggering Current Month's S1 or R1."""
+    ltp = row.get("LTP", np.nan)
+    if pd.isna(ltp) or float(ltp) <= 0:
+        return False, "N/A"
+    ltp = float(ltp)
+
+    m_s1 = row.get("Monthly_S1", np.nan)
+    m_r1 = row.get("Monthly_R1", np.nan)
+    pm_s1 = row.get("Prev_Monthly_S1", np.nan)
+    pm_r1 = row.get("Prev_Monthly_R1", np.nan)
+    trig_sig = str(row.get("Trigger_Signals", ""))
+
+    curr_hits: List[str] = []
+    near_curr_s1 = pd.notna(m_s1) and m_s1 > 0 and (
+        abs(ltp - float(m_s1)) / float(m_s1) <= tol_pct or "Monthly S1" in trig_sig
+    )
+    near_curr_r1 = pd.notna(m_r1) and m_r1 > 0 and (
+        abs(ltp - float(m_r1)) / float(m_r1) <= tol_pct or "Monthly R1" in trig_sig
+    )
+
+    if near_curr_s1:
+        curr_hits.append("🟢 Current Month S1")
+    if near_curr_r1:
+        curr_hits.append("🔴 Current Month R1")
+
+    if curr_hits:
+        extra_last: List[str] = []
+        if pd.notna(pm_s1) and pm_s1 > 0 and abs(ltp - float(pm_s1)) / float(pm_s1) <= tol_pct:
+            extra_last.append("Last-M S1")
+        if pd.notna(pm_r1) and pm_r1 > 0 and abs(ltp - float(pm_r1)) / float(pm_r1) <= tol_pct:
+            extra_last.append("Last-M R1")
+        label = " | ".join(curr_hits)
+        if extra_last:
+            label = f"{label} (+ {', '.join(extra_last)})"
+        return True, label
+
+    # Positional fallback when user toggles "All Stocks"
+    if pd.notna(m_r1) and ltp > float(m_r1):
+        return False, "🚀 Above Current R1"
+    if pd.notna(m_s1) and ltp < float(m_s1):
+        return False, "🔻 Below Current S1"
+    return False, "⚖️ Between S1 & R1"
+
+
+def _next_month_str(base_label: str, fallback: str = "Current Month") -> str:
+    try:
+        dt = pd.to_datetime(base_label, format="%B %Y")
+        return (dt.to_period("M") + 1).to_timestamp().strftime("%B %Y")
+    except Exception:
+        return fallback
+
+
 # ----------------- Header & Title -----------------
+active_month_label = df_raw["Month_Label"].iloc[0] if "Month_Label" in df_raw.columns else "Active Prior Month"
+prev_month_label = df_raw["Prev_Month_Label"].iloc[0] if "Prev_Month_Label" in df_raw.columns else "Previous Month"
+next_month_label = df_raw["Next_Month_Label"].iloc[0] if "Next_Month_Label" in df_raw.columns else "Next Month (Projected)"
+current_trading_month = _next_month_str(active_month_label)
+
+if not show_full_dashboard:
+    st.markdown("## 🎯 Monthly Pivot Watchlist")
+    st.caption(
+        f"🗓️ **Active Month:** {current_trading_month} (from {active_month_label} OHLC) | "
+        f"**Last Month ({active_month_label}) Ref:** {prev_month_label} OHLC | "
+        f"**Tolerance:** ±{proximity_tol_pct * 100:.2f}%"
+    )
+
+    (tab_simple,) = st.tabs(["🎯 Current Month S1 / R1 Watchlist"])
+    with tab_simple:
+        df_simple = apply_common_filters(df_raw)
+        view_mode = st.radio(
+            "Filter:",
+            ["Only Current Month S1 or R1 Matches", "All Stocks"],
+            index=0,
+            horizontal=True,
+            key="simple_s1_r1_filter",
+        )
+
+        statuses = df_simple.apply(lambda r: _evaluate_simple_s1_r1_status(r, proximity_tol_pct), axis=1)
+        df_simple["_is_s1_r1_hit"] = [s[0] for s in statuses]
+        df_simple["_s1_r1_status"] = [s[1] for s in statuses]
+
+        if view_mode == "Only Current Month S1 or R1 Matches":
+            df_simple = df_simple[df_simple["_is_s1_r1_hit"] == True].copy()
+
+        df_simple = df_simple.sort_values(
+            by=["_is_s1_r1_hit", "Symbol"], ascending=[False, True]
+        ).reset_index(drop=True)
+
+        if df_simple.empty:
+            st.info("No stocks currently near/at Current Month's S1 or R1 within the selected tolerance.")
+        else:
+            disp_simple = pd.DataFrame()
+            disp_simple["Symbol"] = df_simple["Symbol"]
+            disp_simple["Current Month S1 / R1"] = df_simple["_s1_r1_status"]
+            disp_simple["Current (₹)"] = df_simple["LTP"].map(_fmt_inr)
+            disp_simple["Last-M Closing (₹)"] = df_simple["Prev_M_Close"].map(_fmt_inr)
+            disp_simple["Current-M S1 (₹)"] = df_simple["Monthly_S1"].map(_fmt_inr)
+            disp_simple["Current-M R1 (₹)"] = df_simple["Monthly_R1"].map(_fmt_inr)
+            disp_simple["Last-M S1 (₹)"] = df_simple["Prev_Monthly_S1"].map(_fmt_inr)
+            disp_simple["Last-M R1 (₹)"] = df_simple["Prev_Monthly_R1"].map(_fmt_inr)
+
+            st.dataframe(disp_simple, width="stretch", hide_index=True)
+
+            st.download_button(
+                label="📥 Export Current Month S1 / R1 Watchlist (CSV)",
+                data=disp_simple.to_csv(index=False).encode("utf-8"),
+                file_name=f"monthly_s1_r1_watchlist_{datetime.date.today()}.csv",
+                mime="text/csv",
+                key="btn_csv_simple_s1_r1",
+            )
+    st.stop()
+
 st.markdown("## 🎯 Monthly Pivot Watchlist & Macro S1/S2/R1/R2 Radar")
 st.markdown(
     "Institutional Macro Monthly Pivots ($PP, R_1, R_2, R_3, S_1, S_2, S_3$) with **Historical Last-Month Comparison**, "
     "**Live S1 / Pivot / R1 Option A Triggers**, and **Projected Next-Month Pivot & R1 Notifications**."
 )
 
-active_month_label = df_raw["Month_Label"].iloc[0] if "Month_Label" in df_raw.columns else "Active Prior Month"
-prev_month_label = df_raw["Prev_Month_Label"].iloc[0] if "Prev_Month_Label" in df_raw.columns else "Previous Month"
-next_month_label = df_raw["Next_Month_Label"].iloc[0] if "Next_Month_Label" in df_raw.columns else "Next Month (Projected)"
 st.caption(
     f"🗓️ **Active Base:** {active_month_label} | **Last-Month Ref:** {prev_month_label} | "
     f"**Forward Projection:** {next_month_label} | **Tolerance:** ±{proximity_tol_pct * 100:.2f}%"
