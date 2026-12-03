@@ -13,9 +13,11 @@ and 2-Year (730d) Option 1 Backtest engines from:
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import importlib
+import io
 from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
 import index_tracker_engine
@@ -35,11 +37,16 @@ importlib.reload(fib_confluence_winrate)
 importlib.reload(volume_profile)
 
 from index_tracker_engine import INDEX_UNIVERSE_CONFIG, _slice_ticker_ohlc
-from sector_rotation_engine import MEDIA_PROXY_CONSTITUENTS
+from sector_rotation_engine import (
+    MEDIA_PROXY_CONSTITUENTS,
+    SECTOR_INDEX_CONFIG,
+    STOCK_SECTOR_MAP,
+)
 from screener_v2_engine import (
     calculate_mtf_v2,
     calculate_volume_and_derivatives_v2,
     calculate_weekly_money_zone_v2,
+    fetch_universe_data_v2,
 )
 from volume_profile import calculate_volume_profile
 from fib_confluence_winrate import (
@@ -47,6 +54,9 @@ from fib_confluence_winrate import (
     standardize_columns,
     precompute_prior_day_maps_for_cache,
     enrich_category_dataframe_with_winrate,
+    fetch_2y_data_for_symbols,
+    compute_category_winrate_dispatch,
+    compute_live_targets_option1,
 )
 
 
@@ -571,3 +581,302 @@ def enrich_index_category_dataframe(
         stats["lookback_label"] = str(stats["lookback_label"]).replace("Price+Volume Proxy", "Daily RVOL Proxy")
 
     return enriched_df, stats
+
+
+# =====================================================================
+# 5. SECTOR TOP 3 HIGHEST-WEIGHTED STOCKS (OPTION A: LIVE FREE-FLOAT MCAP)
+# =====================================================================
+
+NIFTY_SECTOR_CONSTITUENT_URLS: Dict[str, str] = {
+    "NIFTY_BANK": "https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv",
+    "NIFTY_PSUBANK": "https://www.niftyindices.com/IndexConstituent/ind_niftypsubanklist.csv",
+    "NIFTY_FIN_SERVICE": "https://www.niftyindices.com/IndexConstituent/ind_niftyfinancelist.csv",
+    "NIFTY_IT": "https://www.niftyindices.com/IndexConstituent/ind_niftyitlist.csv",
+    "NIFTY_PHARMA": "https://www.niftyindices.com/IndexConstituent/ind_niftypharmalist.csv",
+    "NIFTY_AUTO": "https://www.niftyindices.com/IndexConstituent/ind_niftyautolist.csv",
+    "NIFTY_METAL": "https://www.niftyindices.com/IndexConstituent/ind_niftymetallist.csv",
+    "NIFTY_REALTY": "https://www.niftyindices.com/IndexConstituent/ind_niftyrealtylist.csv",
+    "NIFTY_ENERGY": "https://www.niftyindices.com/IndexConstituent/ind_niftyenergylist.csv",
+    "NIFTY_FMCG": "https://www.niftyindices.com/IndexConstituent/ind_niftyfmcglist.csv",
+    "NIFTY_INFRA": "https://www.niftyindices.com/IndexConstituent/ind_niftyinfralist.csv",
+    "NIFTY_CONSUMPTION": "https://www.niftyindices.com/IndexConstituent/ind_niftyconsumptionlist.csv",
+    "NIFTY_MNC": "https://www.niftyindices.com/IndexConstituent/ind_niftymnclist.csv",
+    "NIFTY_MEDIA": "https://www.niftyindices.com/IndexConstituent/ind_niftymedialist.csv",
+}
+
+
+def _fallback_sector_constituents() -> Dict[str, List[str]]:
+    """Builds fallback sector constituents from `STOCK_SECTOR_MAP`."""
+    mapping: Dict[str, List[str]] = {k: [] for k in SECTOR_INDEX_CONFIG}
+    for sym, sec in STOCK_SECTOR_MAP.items():
+        if sec in mapping:
+            mapping[sec].append(sym)
+    return mapping
+
+
+def fetch_sector_constituents_map(
+    sector_keys: Optional[List[str]] = None,
+    timeout: float = 6.0,
+) -> Dict[str, List[str]]:
+    """
+    Fetches official NSE constituent stock lists from `niftyindices.com` for each
+    Sectoral Index, falling back gracefully to `STOCK_SECTOR_MAP` if offline.
+    """
+    target_keys = sector_keys if sector_keys is not None else list(SECTOR_INDEX_CONFIG.keys())
+    fallback_map = _fallback_sector_constituents()
+    hdrs = {"User-Agent": "Mozilla/5.0"}
+
+    def _download_one(sec_key: str) -> Tuple[str, List[str]]:
+        url = NIFTY_SECTOR_CONSTITUENT_URLS.get(sec_key)
+        if not url:
+            return sec_key, fallback_map.get(sec_key, [])
+        try:
+            resp = requests.get(url, headers=hdrs, timeout=timeout)
+            if resp.status_code == 200 and "Symbol" in resp.text:
+                df_csv = pd.read_csv(io.StringIO(resp.text))
+                if "Symbol" in df_csv.columns:
+                    if "Series" in df_csv.columns:
+                        df_csv = df_csv[df_csv["Series"].astype(str).str.upper() == "EQ"]
+                    syms = [
+                        str(s).strip().upper()
+                        for s in df_csv["Symbol"].dropna().tolist()
+                        if str(s).strip() and not str(s).strip().startswith("DUMMY")
+                    ]
+                    if syms:
+                        return sec_key, list(dict.fromkeys(syms))
+        except Exception:
+            pass
+        return sec_key, fallback_map.get(sec_key, [])
+
+    results: Dict[str, List[str]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(target_keys)))) as executor:
+        for sec_key, syms in executor.map(_download_one, target_keys):
+            results[sec_key] = syms
+    return results
+
+
+def fetch_stock_free_float_mcaps(
+    symbols: List[str],
+    max_workers: int = 12,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Fetches live Free-Float Market Cap (`floatShares * currentPrice`, with fallback to
+    `marketCap` / `fast_info.market_cap`) from Yahoo Finance for deduplicated symbols.
+    """
+    unique_syms = sorted(set(str(s).replace(".NS", "").strip().upper() for s in symbols if s))
+    out: Dict[str, Dict[str, Any]] = {}
+    if not unique_syms:
+        return out
+
+    def _fetch_one(sym: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        try:
+            tk = yf.Ticker(f"{sym}.NS")
+            info = tk.info or {}
+            px = info.get("currentPrice") or info.get("regularMarketPrice")
+            if not px:
+                try:
+                    px = getattr(tk.fast_info, "last_price", None)
+                except Exception:
+                    px = None
+            total_mc = info.get("marketCap")
+            if not total_mc:
+                try:
+                    total_mc = getattr(tk.fast_info, "market_cap", None)
+                except Exception:
+                    total_mc = None
+            float_shares = info.get("floatShares")
+
+            if float_shares and px and float(float_shares) > 0 and float(px) > 0:
+                ff_mc = float(float_shares) * float(px)
+                basis = "Free-Float MCap"
+            elif total_mc and float(total_mc) > 0:
+                ff_mc = float(total_mc)
+                basis = "Total MCap (Fallback)"
+            else:
+                return sym, None
+
+            return sym, {
+                "float_mcap": ff_mc,
+                "total_mcap": float(total_mc) if total_mc else ff_mc,
+                "price": float(px) if px else np.nan,
+                "weight_basis": basis,
+            }
+        except Exception:
+            return sym, None
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_syms))) as executor:
+        for sym, rec in executor.map(_fetch_one, unique_syms):
+            if rec is not None:
+                out[sym] = rec
+    return out
+
+
+def compute_sector_top3_heavyweights(
+    constituents_map: Dict[str, List[str]],
+    mcap_map: Dict[str, Dict[str, Any]],
+    top_n: int = 3,
+) -> pd.DataFrame:
+    """
+    Ranks constituents inside each Sectoral Index by Free-Float Market Cap,
+    computes estimated index share (`Est_Weight%`), and returns Top `top_n` per sector.
+    """
+    rows: List[Dict[str, Any]] = []
+    for sec_key, sec_meta in SECTOR_INDEX_CONFIG.items():
+        syms = constituents_map.get(sec_key, [])
+        scored: List[Tuple[str, float, str]] = []
+        for s in syms:
+            m_rec = mcap_map.get(s)
+            if m_rec and m_rec.get("float_mcap", 0.0) > 0:
+                scored.append((s, float(m_rec["float_mcap"]), str(m_rec.get("weight_basis", "Free-Float MCap"))))
+
+        total_sector_ff = sum(x[1] for x in scored)
+        if total_sector_ff <= 0:
+            continue
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        for rank_idx, (sym, ff_val, basis) in enumerate(scored[:top_n], start=1):
+            est_w = round((ff_val / total_sector_ff) * 100.0, 2)
+            rows.append({
+                "Sector_Key": sec_key,
+                "Sector_Name": sec_meta["name"],
+                "Rank": rank_idx,
+                "Symbol": sym,
+                "Est_Weight%": est_w,
+                "Float_MCap_Cr": round(ff_val / 1e7, 0),
+                "Weight_Basis": basis,
+            })
+
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def _summarize_stock_fib_status(row: pd.Series) -> Tuple[int, str, str]:
+    """
+    Inspects Screener V2 flags on a heavyweight stock and returns:
+      `(primary_cat_num_for_backtest, active_fib_status, category_tag)`.
+    """
+    checks = [
+        (5, bool(row.get("Is_Golden_Pivot_Bullish", False) or row.get("Is_Golden_Pivot_Bearish", False)), "⭐ Golden Pivot"),
+        (3, bool(row.get("Vol_Fib_Confluence_Flag", False)), "📊 POC + Golden Pocket"),
+        (1, bool(row.get("Is_Cluster_Active", False)), "🎯 MTF Fib Cluster"),
+        (2, bool(row.get("Is_Ext_Breakout", False)), "🚀 Fib Ext Breakout"),
+        (4, bool(row.get("Is_Fib_Rejection", False)), "🕯️ Fib Rejection"),
+        (6, bool(row.get("Is_Camarilla_Trap_Bull", False) or row.get("Is_Camarilla_Trap_Bear", False)), "⚡ Camarilla Trap"),
+        (8, bool(row.get("Is_Macro_Anchor_Bull", False) or row.get("Is_Macro_Anchor_Bear", False)), "⚓ Macro Anchor"),
+        (9, bool(row.get("Weekly_CPR_Squeeze_Active", False)), "📐 Weekly CPR Squeeze"),
+        (10, bool(row.get("Is_Inside_Week_GP_Bull", False) or row.get("Is_Inside_Week_GP_Bear", False)), "📦 Inside Week + GP"),
+        (7, bool(row.get("Is_Prem_Disc_Oversold", False) or row.get("Is_Prem_Disc_Overbought", False)), "🌊 Prem/Disc Extreme"),
+        (11, bool(row.get("Is_Long_Buildup_2D", False) or row.get("Is_Short_Buildup_2D", False)), "📈 2D OI Buildup"),
+        (13, bool(row.get("Is_Coiled_Spring", False)), "🌀 Coiled Spring"),
+        (12, bool(row.get("Is_RS_Outperforming", False)), "🦁 RS Alpha Leader"),
+    ]
+    active_tags = [lbl for _, flag, lbl in checks if flag]
+    primary_cat = next((c_num for c_num, flag, _ in checks if flag), 2)
+
+    if active_tags:
+        return primary_cat, " | ".join(active_tags[:3]), f"Cat #{primary_cat}"
+
+    sw_type = str(row.get("Swing_Type_1H", "Neutral"))
+    f618 = row.get("Fib_0618_1H", np.nan)
+    if pd.notna(f618) and float(f618) > 0:
+        return 2, f"📐 {sw_type} Swing (0.618: ₹{float(f618):,.2f})", "1H Option 1 Swing (Cat #2)"
+    return 2, "⚪ Monitoring", "1H Option 1 Swing (Cat #2)"
+
+
+def enrich_top3_heavyweights_with_fib_and_winrate(
+    top3_df: pd.DataFrame,
+    timeframe: str = "5m",
+    benchmark_name: str = "NIFTY_TOTAL_MARKET",
+    df_benchmark: Optional[pd.DataFrame] = None,
+    raw_v2_df: Optional[pd.DataFrame] = None,
+    hist_2y_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]] = None,
+    precomputed_maps: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    """
+    Enriches the Sector Top 3 Heavyweights table with live `LTP`, `Chg %`,
+    `Fib Status`, and 2-Year (730d) Option 1 `Target 1 (₹)`, `Target 2 (₹)`,
+    `Target 1 Hit Rate %`, `Target 2 Hit Rate %`, `Avg R:R (T1 & T2)`, and `Historical Setups`.
+    """
+    if top3_df is None or top3_df.empty:
+        return pd.DataFrame()
+
+    unique_syms = sorted(set(top3_df["Symbol"].astype(str).tolist()))
+
+    if raw_v2_df is None:
+        try:
+            raw_v2_df, _ = fetch_universe_data_v2(
+                unique_syms,
+                timeframe=timeframe,
+                df_benchmark=df_benchmark,
+                benchmark_name=benchmark_name,
+            )
+        except Exception:
+            raw_v2_df = pd.DataFrame()
+
+    if hist_2y_cache is None:
+        try:
+            hist_2y_cache = fetch_2y_data_for_symbols(unique_syms)
+        except Exception:
+            hist_2y_cache = {}
+
+    if precomputed_maps is None and hist_2y_cache:
+        precomputed_maps = precompute_prior_day_maps_for_cache(hist_2y_cache)
+    p_maps = precomputed_maps if precomputed_maps is not None else {}
+
+    v2_lookup: Dict[str, pd.Series] = {}
+    if raw_v2_df is not None and not raw_v2_df.empty and "Symbol" in raw_v2_df.columns:
+        for _, r in raw_v2_df.iterrows():
+            v2_lookup[str(r["Symbol"]).strip().upper()] = r
+
+    # Compute per-unique-stock metrics once so overlapping heavyweights reuse cached stats
+    stock_metrics: Dict[str, Dict[str, Any]] = {}
+    for sym in unique_syms:
+        row_v2 = v2_lookup.get(sym)
+        df_1h, df_d = hist_2y_cache.get(sym, (None, None))
+
+        if row_v2 is not None:
+            p_cat, fib_status, cat_tag = _summarize_stock_fib_status(row_v2)
+            ltp_val = float(row_v2.get("LTP", np.nan))
+            chg_val = float(row_v2.get("Chg%", np.nan))
+            t1_px, t2_px = compute_live_targets_option1(row_v2, p_cat, df_d=df_d)
+        else:
+            p_cat, fib_status, cat_tag = 2, "⚪ Pending Intraday Feed", "Option 1 Swing (Cat #2)"
+            ltp_val = float(df_d["Close"].iloc[-1]) if (df_d is not None and not df_d.empty) else np.nan
+            chg_val = (
+                round((float(df_d["Close"].iloc[-1]) / float(df_d["Close"].iloc[-2]) - 1.0) * 100.0, 2)
+                if (df_d is not None and len(df_d) >= 2 and float(df_d["Close"].iloc[-2]) > 0)
+                else np.nan
+            )
+            t1_px, t2_px = np.nan, np.nan
+
+        wr_stats = compute_category_winrate_dispatch(
+            category_num=p_cat,
+            df_1h=df_1h,
+            df_d=df_d,
+            benchmark_daily=df_benchmark,
+            _cached_maps=p_maps.get(sym),
+        )
+
+        stock_metrics[sym] = {
+            "LTP": ltp_val,
+            "Chg%": chg_val,
+            "Fib_Status": fib_status,
+            "Primary_Setup": cat_tag,
+            "Target 1 Hit Rate %": f"{wr_stats['t1_win_rate_pct']:.1f}%",
+            "Target 2 Hit Rate %": f"{wr_stats['t2_win_rate_pct']:.1f}%",
+            "Avg R:R (T1 & T2)": f"{wr_stats['avg_rr_t1']:.2f}x / {wr_stats['avg_rr_t2']:.2f}x",
+            "Historical Setups": int(wr_stats["sample_size"]),
+            "Target 1 (₹)": t1_px,
+            "Target 2 (₹)": t2_px,
+        }
+
+    out = top3_df.copy()
+    for col_name in [
+        "LTP", "Chg%", "Fib_Status", "Primary_Setup",
+        "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)",
+        "Historical Setups", "Target 1 (₹)", "Target 2 (₹)"
+    ]:
+        out[col_name] = [stock_metrics[str(s).strip().upper()][col_name] for s in out["Symbol"]]
+
+    return out

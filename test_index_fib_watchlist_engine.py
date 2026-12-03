@@ -10,6 +10,8 @@ from index_fib_watchlist_engine import (
     synthesize_equal_weight_ohlcv,
     evaluate_index_universe_v2,
     enrich_index_category_dataframe,
+    compute_sector_top3_heavyweights,
+    enrich_top3_heavyweights_with_fib_and_winrate,
 )
 
 
@@ -98,6 +100,64 @@ class TestIndexFibWatchlistEngine(unittest.TestCase):
         self.assertNotIn("Target 2 (₹)", enriched_c11.columns)
         self.assertIn("Daily RVOL Proxy", stats_c11["lookback_label"])
         self.assertEqual(list(enriched_c11["Symbol"]), ["Nifty 50", "Bank Nifty"])
+
+    def test_sector_top3_ranking_and_fib_enrichment(self):
+        cmap = {
+            "NIFTY_BANK": ["HDFCBANK", "ICICIBANK", "SBIN", "AXISBANK"],
+            "NIFTY_IT": ["INFY", "TCS", "HCLTECH", "WIPRO"],
+        }
+        mcap_map = {
+            "HDFCBANK": {"float_mcap": 500.0, "weight_basis": "Free-Float MCap"},
+            "ICICIBANK": {"float_mcap": 300.0, "weight_basis": "Free-Float MCap"},
+            "SBIN": {"float_mcap": 150.0, "weight_basis": "Free-Float MCap"},
+            "AXISBANK": {"float_mcap": 50.0, "weight_basis": "Free-Float MCap"},
+            "INFY": {"float_mcap": 400.0, "weight_basis": "Free-Float MCap"},
+            "TCS": {"float_mcap": 350.0, "weight_basis": "Free-Float MCap"},
+            "HCLTECH": {"float_mcap": 200.0, "weight_basis": "Free-Float MCap"},
+            "WIPRO": {"float_mcap": 50.0, "weight_basis": "Free-Float MCap"},
+        }
+        top3 = compute_sector_top3_heavyweights(cmap, mcap_map, top_n=3)
+        self.assertEqual(len(top3), 6)
+        bank_rows = top3[top3["Sector_Key"] == "NIFTY_BANK"]
+        self.assertEqual(list(bank_rows["Symbol"]), ["HDFCBANK", "ICICIBANK", "SBIN"])
+        self.assertAlmostEqual(float(bank_rows.iloc[0]["Est_Weight%"]), 50.0, places=2)
+
+        raw_v2_mock = pd.DataFrame([
+            {
+                "Symbol": "HDFCBANK", "LTP": 1750.0, "Chg%": 1.25,
+                "Swing_High_1H": 1760.0, "Swing_Low_1H": 1690.0, "Swing_Type_1H": "Bullish",
+                "Fib_0618_1H": 1716.7, "Vol_Fib_Confluence_Flag": True,
+            },
+            {
+                "Symbol": "INFY", "LTP": 1820.0, "Chg%": -0.4,
+                "Swing_High_1H": 1850.0, "Swing_Low_1H": 1780.0, "Swing_Type_1H": "Bullish",
+                "Fib_0618_1H": 1806.7, "Is_RS_Outperforming": True,
+            },
+        ])
+        hist_cache = {
+            sym: (
+                _make_synthetic_ohlcv(bars=120, freq="60min", start="2026-01-01", base=1700.0),
+                _make_synthetic_ohlcv(bars=150, freq="1D", start="2025-06-01", base=1650.0),
+            )
+            for sym in top3["Symbol"].unique()
+        }
+        bench_df = _make_synthetic_ohlcv(bars=150, freq="1D", start="2025-06-01", base=21000.0)
+        enriched = enrich_top3_heavyweights_with_fib_and_winrate(
+            top3,
+            df_benchmark=bench_df,
+            raw_v2_df=raw_v2_mock,
+            hist_2y_cache=hist_cache,
+        )
+        self.assertEqual(len(enriched), 6)
+        for col in [
+            "LTP", "Chg%", "Fib_Status", "Target 1 Hit Rate %",
+            "Target 2 Hit Rate %", "Avg R:R (T1 & T2)", "Historical Setups",
+            "Target 1 (₹)", "Target 2 (₹)"
+        ]:
+            self.assertIn(col, enriched.columns)
+        hdfc = enriched[enriched["Symbol"] == "HDFCBANK"].iloc[0]
+        self.assertIn("POC + Golden Pocket", hdfc["Fib_Status"])
+        self.assertGreater(float(hdfc["Target 1 (₹)"]), 1750.0)
 
 
 if __name__ == "__main__":

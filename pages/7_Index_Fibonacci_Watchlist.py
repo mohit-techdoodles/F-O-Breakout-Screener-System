@@ -27,7 +27,12 @@ from index_fib_watchlist_engine import (
     evaluate_index_universe_v2,
     precompute_index_prior_day_maps,
     enrich_index_category_dataframe,
+    fetch_sector_constituents_map,
+    fetch_stock_free_float_mcaps,
+    compute_sector_top3_heavyweights,
+    enrich_top3_heavyweights_with_fib_and_winrate,
 )
+from fib_confluence_winrate import fetch_2y_data_for_symbols, precompute_prior_day_maps_for_cache
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
 
@@ -49,7 +54,12 @@ st.markdown("""
         background: linear-gradient(135deg, #1E222D 0%, #171B26 100%);
         border: 1px solid #2A2E39;
         border-radius: 10px;
-        padding: 14px 16px;
+        padding: 14px 12px;
+        margin-bottom: 14px;
+        min-height: 110px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
         box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
         text-align: center;
     }
@@ -60,11 +70,39 @@ st.markdown("""
         font-weight: 600;
         letter-spacing: 0.5px;
     }
+    .metric-sub-lbl {
+        font-size: 0.66rem;
+        color: #94A3B8;
+        text-transform: uppercase;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+        margin-top: 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     .metric-val {
         font-size: 1.55rem;
         font-weight: 700;
         margin-top: 4px;
+        line-height: 1.2;
         color: #EAECEF;
+    }
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 10px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        height: 46px;
+        white-space: pre-wrap;
+        background-color: #161A25;
+        border-radius: 6px 6px 0px 0px;
+        padding: 8px 16px;
+        color: #B2B5BE;
+        font-weight: 600;
+    }
+    .stTabs [aria-selected="true"] {
+        background-color: #2962FF !important;
+        color: #FFFFFF !important;
     }
     .category-header-card {
         background: linear-gradient(90deg, #1A1F2C 0%, #131722 100%);
@@ -220,12 +258,46 @@ def get_evaluated_indices_cached(keys_tuple: tuple, tf: str, b_key: str):
     )
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_sector_top3_rankings_cached() -> pd.DataFrame:
+    cmap = fetch_sector_constituents_map()
+    uniq_syms = sorted(set(s for syms in cmap.values() for s in syms))
+    mcap_map = fetch_stock_free_float_mcaps(uniq_syms)
+    return compute_sector_top3_heavyweights(cmap, mcap_map, top_n=3)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_top3_2y_hist_cached(syms_tuple: tuple):
+    return fetch_2y_data_for_symbols(list(syms_tuple))
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def get_sector_top3_enriched_cached(tf: str, b_key: str) -> pd.DataFrame:
+    top3_base = get_sector_top3_rankings_cached()
+    if top3_base.empty:
+        return pd.DataFrame()
+    uniq_syms = tuple(sorted(set(top3_base["Symbol"].astype(str).tolist())))
+    hist_2y = get_top3_2y_hist_cached(uniq_syms)
+    p_maps = precompute_prior_day_maps_for_cache(hist_2y)
+    bench_3y = get_benchmark_3y_cached(b_key)
+    return enrich_top3_heavyweights_with_fib_and_winrate(
+        top3_base,
+        timeframe=tf,
+        benchmark_name=b_key,
+        df_benchmark=bench_3y,
+        hist_2y_cache=hist_2y,
+        precomputed_maps=p_maps,
+    )
+
+
 c_ref1, c_ref2 = st.sidebar.columns([3, 1])
 with c_ref1:
     if st.button("🔄 Refresh Data", width="stretch"):
         get_index_live_cached.clear()
         get_evaluated_indices_cached.clear()
         get_index_2y_hist_cached.clear()
+        get_sector_top3_enriched_cached.clear()
+        get_top3_2y_hist_cached.clear()
 with c_ref2:
     if st.button("⚡ Reset", help="Clear all cached index data"):
         st.cache_data.clear()
@@ -569,213 +641,314 @@ categories_data[13] = {
 
 
 # =====================================================================
-# MAIN PAGE HEADER & SEARCH / CATEGORY FILTER
+# MAIN PAGE HEADER & TOP-LEVEL TABS
 # =====================================================================
 st.title("📐 Index & Sector Fibonacci Watchlist Monitor")
 st.markdown(
     f"Dedicated category-wise watchlist tracking **{len(raw_df)}** directional NSE Broad & Sectoral Indices "
-    f"across **all 13 Fibonacci, Confluence & Swing setup categories** (targets & levels in Index Points; India VIX excluded)."
+    f"across **all 13 Fibonacci, Confluence & Swing setup categories** (Index Points; India VIX excluded) "
+    f"+ **Sector-Wise Top 3 Highest-Weighted Heavyweight Stocks**."
 )
 
-c_search, c_jump, c_view_toggle = st.columns([2, 2, 1])
-with c_search:
-    search_sym = st.text_input("🔍 Search Index / Sector (e.g., NIFTY, BANK, IT)", "").strip().upper()
 
-with c_jump:
-    jump_options = ["Show All 13 Categories"] + [f"{k}. {v['name']}" for k, v in categories_data.items()]
-    selected_jump = st.selectbox("🎯 Category View Focus", jump_options, index=0)
+def _render_tab1_index_categories():
+    c_search, c_jump, c_view_toggle = st.columns([2, 2, 1])
+    with c_search:
+        search_sym = st.text_input("🔍 Search Index / Sector (e.g., NIFTY, BANK, IT)", "").strip().upper()
 
-with c_view_toggle:
-    st.write("")
-    st.write("")
-    expand_all = st.checkbox("Expand All Cards", value=True)
+    with c_jump:
+        jump_options = ["Show All 13 Categories"] + [f"{k}. {v['name']}" for k, v in categories_data.items()]
+        selected_jump = st.selectbox("🎯 Category View Focus", jump_options, index=0)
 
-if search_sym:
-    st.markdown(f"#### 🔎 Qualification Report for **{search_sym}**:")
-    matched_cats = []
-    for k, v in categories_data.items():
-        if not v["df"].empty and v["df"]["Symbol"].str.upper().str.contains(search_sym, na=False).any():
-            matched_cats.append((k, v["name"], v["group"]))
+    with c_view_toggle:
+        st.write("")
+        st.write("")
+        expand_all = st.checkbox("Expand All Cards", value=True)
 
-    if matched_cats:
-        st.success(f"✅ **{search_sym}** matches in **{len(matched_cats)} of 13** setup categories:")
-        cols_qual = st.columns(min(len(matched_cats), 4))
-        for idx, (c_num, c_name, c_grp) in enumerate(matched_cats):
-            with cols_qual[idx % len(cols_qual)]:
-                st.markdown(f"""
-                <div style="background: rgba(16, 185, 129, 0.12); border: 1px solid #10B981; border-radius: 8px; padding: 10px; margin-bottom: 8px;">
-                    <div style="font-size: 0.75rem; color: #94A3B8;">{c_grp}</div>
-                    <div style="font-weight: 700; color: #10B981; font-size: 0.92rem;">#{c_num}. {c_name}</div>
-                </div>
-                """, unsafe_allow_html=True)
-    else:
-        st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the 13 strict setup criteria today.")
+    if search_sym:
+        st.markdown(f"#### 🔎 Qualification Report for **{search_sym}**:")
+        matched_cats = []
+        for k, v in categories_data.items():
+            if not v["df"].empty and v["df"]["Symbol"].str.upper().str.contains(search_sym, na=False).any():
+                matched_cats.append((k, v["name"], v["group"]))
 
+        if matched_cats:
+            st.success(f"✅ **{search_sym}** matches in **{len(matched_cats)} of 13** setup categories:")
+            cols_qual = st.columns(min(len(matched_cats), 4))
+            for idx, (c_num, c_name, c_grp) in enumerate(matched_cats):
+                with cols_qual[idx % len(cols_qual)]:
+                    st.markdown(f"""
+                    <div style="background: rgba(16, 185, 129, 0.12); border: 1px solid #10B981; border-radius: 8px; padding: 10px; margin-bottom: 8px;">
+                        <div style="font-size: 0.75rem; color: #94A3B8;">{c_grp}</div>
+                        <div style="font-weight: 700; color: #10B981; font-size: 0.92rem;">#{c_num}. {c_name}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+        else:
+            st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the 13 strict setup criteria today.")
 
-# =====================================================================
-# TOP KPI RIBBON (ALL 13 CATEGORY COUNTS AT A GLANCE)
-# =====================================================================
-st.markdown("### 📊 Live Category Summary Ribbon")
-kpi_row1 = st.columns(7)
-kpi_row2 = st.columns(6)
-
-for i in range(1, 8):
-    c_info = categories_data[i]
-    count = len(c_info["df"])
-    with kpi_row1[i - 1]:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-            <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
-            <div class="metric-lbl" style="font-size: 0.65rem;">{c_info['name'][:18]}...</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-for i in range(8, 14):
-    c_info = categories_data[i]
-    count = len(c_info["df"])
-    with kpi_row2[i - 8]:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-            <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
-            <div class="metric-lbl" style="font-size: 0.65rem;">{c_info['name'][:18]}...</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-st.markdown("---")
-
-
-# =====================================================================
-# DISPLAY THE 13 CATEGORY WATCHLISTS
-# =====================================================================
-if selected_jump == "Show All 13 Categories":
-    categories_to_display = list(categories_data.keys())
-else:
-    chosen_num = int(selected_jump.split(".")[0])
-    categories_to_display = [chosen_num]
-
-for cat_num in categories_to_display:
-    c_info = categories_data[cat_num]
-    df_cat = c_info["df"]
-
-    if search_sym and not df_cat.empty:
-        df_cat = df_cat[df_cat["Symbol"].str.upper().str.contains(search_sym, na=False)]
-
-    idx_count = len(df_cat)
-    badge_html = (
-        f'<span class="category-badge-active">✅ {idx_count} Indices Qualified</span>'
-        if idx_count > 0 else
-        f'<span class="category-badge-empty">⚪ 0 Indices</span>'
-    )
-
-    st.markdown(f"""
-    <div class="category-header-card">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-            <div>
-                <span style="font-size: 0.78rem; color: #94A3B8; text-transform: uppercase; font-weight: 600;">{c_info['group']}</span>
-                <div style="font-size: 1.15rem; font-weight: 800; color: #FFFFFF; margin-top: 2px;">
-                    {c_info['icon']} Category {c_info['num']}: {c_info['name']}
-                </div>
-            </div>
-            <div>{badge_html}</div>
-        </div>
-        <div style="color: #94A3B8; font-size: 0.85rem; margin-top: 6px;">{c_info['desc']}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    with st.expander(
-        f"📋 View Index List for Category {c_info['num']} ({idx_count} Indices)",
-        expanded=(expand_all and idx_count > 0)
-    ):
-        if "winrate_stats" in c_info:
-            ws = c_info["winrate_stats"]
-            ev_sign = "+" if ws.get("expectancy_r", 0.0) >= 0 else ""
+    st.markdown("### 📊 Live Category Summary Ribbon")
+    kpi_row1 = st.columns(7, gap="medium")
+    for i in range(1, 8):
+        c_info = categories_data[i]
+        count = len(c_info["df"])
+        with kpi_row1[i - 1]:
             st.markdown(f"""
-            <div style="background: linear-gradient(135deg, rgba(38, 166, 154, 0.12) 0%, rgba(41, 98, 255, 0.10) 100%); border: 1px solid #2962FF; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-                    <div>
-                        <span style="font-size: 0.72rem; color: #848E9C; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Option 1 Backtest Edge ({ws.get('lookback_label', '2-Year 730d')}) | T1 = 1.272 & T2 = 1.618</span>
-                        <div style="font-size: 0.98rem; font-weight: 700; color: #EAECEF; margin-top: 2px;">
-                            🎯 T1 Hit Rate: <span style="color: #10B981;">{ws.get('t1_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
-                            🚀 T2 Hit Rate: <span style="color: #00E5FF;">{ws.get('t2_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
-                            ⚖️ Avg R:R (T1 / T2): <span style="color: #64B5F6;">{ws.get('avg_rr_t1', 0.0):.2f}x / {ws.get('avg_rr_t2', 0.0):.2f}x</span> &nbsp;|&nbsp;
-                            📈 EV: <span style="color: #F59E0B;">{ev_sign}{ws.get('expectancy_r', 0.0):.2f}R</span> &nbsp;|&nbsp;
-                            📦 Historical Setups: <span style="color: #94A3B8;">{ws.get('sample_size', 0)}</span>
-                        </div>
-                    </div>
-                    <div style="font-size: 0.75rem; background: rgba(59, 130, 246, 0.2); padding: 3px 8px; border-radius: 4px; border: 1px solid #3B82F6; color: #93C5FD; font-weight: 600;">
-                        730d Live Backtest
-                    </div>
-                </div>
+            <div class="metric-card" title="{c_info['name']}">
+                <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
+                <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
+                <div class="metric-sub-lbl">{c_info['name']}</div>
             </div>
             """, unsafe_allow_html=True)
 
-        if df_cat.empty:
-            st.info(f"⚪ No NSE indices currently qualify under **Category {c_info['num']}: {c_info['name']}** in the active session.")
-        else:
-            avail_cols = [col for col in c_info["display_cols"] if col in df_cat.columns]
-            view_sub_df = df_cat[avail_cols].copy()
-            fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
-            h_cat = min(420, max(240, 55 + len(view_sub_df) * 36))
-            st.dataframe(
-                view_sub_df.style.format(fmt, na_rep="N/A"),
-                width="stretch",
-                height=h_cat
-            )
+    st.markdown('<div style="height: 8px;"></div>', unsafe_allow_html=True)
 
-            cat_csv = view_sub_df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label=f"📥 Export Index Category {c_info['num']} CSV",
-                data=cat_csv,
-                file_name=f"index_category_{c_info['num']}_{datetime.date.today()}.csv",
-                mime="text/csv",
-                key=f"dl_idx_cat_{c_info['num']}"
-            )
+    kpi_row2 = st.columns(6, gap="medium")
+    for i in range(8, 14):
+        c_info = categories_data[i]
+        count = len(c_info["df"])
+        with kpi_row2[i - 8]:
+            st.markdown(f"""
+            <div class="metric-card" title="{c_info['name']}">
+                <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
+                <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
+                <div class="metric-sub-lbl">{c_info['name']}</div>
+            </div>
+            """, unsafe_allow_html=True)
 
-st.markdown("---")
+    st.markdown("---")
 
+    if selected_jump == "Show All 13 Categories":
+        categories_to_display = list(categories_data.keys())
+    else:
+        chosen_num = int(selected_jump.split(".")[0])
+        categories_to_display = [chosen_num]
 
-# =====================================================================
-# COMBINED EXPORT ALL 13 CATEGORIES
-# =====================================================================
-st.markdown("### 📥 Combined 13-Category Index Master Export")
-st.caption("Download a single unified spreadsheet containing all qualified Broad & Sectoral Indices with category tags and Option 1 index targets.")
+    for cat_num in categories_to_display:
+        c_info = categories_data[cat_num]
+        df_cat = c_info["df"]
 
-master_records = []
-for k, v in categories_data.items():
-    if not v["df"].empty:
-        for _, row in v["df"].iterrows():
-            master_records.append({
-                "Category_Number": k,
-                "Category_Name": v["name"],
-                "Category_Section": v["group"],
-                "Index": row.get("Symbol", ""),
-                "Category_Group": row.get("Category_Group", ""),
-                "Index_Role": row.get("Index_Role", ""),
-                "LTP": row.get("LTP", np.nan),
-                "Chg%": row.get("Chg%", np.nan),
-                "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
-                "Target 2 Hit Rate %": row.get("Target 2 Hit Rate %", ""),
-                "Avg R:R (T1 & T2)": row.get("Avg R:R (T1 & T2)", ""),
-                "Historical Setups": row.get("Historical Setups", 0),
-                "Target 1": row.get("Target 1", np.nan),
-                "Target 2": row.get("Target 2", np.nan),
-                "Spot_Range_Pos": row.get("Spot_Range_Pos", np.nan),
-            })
+        if search_sym and not df_cat.empty:
+            df_cat = df_cat[df_cat["Symbol"].str.upper().str.contains(search_sym, na=False)]
 
-if master_records:
-    master_df = pd.DataFrame(master_records)
-    c_m1, c_m2 = st.columns([2, 4])
-    with c_m1:
-        st.download_button(
-            label="📥 Download Combined Index Watchlist CSV",
-            data=master_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"all_13_categories_index_watchlist_{datetime.date.today()}.csv",
-            mime="text/csv",
-            width="stretch"
+        idx_count = len(df_cat)
+        badge_html = (
+            f'<span class="category-badge-active">✅ {idx_count} Indices Qualified</span>'
+            if idx_count > 0 else
+            f'<span class="category-badge-empty">⚪ 0 Indices</span>'
         )
-    with c_m2:
-        st.write(f"Total qualified instances across all 13 categories: **{len(master_df)} records** across **{master_df['Index'].nunique()} unique indices**.")
-else:
-    st.info("No NSE indices qualified across any category to export.")
+
+        st.markdown(f"""
+        <div class="category-header-card">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                    <span style="font-size: 0.78rem; color: #94A3B8; text-transform: uppercase; font-weight: 600;">{c_info['group']}</span>
+                    <div style="font-size: 1.15rem; font-weight: 800; color: #FFFFFF; margin-top: 2px;">
+                        {c_info['icon']} Category {c_info['num']}: {c_info['name']}
+                    </div>
+                </div>
+                <div>{badge_html}</div>
+            </div>
+            <div style="color: #94A3B8; font-size: 0.85rem; margin-top: 6px;">{c_info['desc']}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander(
+            f"📋 View Index List for Category {c_info['num']} ({idx_count} Indices)",
+            expanded=(expand_all and idx_count > 0)
+        ):
+            if "winrate_stats" in c_info:
+                ws = c_info["winrate_stats"]
+                ev_sign = "+" if ws.get("expectancy_r", 0.0) >= 0 else ""
+                st.markdown(f"""
+                <div style="background: linear-gradient(135deg, rgba(38, 166, 154, 0.12) 0%, rgba(41, 98, 255, 0.10) 100%); border: 1px solid #2962FF; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                        <div>
+                            <span style="font-size: 0.72rem; color: #848E9C; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Option 1 Backtest Edge ({ws.get('lookback_label', '2-Year 730d')}) | T1 = 1.272 & T2 = 1.618</span>
+                            <div style="font-size: 0.98rem; font-weight: 700; color: #EAECEF; margin-top: 2px;">
+                                🎯 T1 Hit Rate: <span style="color: #10B981;">{ws.get('t1_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
+                                🚀 T2 Hit Rate: <span style="color: #00E5FF;">{ws.get('t2_win_rate_pct', 0.0):.1f}%</span> &nbsp;|&nbsp;
+                                ⚖️ Avg R:R (T1 / T2): <span style="color: #64B5F6;">{ws.get('avg_rr_t1', 0.0):.2f}x / {ws.get('avg_rr_t2', 0.0):.2f}x</span> &nbsp;|&nbsp;
+                                📈 EV: <span style="color: #F59E0B;">{ev_sign}{ws.get('expectancy_r', 0.0):.2f}R</span> &nbsp;|&nbsp;
+                                📦 Historical Setups: <span style="color: #94A3B8;">{ws.get('sample_size', 0)}</span>
+                            </div>
+                        </div>
+                        <div style="font-size: 0.75rem; background: rgba(59, 130, 246, 0.2); padding: 3px 8px; border-radius: 4px; border: 1px solid #3B82F6; color: #93C5FD; font-weight: 600;">
+                            730d Live Backtest
+                        </div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            if df_cat.empty:
+                st.info(f"⚪ No NSE indices currently qualify under **Category {c_info['num']}: {c_info['name']}** in the active session.")
+            else:
+                avail_cols = [col for col in c_info["display_cols"] if col in df_cat.columns]
+                view_sub_df = df_cat[avail_cols].copy()
+                fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
+                h_cat = min(420, max(240, 55 + len(view_sub_df) * 36))
+                st.dataframe(
+                    view_sub_df.style.format(fmt, na_rep="N/A"),
+                    width="stretch",
+                    height=h_cat
+                )
+
+                cat_csv = view_sub_df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    label=f"📥 Export Index Category {c_info['num']} CSV",
+                    data=cat_csv,
+                    file_name=f"index_category_{c_info['num']}_{datetime.date.today()}.csv",
+                    mime="text/csv",
+                    key=f"dl_idx_cat_{c_info['num']}"
+                )
+
+    st.markdown("---")
+    st.markdown("### 📥 Combined 13-Category Index Master Export")
+    st.caption("Download a single unified spreadsheet containing all qualified Broad & Sectoral Indices with category tags and Option 1 index targets.")
+
+    master_records = []
+    for k, v in categories_data.items():
+        if not v["df"].empty:
+            for _, row in v["df"].iterrows():
+                master_records.append({
+                    "Category_Number": k,
+                    "Category_Name": v["name"],
+                    "Category_Section": v["group"],
+                    "Index": row.get("Symbol", ""),
+                    "Category_Group": row.get("Category_Group", ""),
+                    "Index_Role": row.get("Index_Role", ""),
+                    "LTP": row.get("LTP", np.nan),
+                    "Chg%": row.get("Chg%", np.nan),
+                    "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
+                    "Target 2 Hit Rate %": row.get("Target 2 Hit Rate %", ""),
+                    "Avg R:R (T1 & T2)": row.get("Avg R:R (T1 & T2)", ""),
+                    "Historical Setups": row.get("Historical Setups", 0),
+                    "Target 1": row.get("Target 1", np.nan),
+                    "Target 2": row.get("Target 2", np.nan),
+                    "Spot_Range_Pos": row.get("Spot_Range_Pos", np.nan),
+                })
+
+    if master_records:
+        master_df = pd.DataFrame(master_records)
+        c_m1, c_m2 = st.columns([2, 4])
+        with c_m1:
+            st.download_button(
+                label="📥 Download Combined Index Watchlist CSV",
+                data=master_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"all_13_categories_index_watchlist_{datetime.date.today()}.csv",
+                mime="text/csv",
+                width="stretch"
+            )
+        with c_m2:
+            st.write(f"Total qualified instances across all 13 categories: **{len(master_df)} records** across **{master_df['Index'].nunique()} unique indices**.")
+    else:
+        st.info("No NSE indices qualified across any category to export.")
+
+
+def _render_tab2_sector_top3():
+    st.markdown("### 🏛️ Sector-Wise Top 3 Highest-Weighted Stocks (Live Free-Float MCap)")
+    st.caption(
+        "Official NSE Index constituents (`niftyindices.com`, with `STOCK_SECTOR_MAP` fallback) ranked dynamically by "
+        "**Free-Float Market Cap (`floatShares × LTP`)**, paired with live **Fibonacci Status** & **730d Target 1 / Target 2 (₹)**."
+    )
+
+    with st.spinner("⏳ Computing Sector Top 3 Free-Float Heavyweights, Fibonacci Status & 730d Targets..."):
+        df_top3 = get_sector_top3_enriched_cached(timeframe, bench_key)
+
+    if df_top3.empty:
+        st.warning("Unable to compute Sector Top 3 Heavyweights right now. Please click Refresh Data.")
+        return
+
+    c_sec, c_stk = st.columns([2, 2])
+    sector_names = ["All 14 Sectors"] + list(dict.fromkeys(df_top3["Sector_Name"].tolist()))
+    with c_sec:
+        sel_sector = st.selectbox("🏛️ Filter by Sector", sector_names, index=0, key="top3_sector_filter")
+    with c_stk:
+        stk_search = st.text_input("🔍 Search Heavyweight Stock", "", placeholder="e.g. HDFCBANK, INFY, RELIANCE", key="top3_stock_search").strip().upper()
+
+    view_df = df_top3.copy()
+    if sel_sector != "All 14 Sectors":
+        view_df = view_df[view_df["Sector_Name"] == sel_sector]
+    if stk_search:
+        view_df = view_df[view_df["Symbol"].str.upper().str.contains(stk_search, na=False)]
+
+    # Summary KPIs
+    k1, k2, k3 = st.columns(3, gap="medium")
+    with k1:
+        st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-lbl">Sectors Covered</div>
+            <div class="metric-val" style="color: #60A5FA;">{view_df['Sector_Name'].nunique()}</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with k2:
+        st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-lbl">Top-3 Heavyweight Slots</div>
+            <div class="metric-val" style="color: #10B981;">{len(view_df)}</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with k3:
+        st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-lbl">Unique Constituent Stocks</div>
+            <div class="metric-val" style="color: #F59E0B;">{view_df['Symbol'].nunique()}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    if view_df.empty:
+        st.info("No heavyweight stocks match your current filter.")
+        return
+
+    disp_top3 = pd.DataFrame()
+    disp_top3["Sector"] = view_df["Sector_Name"]
+    disp_top3["Rank"] = view_df["Rank"].map(lambda x: f"#{int(x)}")
+    disp_top3["Symbol"] = view_df["Symbol"]
+    disp_top3["Est. Weight %"] = view_df["Est_Weight%"]
+    disp_top3["LTP (₹)"] = view_df["LTP"]
+    disp_top3["Chg %"] = view_df["Chg%"]
+    disp_top3["Fib Status"] = view_df["Fib_Status"]
+    disp_top3["Primary Setup"] = view_df["Primary_Setup"]
+    disp_top3["Target 1 Hit Rate %"] = view_df["Target 1 Hit Rate %"]
+    disp_top3["Target 2 Hit Rate %"] = view_df["Target 2 Hit Rate %"]
+    disp_top3["Avg R:R (T1 & T2)"] = view_df["Avg R:R (T1 & T2)"]
+    disp_top3["Historical Setups"] = view_df["Historical Setups"]
+    disp_top3["Target 1 (₹)"] = view_df["Target 1 (₹)"]
+    disp_top3["Target 2 (₹)"] = view_df["Target 2 (₹)"]
+
+    fmt_top3 = {
+        "Est. Weight %": "{:.2f}%",
+        "LTP (₹)": "₹{:,.2f}",
+        "Chg %": "{:+.2f}%",
+        "Target 1 (₹)": "₹{:,.2f}",
+        "Target 2 (₹)": "₹{:,.2f}",
+    }
+
+    h_tbl = min(720, max(280, 60 + len(disp_top3) * 35))
+    st.dataframe(
+        disp_top3.style.format(fmt_top3, na_rep="N/A"),
+        width="stretch",
+        height=h_tbl,
+        hide_index=True,
+    )
+
+    st.download_button(
+        label="📥 Export Sector Top 3 Heavyweights CSV",
+        data=disp_top3.to_csv(index=False).encode("utf-8"),
+        file_name=f"sector_top3_heavyweights_{datetime.date.today()}.csv",
+        mime="text/csv",
+        key="dl_sector_top3_csv",
+    )
+
+
+tab_idx, tab_top3 = st.tabs([
+    "📐 Index 13-Category Fib Watchlist",
+    "🏛️ Sector Top 3 Heavyweights"
+])
+
+with tab_idx:
+    _render_tab1_index_categories()
+
+with tab_top3:
+    _render_tab2_sector_top3()
