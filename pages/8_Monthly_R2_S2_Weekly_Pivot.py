@@ -1,0 +1,327 @@
+"""
+Multi-Page Screener Module: Monthly R2 / S2 + Weekly Pivot Scanner (Page 8)
+File: pages/8_Monthly_R2_S2_Weekly_Pivot.py
+
+Implements:
+  1. Setup 1: Last Completed Month Closing >= Last Month MR2 + Current Month Weekly Pivot Touched.
+  2. Setup 2: Last Completed Month Closing <= Last Month MS2 (or Broad Touched MS2) +
+              Any Week in Current Month Closed >= Weekly Pivot (using Live LTP for running week).
+"""
+
+import datetime
+import importlib
+from typing import Any, List
+import pandas as pd
+import streamlit as st
+
+from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
+import screener_v2_engine
+import mr2_ms2_weekly_pivot_engine
+
+importlib.reload(screener_v2_engine)
+importlib.reload(mr2_ms2_weekly_pivot_engine)
+
+from screener_v2_engine import fetch_daily_1y_data_v2
+from mr2_ms2_weekly_pivot_engine import scan_universe_mr2_ms2_weekly_pivot
+from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+
+
+def _fmt_inr(val: Any) -> str:
+    return f"₹{float(val):,.2f}" if pd.notna(val) else "N/A"
+
+
+def _fmt_pct(val: Any) -> str:
+    return f"{float(val):+.2f}%" if pd.notna(val) else "N/A"
+
+
+# ----------------- Page Config -----------------
+st.set_page_config(
+    page_title="Monthly R2/S2 + Weekly Pivot | F&O Screener",
+    page_icon="🎯",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+inject_pwa_headers()
+
+
+# ----------------- Custom Styling -----------------
+st.markdown("""
+<style>
+    .metric-card {
+        background: linear-gradient(135deg, #1E222D 0%, #171B26 100%);
+        border: 1px solid #2A2E39;
+        border-radius: 10px;
+        padding: 14px 14px;
+        margin-bottom: 14px;
+        min-height: 102px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+        text-align: center;
+    }
+    .metric-lbl {
+        font-size: 0.76rem;
+        color: #848E9C;
+        text-transform: uppercase;
+        font-weight: 600;
+        letter-spacing: 0.5px;
+    }
+    .metric-val {
+        font-size: 1.55rem;
+        font-weight: 700;
+        margin-top: 4px;
+        color: #EAECEF;
+    }
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 10px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        height: 46px;
+        white-space: pre-wrap;
+        background-color: #161A25;
+        border-radius: 6px 6px 0px 0px;
+        padding: 8px 16px;
+        color: #B2B5BE;
+        font-weight: 600;
+    }
+    .stTabs [aria-selected="true"] {
+        background-color: #2962FF !important;
+        color: #FFFFFF !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ----------------- Sidebar Controls -----------------
+st.sidebar.title("🎯 MR2/S2 + Weekly Pivot")
+render_app_launcher_sidebar()
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📋 Universe & Criteria Settings")
+
+universe_choice = st.sidebar.selectbox(
+    "Select Universe Preset",
+    ["Top 30 Liquid F&O", "Nifty 50", "Bank Nifty", "Full F&O Universe (180+)"],
+    index=0
+)
+
+if universe_choice == "Top 30 Liquid F&O":
+    universe_symbols = TOP_30_LIQUID
+elif universe_choice == "Nifty 50":
+    universe_symbols = NIFTY_50
+elif universe_choice == "Bank Nifty":
+    universe_symbols = BANK_NIFTY
+else:
+    universe_symbols = get_fo_universe()
+
+tol_pct = st.sidebar.slider(
+    "Weekly Pivot Touch Tolerance %",
+    min_value=0.10,
+    max_value=2.50,
+    value=0.50,
+    step=0.05,
+    help="Tolerance band for Setup 1 Weekly Pivot (PP) touch inside the current month."
+) / 100.0
+
+ms2_mode = st.sidebar.radio(
+    "Setup 2 MS2 Condition Mode",
+    [
+        "Strict: Last Month Closed <= MS2",
+        "Broad: Closed <= MS2 or Touched MS2"
+    ],
+    index=0,
+    help="Strict mirrors Setup 1 (Last Month Close <= MS2). Broad also includes stocks that touched/traded <= Last-M or Active MS2."
+)
+
+symbol_search = st.sidebar.text_input(
+    "🔍 Filter by Symbol",
+    value="",
+    placeholder="e.g. RELIANCE, TCS, SBIN..."
+).strip().upper()
+
+if st.sidebar.button("🔄 Refresh Data", width="stretch"):
+    st.cache_data.clear()
+    st.rerun()
+
+
+# ----------------- Data Ingestion & Evaluation -----------------
+@st.cache_data(ttl=180, show_spinner=False)
+def get_daily_1y_cached(syms: tuple):
+    return fetch_daily_1y_data_v2(list(syms))
+
+
+with st.spinner(f"⏳ Scanning {len(universe_symbols)} F&O stocks for MR2/MS2 & Weekly Pivot conditions..."):
+    daily_cache = get_daily_1y_cached(tuple(universe_symbols))
+    df_raw = scan_universe_mr2_ms2_weekly_pivot(
+        symbols=universe_symbols,
+        daily_cache=daily_cache,
+        tol_pct=tol_pct,
+    )
+
+if df_raw.empty:
+    st.warning("No data returned for the selected universe. Please verify internet connectivity or refresh.")
+    st.stop()
+
+
+def _filter_search(df: pd.DataFrame) -> pd.DataFrame:
+    if symbol_search and not df.empty:
+        return df[df["Symbol"].str.contains(symbol_search, case=False, na=False)].copy()
+    return df.copy()
+
+
+curr_m_lbl = df_raw["Curr_Month_Label"].iloc[0]
+last_m_lbl = df_raw["Last_Month_Label"].iloc[0]
+prev_m_lbl = df_raw["Prev_Month_Label"].iloc[0]
+
+st.title("🎯 Monthly R2 / S2 + Weekly Pivot Scanner")
+st.caption(
+    f"🗓️ **Current Month:** {curr_m_lbl} | **Last Completed Month:** {last_m_lbl} "
+    f"(MR2/MS2 from {prev_m_lbl} OHLC) | **Touch Tolerance:** ±{tol_pct * 100:.2f}%"
+)
+
+use_broad_s2 = ms2_mode.startswith("Broad")
+s2_col = "Is_Setup2_Broad" if use_broad_s2 else "Is_Setup2_Strict"
+
+df_s1 = _filter_search(df_raw[df_raw["Is_Setup1_Match"] == True])
+df_s2 = _filter_search(df_raw[df_raw[s2_col] == True])
+mr2_close_cnt = int((df_raw["Is_Last_M_MR2_Close"] == True).sum())
+ms2_qual_cnt = int((df_raw["Is_MS2_Broad" if use_broad_s2 else "Is_Last_M_MS2_Close"] == True).sum())
+
+
+# ----------------- Top Summary KPIs -----------------
+k1, k2, k3, k4 = st.columns(4, gap="medium")
+with k1:
+    st.markdown(f"""
+    <div class="metric-card">
+        <div class="metric-lbl">Total Scanned</div>
+        <div class="metric-val" style="color: #60A5FA;">{len(df_raw)}</div>
+    </div>
+    """, unsafe_allow_html=True)
+with k2:
+    st.markdown(f"""
+    <div class="metric-card">
+        <div class="metric-lbl">Setup 1: MR2 + W-PP Touch</div>
+        <div class="metric-val" style="color: #10B981;">{len(df_s1)}</div>
+    </div>
+    """, unsafe_allow_html=True)
+with k3:
+    st.markdown(f"""
+    <div class="metric-card">
+        <div class="metric-lbl">Setup 2: MS2 + W-PP Close</div>
+        <div class="metric-val" style="color: #F59E0B;">{len(df_s2)}</div>
+    </div>
+    """, unsafe_allow_html=True)
+with k4:
+    st.markdown(f"""
+    <div class="metric-card">
+        <div class="metric-lbl">{last_m_lbl} MR2 / MS2 Base</div>
+        <div class="metric-val" style="color: #A78BFA;">{mr2_close_cnt} / {ms2_qual_cnt}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+
+# ----------------- Main 2-Tab Interface -----------------
+tab1, tab2 = st.tabs([
+    f"🚀 Setup 1: MR2 Close + Weekly Pivot Touch ({len(df_s1)})",
+    f"🔄 Setup 2: MS2 + Weekly Pivot Close Any Week ({len(df_s2)})"
+])
+
+with tab1:
+    st.markdown(f"### 🚀 Setup 1: {last_m_lbl} MR2 Close + {curr_m_lbl} Weekly Pivot Touched")
+    st.markdown(
+        f"Qualifies stocks whose **{last_m_lbl} Closing** was **at or above `Last-M MR2`**, "
+        f"AND whose daily/live price inside **{curr_m_lbl}** touched that week's **Weekly Pivot (PP)** within `±{tol_pct * 100:.2f}%`."
+    )
+
+    if df_s1.empty:
+        st.info(f"⚪ No stocks currently satisfy both **{last_m_lbl} Close >= MR2** and **{curr_m_lbl} Weekly Pivot Touch**.")
+    else:
+        disp_s1 = pd.DataFrame()
+        disp_s1["Symbol"] = df_s1["Symbol"]
+        disp_s1["LTP (₹)"] = df_s1["LTP"].map(_fmt_inr)
+        disp_s1["Chg %"] = df_s1["Chg%"].map(_fmt_pct)
+        disp_s1[f"{last_m_lbl} Close (₹)"] = df_s1["Last_M_Close"].map(_fmt_inr)
+        disp_s1[f"{last_m_lbl} MR2 (₹)"] = df_s1["Last_M_MR2"].map(_fmt_inr)
+        disp_s1["Touch Date"] = df_s1["Setup1_Touch_Date"]
+        disp_s1["Touched Week"] = df_s1["Setup1_Week_Label"]
+        disp_s1["Weekly Pivot PP (₹)"] = df_s1["Setup1_Weekly_PP"].map(_fmt_inr)
+        disp_s1["Week Low (₹)"] = df_s1["Setup1_Week_Low"].map(_fmt_inr)
+        disp_s1["Week High (₹)"] = df_s1["Setup1_Week_High"].map(_fmt_inr)
+        disp_s1["LTP vs W-PP %"] = df_s1["Setup1_Dist_WPP%"].map(_fmt_pct)
+
+        st.dataframe(disp_s1, width="stretch", hide_index=True)
+
+        st.download_button(
+            label="📥 Export Setup 1 (MR2 + Weekly Pivot Touch) CSV",
+            data=disp_s1.to_csv(index=False).encode("utf-8"),
+            file_name=f"setup1_mr2_close_weekly_pivot_touch_{datetime.date.today()}.csv",
+            mime="text/csv",
+            key="dl_setup1_csv",
+        )
+
+    with st.expander(f"🔎 Diagnostic: Stocks That Closed >= MR2 in {last_m_lbl} ({mr2_close_cnt} Stocks)", expanded=False):
+        df_mr2_all = _filter_search(df_raw[df_raw["Is_Last_M_MR2_Close"] == True])
+        if df_mr2_all.empty:
+            st.caption(f"No stocks closed >= {last_m_lbl} MR2 in the selected universe.")
+        else:
+            d_mr2 = pd.DataFrame({
+                "Symbol": df_mr2_all["Symbol"],
+                "LTP (₹)": df_mr2_all["LTP"].map(_fmt_inr),
+                f"{last_m_lbl} Close (₹)": df_mr2_all["Last_M_Close"].map(_fmt_inr),
+                f"{last_m_lbl} MR2 (₹)": df_mr2_all["Last_M_MR2"].map(_fmt_inr),
+                "Active Weekly PP (₹)": df_mr2_all["Curr_Weekly_PP"].map(_fmt_inr),
+                "W-PP Touched This Month?": df_mr2_all["Is_Curr_M_WPP_Touched"].map(lambda x: "✅ Yes" if x else "⏳ Waiting Pullback"),
+            })
+            st.dataframe(d_mr2, width="stretch", hide_index=True)
+
+with tab2:
+    st.markdown(f"### 🔄 Setup 2: {last_m_lbl} MS2 + Weekly Pivot Close Any Week ({curr_m_lbl})")
+    st.markdown(
+        f"Qualifies stocks matching the **Monthly S2 (`MS2`)** condition ({'Closed <= Last-M MS2' if not use_broad_s2 else 'Closed or Touched MS2'}), "
+        f"AND closing **on or above `Weekly Pivot (PP)`** in any week of **{curr_m_lbl}** (live LTP evaluated for the active week)."
+    )
+
+    if df_s2.empty:
+        st.info(f"⚪ No stocks currently satisfy both the **MS2 Condition** and **Weekly Close >= Weekly PP** in **{curr_m_lbl}**.")
+    else:
+        disp_s2 = pd.DataFrame()
+        disp_s2["Symbol"] = df_s2["Symbol"]
+        disp_s2["LTP (₹)"] = df_s2["LTP"].map(_fmt_inr)
+        disp_s2["Chg %"] = df_s2["Chg%"].map(_fmt_pct)
+        disp_s2["MS2 Match Type"] = df_s2["MS2_Trigger_Reason"]
+        disp_s2[f"{last_m_lbl} Close (₹)"] = df_s2["Last_M_Close"].map(_fmt_inr)
+        disp_s2[f"{last_m_lbl} MS2 (₹)"] = df_s2["Last_M_MS2"].map(_fmt_inr)
+        disp_s2["Qualifying Week"] = df_s2["Setup2_Week_Label"]
+        disp_s2["Close Source"] = df_s2["Setup2_Close_Source"]
+        disp_s2["Weekly Pivot PP (₹)"] = df_s2["Setup2_Weekly_PP"].map(_fmt_inr)
+        disp_s2["Week Close / Live (₹)"] = df_s2["Setup2_Week_Close"].map(_fmt_inr)
+        disp_s2["Close vs W-PP %"] = df_s2["Setup2_Dist_WPP%"].map(_fmt_pct)
+
+        st.dataframe(disp_s2, width="stretch", hide_index=True)
+
+        st.download_button(
+            label="📥 Export Setup 2 (MS2 + Weekly Pivot Close) CSV",
+            data=disp_s2.to_csv(index=False).encode("utf-8"),
+            file_name=f"setup2_ms2_weekly_pivot_close_{datetime.date.today()}.csv",
+            mime="text/csv",
+            key="dl_setup2_csv",
+        )
+
+    with st.expander(f"🔎 Diagnostic: Stocks Qualifying MS2 Condition ({ms2_qual_cnt} Stocks)", expanded=False):
+        ms2_flag_col = "Is_MS2_Broad" if use_broad_s2 else "Is_Last_M_MS2_Close"
+        df_ms2_all = _filter_search(df_raw[df_raw[ms2_flag_col] == True])
+        if df_ms2_all.empty:
+            st.caption(f"No stocks matched MS2 in the selected mode/universe.")
+        else:
+            d_ms2 = pd.DataFrame({
+                "Symbol": df_ms2_all["Symbol"],
+                "LTP (₹)": df_ms2_all["LTP"].map(_fmt_inr),
+                "MS2 Condition": df_ms2_all["MS2_Trigger_Reason"],
+                f"{last_m_lbl} Close (₹)": df_ms2_all["Last_M_Close"].map(_fmt_inr),
+                f"{last_m_lbl} MS2 (₹)": df_ms2_all["Last_M_MS2"].map(_fmt_inr),
+                "Active Weekly PP (₹)": df_ms2_all["Curr_Weekly_PP"].map(_fmt_inr),
+                "Closed >= W-PP Any Week?": df_ms2_all["Has_Curr_M_WPP_Close"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
+            })
+            st.dataframe(d_ms2, width="stretch", hide_index=True)

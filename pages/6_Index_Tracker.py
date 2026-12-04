@@ -248,12 +248,125 @@ if search_idx:
 df_filtered = df_filtered.reset_index(drop=True)
 
 
+def _render_quadrant_rotation_tab():
+    """Renders the 4-Quadrant Sector Rotation (RRG) KPIs, trailing-tail map, and table."""
+    st.markdown("### 🔄 4-Quadrant Sector Rotation (RRG vs Nifty 500 / 750 Proxy)")
+    st.caption(
+        "Automatically computes 4-Quadrant RS-Ratio & RS-Momentum across all 14 Sectors "
+        "(Leading, Improving, Weakening, Lagging) synced with daily parquet cache."
+    )
+    with st.spinner("⏳ Loading 4-Quadrant Sector Rotation & Internal Breadth..."):
+        try:
+            rot_res = get_quadrant_rotation_cached()
+            rot_summary_df = rot_res.get("summary_df", pd.DataFrame())
+            rot_history = rot_res.get("history_dict", {})
+        except Exception as e:
+            rot_summary_df = pd.DataFrame()
+            rot_history = {}
+            st.warning(f"4-Quadrant Rotation data temporarily unavailable: {e}")
+
+    if rot_summary_df is None or rot_summary_df.empty:
+        st.info("No 4-Quadrant Sector Rotation data available right now.")
+        return
+
+    q_counts = rot_summary_df["Quadrant"].value_counts().to_dict()
+    qk1, qk2, qk3, qk4 = st.columns(4)
+    qk1.metric("🌱 Improving", f"{q_counts.get('Improving', 0)}", "Early Accumulation")
+    qk2.metric("🚀 Leading", f"{q_counts.get('Leading', 0)}", "Markup / Expansion")
+    qk3.metric("⚠️ Weakening", f"{q_counts.get('Weakening', 0)}", "Early Distribution")
+    qk4.metric("🔻 Lagging", f"{q_counts.get('Lagging', 0)}", "Markdown / Weak")
+
+    ratio_hist = rot_history.get("ratio", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
+    mom_hist = rot_history.get("momentum", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
+    if not ratio_hist.empty and not mom_hist.empty:
+        tail_ratio = ratio_hist.tail(5)
+        tail_mom = mom_hist.tail(5)
+        all_x = tail_ratio.values.flatten()
+        all_y = tail_mom.values.flatten()
+        all_x = all_x[~np.isnan(all_x)]
+        all_y = all_y[~np.isnan(all_y)]
+        pad_x = max(5.0, float(np.max(np.abs(all_x - 100.0))) + 2.0) if len(all_x) else 10.0
+        pad_y = max(5.0, float(np.max(np.abs(all_y - 100.0))) + 2.0) if len(all_y) else 10.0
+        x_min, x_max = 100.0 - pad_x, 100.0 + pad_x
+        y_min, y_max = 100.0 - pad_y, 100.0 + pad_y
+
+        fig_rrg = go.Figure()
+        fig_rrg.add_shape(type="rect", x0=100, y0=100, x1=x_max, y1=y_max, fillcolor="rgba(0, 230, 118, 0.08)", line_width=0, layer="below")
+        fig_rrg.add_shape(type="rect", x0=x_min, y0=100, x1=100, y1=y_max, fillcolor="rgba(41, 182, 246, 0.08)", line_width=0, layer="below")
+        fig_rrg.add_shape(type="rect", x0=100, y0=y_min, x1=x_max, y1=100, fillcolor="rgba(255, 213, 79, 0.08)", line_width=0, layer="below")
+        fig_rrg.add_shape(type="rect", x0=x_min, y0=y_min, x1=100, y1=100, fillcolor="rgba(255, 82, 82, 0.08)", line_width=0, layer="below")
+        fig_rrg.add_vline(x=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
+        fig_rrg.add_hline(y=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
+        fig_rrg.add_annotation(x=x_max - 0.5, y=y_max - 0.5, text="<b>LEADING</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(color="#00E676", size=12))
+        fig_rrg.add_annotation(x=x_min + 0.5, y=y_max - 0.5, text="<b>IMPROVING</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(color="#29B6F6", size=12))
+        fig_rrg.add_annotation(x=x_max - 0.5, y=y_min + 0.5, text="<b>WEAKENING</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(color="#FFD54F", size=12))
+        fig_rrg.add_annotation(x=x_min + 0.5, y=y_min + 0.5, text="<b>LAGGING</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(color="#FF5252", size=12))
+
+        quad_color_map = {"Leading": "#00E676", "Improving": "#29B6F6", "Weakening": "#FFD54F", "Lagging": "#FF5252"}
+        for _, s_row in rot_summary_df.iterrows():
+            sec_key = s_row["Sector_Key"]
+            if sec_key not in tail_ratio.columns or sec_key not in tail_mom.columns:
+                continue
+            xs = tail_ratio[sec_key].dropna()
+            ys = tail_mom[sec_key].loc[xs.index].dropna()
+            common_idx = xs.index.intersection(ys.index)
+            if len(common_idx) == 0:
+                continue
+            xs, ys = xs.loc[common_idx], ys.loc[common_idx]
+            c_hex = quad_color_map.get(s_row["Quadrant"], "#EAECEF")
+            short_lbl = s_row["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
+            fig_rrg.add_trace(go.Scatter(
+                x=xs.values, y=ys.values, mode="lines+markers",
+                line=dict(color=c_hex, width=2), marker=dict(size=5, color=c_hex, opacity=0.7),
+                showlegend=False,
+            ))
+            fig_rrg.add_trace(go.Scatter(
+                x=[float(xs.iloc[-1])], y=[float(ys.iloc[-1])], mode="markers+text",
+                text=[short_lbl], textposition="top center",
+                textfont=dict(color=c_hex, size=11),
+                marker=dict(size=11, color=c_hex, line=dict(width=1.5, color="#0E1117")),
+                hovertemplate=(
+                    f"<b>{s_row['Sector_Name']}</b><br>"
+                    f"Quadrant: {s_row['Quadrant']}<br>"
+                    f"RS-Ratio: {s_row['RS_Ratio']:.2f} | RS-Mom: {s_row['RS_Momentum']:.2f}<br>"
+                    f"Breadth (>20 EMA): {s_row.get('Breadth_%', 0.0):.1f}%<extra></extra>"
+                ),
+                showlegend=False,
+            ))
+        fig_rrg.update_layout(
+            title="4-Quadrant Sector Rotation Map (5-Day Trailing Tails)",
+            xaxis_title="RS-Ratio (>100 Outperforming)",
+            yaxis_title="RS-Momentum (>100 Accelerating)",
+            xaxis=dict(range=[x_min, x_max], zeroline=False, gridcolor="#1E222D"),
+            yaxis=dict(range=[y_min, y_max], zeroline=False, gridcolor="#1E222D"),
+            template="plotly_dark", height=540, margin=dict(l=35, r=25, t=48, b=35),
+        )
+        st.plotly_chart(fig_rrg, width="stretch")
+
+    rot_cols = [
+        c for c in [
+            "Momentum_Rank", "Sector_Name", "Quadrant", "Institutional_Phase",
+            "RS_Ratio", "RS_Momentum", "Rank_Delta", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
+        ] if c in rot_summary_df.columns
+    ]
+    st.dataframe(rot_summary_df[rot_cols], width="stretch", hide_index=True)
+
+    st.download_button(
+        label="📥 Export 4-Quadrant Sector Rotation CSV",
+        data=rot_summary_df[rot_cols].to_csv(index=False).encode("utf-8"),
+        file_name=f"index_4quadrant_rotation_{datetime.date.today()}.csv",
+        mime="text/csv",
+        key="dl_idx_4q_rot",
+    )
+
+
 # ----------------- Main Tabbed Interface -----------------
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab_quad, tab2, tab3, tab4 = st.tabs([
     "📊 Part I: Performance, EMAs & Momentum",
-    "🎯 Part II: Daily / Weekly / Monthly Pivots & Fib",
-    "📈 Part III: Interactive Index Chart (15m / 1H / 1D / 1W)",
-    "🔄 Part IV: Relative Performance & Rotation Sync"
+    "🔄 Part II: 4-Quadrant Sector Rotation",
+    "🎯 Part III: Daily / Weekly / Monthly Pivots & Fib",
+    "📈 Part IV: Interactive Index Chart (15m / 1H / 1D / 1W)",
+    "📉 Part V: Relative Performance Leaderboard"
 ])
 
 
@@ -298,7 +411,12 @@ with tab1:
         )
 
 
-# ----------------- TAB 2: Multi-Timeframe Pivots & Fibonacci -----------------
+# ----------------- TAB 2: 4-Quadrant Sector Rotation -----------------
+with tab_quad:
+    _render_quadrant_rotation_tab()
+
+
+# ----------------- TAB 3: Multi-Timeframe Pivots & Fibonacci -----------------
 with tab2:
     st.markdown("### 🎯 Daily, Weekly & Monthly Floor Pivots + Swing Fibonacci Levels")
     piv_tf = st.radio(
@@ -360,7 +478,7 @@ with tab2:
         )
 
 
-# ----------------- TAB 3: Interactive Index Candlestick Chart -----------------
+# ----------------- TAB 4: Interactive Index Candlestick Chart -----------------
 with tab3:
     st.markdown("### 📈 Interactive Multi-Timeframe Index Chart (15m / 1H / Daily / Weekly)")
     st.caption("Yahoo Finance index feeds omit exchange volume; chart overlays Price Action, EMAs, Pivots, and Fibonacci levels cleanly.")
@@ -483,9 +601,9 @@ with tab3:
                        f"Ext {idx_meta_row['Fib_Ext_1272']:,.1f}" if pd.notna(idx_meta_row["Fib_Ext_1272"]) else "")
 
 
-# ----------------- TAB 4: Relative Performance & Rotation Sync -----------------
+# ----------------- TAB 5: Relative Performance Leaderboard -----------------
 with tab4:
-    st.markdown("### 🔄 Multi-Index Normalized Comparison & Sector Rotation Sync")
+    st.markdown("### 📉 Multi-Index Normalized Comparison & 1-Month Leaderboard")
 
     c_comp1, c_comp2 = st.columns([3, 1])
     with c_comp1:
@@ -545,103 +663,3 @@ with tab4:
             margin=dict(l=20, r=40, t=45, b=30)
         )
         st.plotly_chart(fig_bar, width="stretch")
-
-    # 4-Quadrant Sector Rotation Engine (Live Auto-Compute + Parquet Cache Sync)
-    st.markdown("---")
-    st.markdown("#### 🔄 4-Quadrant Sector Rotation (RRG vs Nifty 500 / 750 Proxy)")
-    st.caption(
-        "Automatically computes 4-Quadrant RS-Ratio & RS-Momentum across all 14 Sectors "
-        "(Leading, Improving, Weakening, Lagging) even on fresh deployments."
-    )
-    with st.spinner("⏳ Loading 4-Quadrant Sector Rotation & Internal Breadth..."):
-        try:
-            rot_res = get_quadrant_rotation_cached()
-            rot_summary_df = rot_res.get("summary_df", pd.DataFrame())
-            rot_history = rot_res.get("history_dict", {})
-        except Exception as e:
-            rot_summary_df = pd.DataFrame()
-            rot_history = {}
-            st.warning(f"4-Quadrant Rotation data temporarily unavailable: {e}")
-
-    if rot_summary_df is not None and not rot_summary_df.empty:
-        q_counts = rot_summary_df["Quadrant"].value_counts().to_dict()
-        qk1, qk2, qk3, qk4 = st.columns(4)
-        qk1.metric("🌱 Improving", f"{q_counts.get('Improving', 0)}", "Early Accumulation")
-        qk2.metric("🚀 Leading", f"{q_counts.get('Leading', 0)}", "Markup / Expansion")
-        qk3.metric("⚠️ Weakening", f"{q_counts.get('Weakening', 0)}", "Early Distribution")
-        qk4.metric("🔻 Lagging", f"{q_counts.get('Lagging', 0)}", "Markdown / Weak")
-
-        ratio_hist = rot_history.get("ratio", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
-        mom_hist = rot_history.get("momentum", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
-        if not ratio_hist.empty and not mom_hist.empty:
-            tail_ratio = ratio_hist.tail(5)
-            tail_mom = mom_hist.tail(5)
-            all_x = tail_ratio.values.flatten()
-            all_y = tail_mom.values.flatten()
-            all_x = all_x[~np.isnan(all_x)]
-            all_y = all_y[~np.isnan(all_y)]
-            pad_x = max(5.0, float(np.max(np.abs(all_x - 100.0))) + 2.0) if len(all_x) else 10.0
-            pad_y = max(5.0, float(np.max(np.abs(all_y - 100.0))) + 2.0) if len(all_y) else 10.0
-            x_min, x_max = 100.0 - pad_x, 100.0 + pad_x
-            y_min, y_max = 100.0 - pad_y, 100.0 + pad_y
-
-            fig_rrg = go.Figure()
-            fig_rrg.add_shape(type="rect", x0=100, y0=100, x1=x_max, y1=y_max, fillcolor="rgba(0, 230, 118, 0.08)", line_width=0, layer="below")
-            fig_rrg.add_shape(type="rect", x0=x_min, y0=100, x1=100, y1=y_max, fillcolor="rgba(41, 182, 246, 0.08)", line_width=0, layer="below")
-            fig_rrg.add_shape(type="rect", x0=100, y0=y_min, x1=x_max, y1=100, fillcolor="rgba(255, 213, 79, 0.08)", line_width=0, layer="below")
-            fig_rrg.add_shape(type="rect", x0=x_min, y0=y_min, x1=100, y1=100, fillcolor="rgba(255, 82, 82, 0.08)", line_width=0, layer="below")
-            fig_rrg.add_vline(x=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
-            fig_rrg.add_hline(y=100.0, line_width=1.5, line_dash="dash", line_color="#94A3B8")
-            fig_rrg.add_annotation(x=x_max - 0.5, y=y_max - 0.5, text="<b>LEADING</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(color="#00E676", size=12))
-            fig_rrg.add_annotation(x=x_min + 0.5, y=y_max - 0.5, text="<b>IMPROVING</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(color="#29B6F6", size=12))
-            fig_rrg.add_annotation(x=x_max - 0.5, y=y_min + 0.5, text="<b>WEAKENING</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(color="#FFD54F", size=12))
-            fig_rrg.add_annotation(x=x_min + 0.5, y=y_min + 0.5, text="<b>LAGGING</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(color="#FF5252", size=12))
-
-            quad_color_map = {"Leading": "#00E676", "Improving": "#29B6F6", "Weakening": "#FFD54F", "Lagging": "#FF5252"}
-            for _, s_row in rot_summary_df.iterrows():
-                sec_key = s_row["Sector_Key"]
-                if sec_key not in tail_ratio.columns or sec_key not in tail_mom.columns:
-                    continue
-                xs = tail_ratio[sec_key].dropna()
-                ys = tail_mom[sec_key].loc[xs.index].dropna()
-                common_idx = xs.index.intersection(ys.index)
-                if len(common_idx) == 0:
-                    continue
-                xs, ys = xs.loc[common_idx], ys.loc[common_idx]
-                c_hex = quad_color_map.get(s_row["Quadrant"], "#EAECEF")
-                short_lbl = s_row["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
-                fig_rrg.add_trace(go.Scatter(
-                    x=xs.values, y=ys.values, mode="lines+markers",
-                    line=dict(color=c_hex, width=2), marker=dict(size=5, color=c_hex, opacity=0.7),
-                    showlegend=False,
-                ))
-                fig_rrg.add_trace(go.Scatter(
-                    x=[float(xs.iloc[-1])], y=[float(ys.iloc[-1])], mode="markers+text",
-                    text=[short_lbl], textposition="top center",
-                    textfont=dict(color=c_hex, size=11),
-                    marker=dict(size=11, color=c_hex, line=dict(width=1.5, color="#0E1117")),
-                    hovertemplate=(
-                        f"<b>{s_row['Sector_Name']}</b><br>"
-                        f"Quadrant: {s_row['Quadrant']}<br>"
-                        f"RS-Ratio: {s_row['RS_Ratio']:.2f} | RS-Mom: {s_row['RS_Momentum']:.2f}<br>"
-                        f"Breadth (>20 EMA): {s_row.get('Breadth_%', 0.0):.1f}%<extra></extra>"
-                    ),
-                    showlegend=False,
-                ))
-            fig_rrg.update_layout(
-                title="4-Quadrant Sector Rotation Map (5-Day Trailing Tails)",
-                xaxis_title="RS-Ratio (>100 Outperforming)",
-                yaxis_title="RS-Momentum (>100 Accelerating)",
-                xaxis=dict(range=[x_min, x_max], zeroline=False, gridcolor="#1E222D"),
-                yaxis=dict(range=[y_min, y_max], zeroline=False, gridcolor="#1E222D"),
-                template="plotly_dark", height=540, margin=dict(l=35, r=25, t=48, b=35),
-            )
-            st.plotly_chart(fig_rrg, width="stretch")
-
-        rot_cols = [
-            c for c in [
-                "Momentum_Rank", "Sector_Name", "Quadrant", "Institutional_Phase",
-                "RS_Ratio", "RS_Momentum", "Rank_Delta", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
-            ] if c in rot_summary_df.columns
-        ]
-        st.dataframe(rot_summary_df[rot_cols], width="stretch", hide_index=True)
