@@ -12,6 +12,7 @@ Implements:
 
 import argparse
 import datetime
+import html
 import os
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -52,25 +53,32 @@ def send_telegram_alert(setups: List[Dict[str, Any]], header: str) -> bool:
             "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
         )
 
-    lines = [f"*{header}*", ""]
+    lines = [f"<b>{html.escape(header)}</b>", ""]
     for idx, s in enumerate(setups, start=1):
+        sym = html.escape(str(s.get("symbol", "")))
+        direction = html.escape(str(s.get("direction", "")))
+        contract = html.escape(str(s.get("contract_series", "")))
+        ivp_tag = html.escape(str(s.get("ivp_tag", "")))
         lines.append(
-            f"{idx}. *{s['symbol']}* ({s['direction']}) | Score: {s['score']}/100\n"
+            f"{idx}. <b>{sym}</b> ({direction}) | Score: {s['score']}/100\n"
             f"   Entry: {s['entry']} | SL: {s['sl']} | T1: {s['t1']} | T2: {s['t2']}\n"
-            f"   Contract: {s['contract_series']} | IVP: {s['ivp']}% ({s['ivp_tag']})\n"
+            f"   Contract: {contract} | IVP: {s['ivp']}% ({ivp_tag})\n"
             f"   Lots: {s['recommended_lots']} (Risk/Lot: ₹{s['risk_per_lot_inr']})"
         )
 
     payload = {
         "chat_id": chat_id,
         "text": "\n".join(lines),
-        "parse_mode": "Markdown",
+        "parse_mode": "HTML",
     }
     resp = requests.post(
         f"https://api.telegram.org/bot{bot_token}/sendMessage",
         json=payload,
         timeout=15,
     )
+    if not resp.ok:
+        # Log Telegram API JSON error description (contains no secret tokens) before raising
+        print(f"Telegram API error ({resp.status_code}): {resp.text}")
     resp.raise_for_status()
     return True
 

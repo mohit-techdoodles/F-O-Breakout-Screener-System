@@ -181,6 +181,7 @@ class TestFnoRiskLayerAndAutomation(unittest.TestCase):
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok123", "TELEGRAM_CHAT_ID": "999"}):
             with patch("live_automation_workflow.requests.post") as mock_post:
                 mock_resp = MagicMock()
+                mock_resp.ok = True
                 mock_resp.raise_for_status.return_value = None
                 mock_post.return_value = mock_resp
 
@@ -189,7 +190,7 @@ class TestFnoRiskLayerAndAutomation(unittest.TestCase):
 
                 ok = send_telegram_alert(
                     [{
-                        "symbol": "RELIANCE", "direction": "BULLISH", "score": 85.0,
+                        "symbol": "M&M", "direction": "BULLISH", "score": 85.0,
                         "entry": 1300.0, "sl": 1290.0, "t1": 1320.0, "t2": 1335.0,
                         "contract_series": "CURRENT_MONTH", "ivp": 25.0,
                         "ivp_tag": "OPTION_BUY_FRIENDLY", "recommended_lots": 2, "risk_per_lot_inr": 5000.0,
@@ -200,7 +201,9 @@ class TestFnoRiskLayerAndAutomation(unittest.TestCase):
                 mock_post.assert_called_once()
                 sent_json = mock_post.call_args.kwargs["json"]
                 self.assertEqual(sent_json["chat_id"], "999")
-                self.assertIn("RELIANCE", sent_json["text"])
+                self.assertEqual(sent_json["parse_mode"], "HTML")
+                self.assertIn("M&amp;M", sent_json["text"])
+                self.assertIn("CURRENT_MONTH", sent_json["text"])
 
         with patch("live_automation_workflow.is_nse_trading_day", return_value=False):
             self.assertEqual(run_intraday_ih_scan()["status"], "skipped_holiday")
