@@ -26,6 +26,7 @@ CONFIG: Dict[str, Any] = {
     "CONFLUENCE_TOL_PCT": 0.0075,   # 0.75% band for secondary resistance confluences
     "TIMEZONE": "Asia/Kolkata",     # Target exchange timezone
     "OPEN_AT_R1_FILTER": False,     # Optional: if True, requires Open >= Weekly_R1 * 0.995
+    "STRICT_MONDAY_DATE": None,     # Optional datetime.date: restricts scan strictly to this Monday
 }
 
 
@@ -202,6 +203,9 @@ def scan_monday_r1_from_data(
     except AttributeError:
         dow = df_1h.index.dayofweek
     mondays_1h = df_1h[(dow == 0) & (df_1h.index.hour == 9)]
+    strict_date = cfg.get("STRICT_MONDAY_DATE")
+    if strict_date is not None and not mondays_1h.empty:
+        mondays_1h = mondays_1h[mondays_1h.index.date == strict_date]
     if mondays_1h.empty:
         return None
 
@@ -369,6 +373,155 @@ def run_scanner(
     # Ordered by confluence_count descending so tightest clusters appear first
     df_out = df_out.sort_values(by=["confluence_count", "risk_pct"], ascending=[False, True]).reset_index(drop=True)
     return df_out
+
+
+def scan_monday_daily_open_r1_s1_from_data(
+    symbol: str,
+    df_d: pd.DataFrame,
+    df_1h: Optional[pd.DataFrame] = None,
+    strict_monday_date: Optional[datetime.date] = None,
+    tz_target: str = "Asia/Kolkata",
+) -> Optional[Dict[str, Any]]:
+    """
+    Checks strictly new-week Monday's Daily Open against the prior trading day's (Friday)
+    Classic Daily Pivots (Daily_R1 and Daily_S1), plus prior completed week's Weekly R1/S1:
+      - Daily_Open > Daily_R1  (Bullish gap / open above Daily R1)
+      - Daily_Open < Daily_S1  (Bearish gap / open below Daily S1)
+
+    Zero Look-Ahead Guarantee:
+    Daily_PP, Daily_R1, Daily_S1, Weekly_R1, Weekly_S1 are computed strictly from bars
+    where date < evaluated Monday date.
+    """
+    if df_d is None or df_d.empty:
+        return None
+
+    d_clean = standardize_columns(df_d.copy())
+    if not isinstance(d_clean.index, pd.DatetimeIndex):
+        return None
+    d_clean = d_clean.sort_index()
+
+    # Locate candidate Monday Daily bar
+    d_dow = d_clean.index.dayofweek
+    mon_daily = d_clean[d_dow == 0]
+    if strict_monday_date is not None and not mon_daily.empty:
+        mon_daily = mon_daily[mon_daily.index.date == strict_monday_date]
+
+    # Locate candidate Monday 09:15 1H bar (fallback if daily EOD bar isn't posted yet)
+    mon_1h = pd.DataFrame()
+    if df_1h is not None and not df_1h.empty:
+        h_clean = standardize_columns(df_1h.copy())
+        if isinstance(h_clean.index, pd.DatetimeIndex):
+            if h_clean.index.tz is None:
+                h_clean.index = h_clean.index.tz_localize("UTC").tz_convert(tz_target)
+            else:
+                h_clean.index = h_clean.index.tz_convert(tz_target)
+            h_clean = h_clean.sort_index()
+            mon_1h = h_clean[(h_clean.index.dayofweek == 0) & (h_clean.index.hour == 9)]
+            if strict_monday_date is not None and not mon_1h.empty:
+                mon_1h = mon_1h[mon_1h.index.date == strict_monday_date]
+
+    daily_ts = mon_daily.index[-1] if not mon_daily.empty else None
+    intra_ts = mon_1h.index[-1] if not mon_1h.empty else None
+    if daily_ts is None and intra_ts is None:
+        return None
+
+    # Choose the most recent Monday across Daily & 1H (preferring Daily Open when same date)
+    d_date = daily_ts.date() if daily_ts is not None else None
+    i_date = intra_ts.date() if intra_ts is not None else None
+
+    if d_date is not None and (i_date is None or d_date >= i_date):
+        target_mon_date = d_date
+        mon_row = mon_daily.iloc[-1]
+        mon_open = float(mon_row["Open"])
+        day_high = float(mon_row["High"])
+        day_low = float(mon_row["Low"])
+        day_close = float(mon_row["Close"])
+        open_source = "Daily Open"
+    else:
+        target_mon_date = i_date
+        mon_row = mon_1h.iloc[-1]
+        mon_open = float(mon_row["Open"])
+        # Aggregate intraday high/low/close for that Monday date if multiple bars exist
+        same_day_1h = h_clean[h_clean.index.date == target_mon_date]
+        day_high = float(same_day_1h["High"].max()) if not same_day_1h.empty else float(mon_row["High"])
+        day_low = float(same_day_1h["Low"].min()) if not same_day_1h.empty else float(mon_row["Low"])
+        day_close = float(same_day_1h["Close"].iloc[-1]) if not same_day_1h.empty else float(mon_row["Close"])
+        open_source = "1H 09:15 Open"
+
+    # Strictly prior completed daily bars (< target_mon_date) -> no look-ahead
+    hist = d_clean[d_clean.index.date < target_mon_date]
+    if hist.empty:
+        return None
+
+    prev_day = hist.iloc[-1]
+    pd_h = float(prev_day["High"])
+    pd_l = float(prev_day["Low"])
+    pd_c = float(prev_day["Close"])
+    d_pp = (pd_h + pd_l + pd_c) / 3.0
+    d_r1 = (2.0 * d_pp) - pd_l
+    d_s1 = (2.0 * d_pp) - pd_h
+
+    # Weekly R1 / S1 from prior completed week
+    w_r1 = np.nan
+    w_s1 = np.nan
+    hist_naive = hist.copy()
+    if hist_naive.index.tz is not None:
+        hist_naive.index = hist_naive.index.tz_convert(tz_target).tz_localize(None)
+    weekly = hist_naive.resample("W-FRI").agg({
+        "High": "max", "Low": "min", "Close": "last"
+    }).dropna()
+    if not weekly.empty:
+        pw = weekly.iloc[-1]
+        pw_h, pw_l, pw_c = float(pw["High"]), float(pw["Low"]), float(pw["Close"])
+        w_pp = (pw_h + pw_l + pw_c) / 3.0
+        w_r1 = (2.0 * w_pp) - pw_l
+        w_s1 = (2.0 * w_pp) - pw_h
+
+    above_d_r1 = bool(mon_open > d_r1)
+    below_d_s1 = bool(mon_open < d_s1)
+    if not (above_d_r1 or below_d_s1):
+        return None
+
+    above_w_r1 = bool((not np.isnan(w_r1)) and (mon_open > w_r1))
+    below_w_s1 = bool((not np.isnan(w_s1)) and (mon_open < w_s1))
+
+    if above_d_r1:
+        bias = "ABOVE_DAILY_R1"
+        double_aligned = above_w_r1
+        signal_label = "🟢 Daily Open > Daily R1 (+ > Weekly R1)" if double_aligned else "🟢 Daily Open > Daily R1"
+        target_lvl = d_r1
+        dist_pct = ((mon_open - d_r1) / d_r1) * 100.0 if d_r1 > 0 else 0.0
+    else:
+        bias = "BELOW_DAILY_S1"
+        double_aligned = below_w_s1
+        signal_label = "🔴 Daily Open < Daily S1 (+ < Weekly S1)" if double_aligned else "🔴 Daily Open < Daily S1"
+        target_lvl = d_s1
+        dist_pct = ((mon_open - d_s1) / d_s1) * 100.0 if d_s1 > 0 else 0.0
+
+    return {
+        "symbol": symbol,
+        "monday_date": target_mon_date.strftime("%Y-%m-%d"),
+        "open_source": open_source,
+        "bias": bias,
+        "signal_label": signal_label,
+        "daily_open": round(mon_open, 2),
+        "daily_pp": round(d_pp, 2),
+        "daily_r1": round(d_r1, 2),
+        "daily_s1": round(d_s1, 2),
+        "weekly_r1": round(w_r1, 2) if not np.isnan(w_r1) else np.nan,
+        "weekly_s1": round(w_s1, 2) if not np.isnan(w_s1) else np.nan,
+        "target_daily_level": round(target_lvl, 2),
+        "dist_daily_level_pct": round(dist_pct, 2),
+        "above_daily_r1": above_d_r1,
+        "below_daily_s1": below_d_s1,
+        "above_weekly_r1": above_w_r1,
+        "below_weekly_s1": below_w_s1,
+        "double_aligned": double_aligned,
+        "prev_close": round(pd_c, 2),
+        "day_high": round(day_high, 2),
+        "day_low": round(day_low, 2),
+        "day_close": round(day_close, 2),
+    }
 
 
 # =====================================================================

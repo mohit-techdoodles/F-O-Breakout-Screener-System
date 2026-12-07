@@ -156,6 +156,72 @@ class TestMondayR1Scanner(unittest.TestCase):
         for field in required_fields:
             self.assertIn(field, res, f"Output record missing required field: {field}")
 
+    def test_strict_monday_date_and_open_at_r1_filter(self):
+        """Verifies STRICT_MONDAY_DATE rejects stale Mondays and OPEN_AT_R1_FILTER requires Open >= R1 * 0.995."""
+        df_1h = pd.DataFrame({
+            "Open": [self.w_r1 * 0.996],
+            "High": [self.w_r1 * 1.002],
+            "Low": [self.w_r1 * 0.985],
+            "Close": [self.w_r1 * 0.990],
+        }, index=[self.target_monday])
+
+        cfg_match = mr1.CONFIG.copy()
+        cfg_match["OPEN_AT_R1_FILTER"] = True
+        cfg_match["STRICT_MONDAY_DATE"] = self.target_monday.date()
+        res_ok = mr1.scan_monday_r1_from_data("STRICT_OK", self.df_d, df_1h, cfg_match)
+        self.assertIsNotNone(res_ok)
+
+        # Different Monday date -> rejected cleanly
+        cfg_wrong_day = cfg_match.copy()
+        cfg_wrong_day["STRICT_MONDAY_DATE"] = (self.target_monday + pd.Timedelta(days=7)).date()
+        self.assertIsNone(mr1.scan_monday_r1_from_data("STRICT_STALE", self.df_d, df_1h, cfg_wrong_day))
+
+        # Open well below R1 (< 0.995) -> rejected when OPEN_AT_R1_FILTER=True
+        df_1h_low_open = df_1h.copy()
+        df_1h_low_open["Open"] = self.w_r1 * 0.980
+        self.assertIsNone(mr1.scan_monday_r1_from_data("STRICT_LOW_OPEN", self.df_d, df_1h_low_open, cfg_match))
+
+    def test_monday_daily_open_above_r1_and_below_s1(self):
+        """Verifies strict Monday Daily Open > Daily R1 and < Daily S1 with Friday pivot calculation."""
+        df_fri = self.df_d.loc[: "2026-11-20"].copy()
+        last_fri = df_fri.iloc[-1]
+        d_pp = (float(last_fri["High"]) + float(last_fri["Low"]) + float(last_fri["Close"])) / 3.0
+        d_r1 = 2.0 * d_pp - float(last_fri["Low"])
+        d_s1 = 2.0 * d_pp - float(last_fri["High"])
+
+        mon_idx = pd.DatetimeIndex([pd.Timestamp("2026-11-23")])
+
+        # Case 1: Daily Open strictly above Daily R1 -> ABOVE_DAILY_R1
+        df_mon_above = pd.concat([
+            df_fri,
+            pd.DataFrame({"Open": [d_r1 + 5.0], "High": [d_r1 + 8.0], "Low": [d_r1 + 2.0], "Close": [d_r1 + 6.0]}, index=mon_idx),
+        ])
+        res_up = mr1.scan_monday_daily_open_r1_s1_from_data("GAP_UP_R1", df_mon_above)
+        self.assertIsNotNone(res_up)
+        self.assertEqual(res_up["bias"], "ABOVE_DAILY_R1")
+        self.assertTrue(res_up["above_daily_r1"])
+        self.assertAlmostEqual(res_up["daily_r1"], round(d_r1, 2), places=2)
+        self.assertEqual(res_up["open_source"], "Daily Open")
+
+        # Case 2: Daily Open strictly below Daily S1 (vice versa) via 1H 09:15 fallback
+        df_1h_below = pd.DataFrame(
+            {"Open": [d_s1 - 5.0], "High": [d_s1 - 2.0], "Low": [d_s1 - 8.0], "Close": [d_s1 - 4.0]},
+            index=[self.target_monday],
+        )
+        res_dn = mr1.scan_monday_daily_open_r1_s1_from_data("GAP_DN_S1", df_fri, df_1h=df_1h_below)
+        self.assertIsNotNone(res_dn)
+        self.assertEqual(res_dn["bias"], "BELOW_DAILY_S1")
+        self.assertTrue(res_dn["below_daily_s1"])
+        self.assertAlmostEqual(res_dn["daily_s1"], round(d_s1, 2), places=2)
+        self.assertEqual(res_dn["open_source"], "1H 09:15 Open")
+
+        # Case 3: Daily Open inside S1..R1 (not > R1 and not < S1) -> None
+        df_1h_mid = pd.DataFrame(
+            {"Open": [d_pp], "High": [d_pp + 1.0], "Low": [d_pp - 1.0], "Close": [d_pp]},
+            index=[self.target_monday],
+        )
+        self.assertIsNone(mr1.scan_monday_daily_open_r1_s1_from_data("INSIDE_MID", df_fri, df_1h=df_1h_mid))
+
 
 if __name__ == "__main__":
     unittest.main()

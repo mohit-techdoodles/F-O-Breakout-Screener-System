@@ -27,6 +27,9 @@ import ema_fib_confluence_scanner
 import monday_r1_rejection_scanner
 import monday_s1_bounce_scanner
 import monday_1h_red_followthrough_backtest
+import fno_derivatives_risk_layer
+import trade_journal_engine
+import bb_kc_squeeze_momentum_engine
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -40,6 +43,9 @@ importlib.reload(ema_fib_confluence_scanner)
 importlib.reload(monday_r1_rejection_scanner)
 importlib.reload(monday_s1_bounce_scanner)
 importlib.reload(monday_1h_red_followthrough_backtest)
+importlib.reload(fno_derivatives_risk_layer)
+importlib.reload(trade_journal_engine)
+importlib.reload(bb_kc_squeeze_momentum_engine)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -480,6 +486,62 @@ rot_bench_choice = st.sidebar.selectbox(
 )
 rot_bench_ticker = "^CRSLDX" if "CRSLDX" in rot_bench_choice else "^NSEI"
 
+st.sidebar.markdown("---")
+st.sidebar.subheader("7. F&O Risk Layer & Capital Sizing")
+
+risk_max_inr = float(st.sidebar.number_input(
+    "Max Risk Per Trade (₹)",
+    min_value=1000,
+    max_value=500000,
+    value=10000,
+    step=1000,
+    help="Spec Section 1.4 MAX_RISK_INR: used to compute Recommended Lots = floor(Max Risk / Risk Per Lot)."
+))
+
+risk_rollover_days = int(st.sidebar.number_input(
+    "Rollover Threshold (Trading Days)",
+    min_value=1,
+    max_value=20,
+    value=8,
+    step=1,
+    help="Spec Section 1.1: Recommends NEXT_MONTH contract when trading days to expiry < threshold."
+))
+
+hide_banned_overcap = st.sidebar.checkbox(
+    "Exclude F&O Ban & Risk > Cap Stocks",
+    value=False,
+    help="Hides stocks in NSE F&O Ban or where 1 lot risk exceeds Max Risk budget in Risk Layer view."
+)
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### 💥 BB/KC Squeeze & Momentum")
+bb_kc_min_bars = int(st.sidebar.number_input(
+    "Min Squeeze Bars (BB < KC)",
+    min_value=1,
+    max_value=15,
+    value=3,
+    step=1,
+    help="Spec Section 5.1: Minimum consecutive BB-inside-KC squeeze bars before release signals can fire."
+))
+bb_kc_require_kc = st.sidebar.checkbox(
+    "Require Close Outside KC on Fire",
+    value=True,
+    help="Spec Section 5.2: Head-fake rejection gate; requires Close beyond KC Upper/Lower on squeeze release."
+)
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_nse_ban_list_cached():
+    return fno_derivatives_risk_layer.fetch_nse_ban_list()
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def get_nse_lot_sizes_cached():
+    return fno_derivatives_risk_layer.fetch_nse_lot_sizes()
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def get_nse_trading_days_to_expiry_cached():
+    hols = fno_derivatives_risk_layer.get_nse_holidays()
+    return fno_derivatives_risk_layer.compute_trading_days_to_expiry(holidays=hols)
+
 # Two-tier optimized caching:
 # 1. Daily 1-year data cached for 2 hours (historical bars don't change intraday)
 # 2. Intraday 5-day data cached for 120 seconds
@@ -497,7 +559,7 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key):
+def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
@@ -507,7 +569,9 @@ def get_v2_data(syms, tf, b_key):
         df_1y=d_1y,
         df_intraday=d_intra,
         df_benchmark=d_bench,
-        benchmark_name=b_key
+        benchmark_name=b_key,
+        bb_kc_min_squeeze_bars=min_sq_bars,
+        bb_kc_require_kc_close=req_kc,
     )
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -624,7 +688,8 @@ def get_monday_r1_rejections_cached(
     syms_tuple: tuple,
     touch_tol: float,
     confluence_tol: float,
-    open_at_r1_filter: bool
+    open_at_r1_filter: bool,
+    strict_monday_date_str: str = "",
 ) -> pd.DataFrame:
     daily_cache = st.session_state.get("daily_cache_v2", {})
     hourly_cache = st.session_state.get("hourly_cache_v2", {})
@@ -632,6 +697,8 @@ def get_monday_r1_rejections_cached(
     cfg["TOUCH_TOL_PCT"] = touch_tol
     cfg["CONFLUENCE_TOL_PCT"] = confluence_tol
     cfg["OPEN_AT_R1_FILTER"] = open_at_r1_filter
+    if strict_monday_date_str:
+        cfg["STRICT_MONDAY_DATE"] = datetime.date.fromisoformat(strict_monday_date_str)
 
     records = []
     for sym in syms_tuple:
@@ -653,11 +720,13 @@ def get_monday_r1_rejections_cached(
 
         res = monday_r1_rejection_scanner.scan_monday_r1_from_data(sym, df_d, df_1h, cfg)
         if res is not None:
+            open_vs_r1_pct = round(((res["1h_open"] - res["weekly_r1"]) / res["weekly_r1"]) * 100.0, 2) if res["weekly_r1"] > 0 else 0.0
             records.append({
                 "Symbol": res["symbol"],
                 "Monday_Date": res["monday_date"],
                 "Weekly_R1": res["weekly_r1"],
                 "1H_Open": res["1h_open"],
+                "Open_vs_R1%": open_vs_r1_pct,
                 "1H_High": res["1h_high"],
                 "1H_Low": res["1h_low"],
                 "1H_Close": res["1h_close"],
@@ -682,7 +751,8 @@ def get_monday_s1_bounces_cached(
     syms_tuple: tuple,
     touch_tol: float,
     confluence_tol: float,
-    open_at_s1_filter: bool
+    open_at_s1_filter: bool,
+    strict_monday_date_str: str = "",
 ) -> pd.DataFrame:
     daily_cache = st.session_state.get("daily_cache_v2", {})
     hourly_cache = st.session_state.get("hourly_cache_v2", {})
@@ -690,6 +760,8 @@ def get_monday_s1_bounces_cached(
     cfg["TOUCH_TOL_PCT"] = touch_tol
     cfg["CONFLUENCE_TOL_PCT"] = confluence_tol
     cfg["OPEN_AT_S1_FILTER"] = open_at_s1_filter
+    if strict_monday_date_str:
+        cfg["STRICT_MONDAY_DATE"] = datetime.date.fromisoformat(strict_monday_date_str)
 
     records = []
     for sym in syms_tuple:
@@ -711,11 +783,13 @@ def get_monday_s1_bounces_cached(
 
         res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h, cfg)
         if res is not None:
+            open_vs_s1_pct = round(((res["1h_open"] - res["weekly_s1"]) / res["weekly_s1"]) * 100.0, 2) if res["weekly_s1"] > 0 else 0.0
             records.append({
                 "Symbol": res["symbol"],
                 "Monday_Date": res["monday_date"],
                 "Weekly_S1": res["weekly_s1"],
                 "1H_Open": res["1h_open"],
+                "Open_vs_S1%": open_vs_s1_pct,
                 "1H_High": res["1h_high"],
                 "1H_Low": res["1h_low"],
                 "1H_Close": res["1h_close"],
@@ -734,6 +808,138 @@ def get_monday_s1_bounces_cached(
     out_df = pd.DataFrame(records)
     out_df = out_df.sort_values(by=["Confluence_Count", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
     return out_df
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_monday_open_r1_s1_raw_cached(
+    syms_tuple: tuple,
+    open_tol_pct: float = 0.005,
+    strict_monday_date_str: str = "",
+) -> pd.DataFrame:
+    """
+    Evaluates Monday's 09:15-10:15 AM IST 1H opening bar strictly for stocks whose
+    Monday 1H Open opened at/beyond Weekly R1 (>= R1 * (1 - open_tol_pct))
+    or at/below Weekly S1 (<= S1 * (1 + open_tol_pct)), independent of close confirmation.
+    """
+    daily_cache = st.session_state.get("daily_cache_v2", {})
+    hourly_cache = st.session_state.get("hourly_cache_v2", {})
+    strict_date = datetime.date.fromisoformat(strict_monday_date_str) if strict_monday_date_str else None
+    records = []
+
+    for sym in syms_tuple:
+        df_d = daily_cache.get(sym)
+        df_1h = hourly_cache.get(sym)
+        if df_d is None or df_1h is None or len(df_d) < 200 or df_1h.empty:
+            continue
+        try:
+            d_1h = monday_r1_rejection_scanner.standardize_columns(df_1h.copy())
+            if d_1h.index.tz is None:
+                d_1h.index = d_1h.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
+            else:
+                d_1h.index = d_1h.index.tz_convert("Asia/Kolkata")
+            dow = d_1h.index.dayofweek
+            mon_bars = d_1h[(dow == 0) & (d_1h.index.hour == 9)]
+            if strict_date is not None and not mon_bars.empty:
+                mon_bars = mon_bars[mon_bars.index.date == strict_date]
+            if mon_bars.empty:
+                continue
+
+            candle = mon_bars.iloc[-1]
+            mon_ts = mon_bars.index[-1]
+            r_lvls = monday_r1_rejection_scanner.get_daily_and_weekly_levels(df_d, mon_ts)
+            s_lvls = monday_s1_bounce_scanner.get_daily_and_weekly_support_levels(df_d, mon_ts)
+            if not r_lvls or not s_lvls:
+                continue
+
+            w_r1 = float(r_lvls["Weekly_R1"])
+            w_s1 = float(s_lvls["Weekly_S1"])
+            o = float(candle["Open"])
+            h = float(candle["High"])
+            l = float(candle["Low"])
+            c = float(candle["Close"])
+
+            if o >= w_r1 * (1.0 - open_tol_pct):
+                bias = "🔴 Opened at/above Weekly R1"
+                level_px = w_r1
+                diff_pct = ((o - w_r1) / w_r1) * 100.0
+                status = "✅ R1 Rejection Confirmed" if c < w_r1 and ((c < o) or ((h - max(o, c)) >= abs(c - o))) else "⚠️ Held Above / Testing R1"
+            elif o <= w_s1 * (1.0 + open_tol_pct):
+                bias = "🟢 Opened at/below Weekly S1"
+                level_px = w_s1
+                diff_pct = ((o - w_s1) / w_s1) * 100.0
+                status = "✅ S1 Bounce Confirmed" if c > w_s1 and ((c > o) or ((min(o, c) - l) >= abs(c - o))) else "⚠️ Held Below / Testing S1"
+            else:
+                continue
+
+            records.append({
+                "Symbol": sym,
+                "Monday_Date": mon_ts.strftime("%Y-%m-%d"),
+                "Monday_Open_Bias": bias,
+                "Level_Type": "Weekly R1" if "R1" in bias else "Weekly S1",
+                "Weekly_Level": round(level_px, 2),
+                "1H_Open": round(o, 2),
+                "Open_vs_Level%": round(diff_pct, 2),
+                "1H_High": round(h, 2),
+                "1H_Low": round(l, 2),
+                "1H_Close": round(c, 2),
+                "1H_Action_Status": status,
+                "Candle_Time": mon_ts.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        except Exception:
+            continue
+
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).sort_values(by=["Level_Type", "Open_vs_Level%"], ascending=[True, False]).reset_index(drop=True)
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_monday_daily_open_r1_s1_cached(
+    syms_tuple: tuple,
+    strict_monday_date_str: str = "",
+) -> pd.DataFrame:
+    """
+    Evaluates new-week Monday's Daily Open strictly against prior trading day (Friday)
+    Daily R1 and Daily S1:
+      - Monday Daily Open > Daily R1
+      - Monday Daily Open < Daily S1
+    """
+    daily_cache = st.session_state.get("daily_cache_v2", {})
+    hourly_cache = st.session_state.get("hourly_cache_v2", {})
+    strict_date = datetime.date.fromisoformat(strict_monday_date_str) if strict_monday_date_str else None
+    records = []
+
+    for sym in syms_tuple:
+        df_d = daily_cache.get(sym)
+        df_1h = hourly_cache.get(sym)
+        res = monday_r1_rejection_scanner.scan_monday_daily_open_r1_s1_from_data(
+            symbol=sym,
+            df_d=df_d,
+            df_1h=df_1h,
+            strict_monday_date=strict_date,
+        )
+        if res is not None:
+            records.append({
+                "Symbol": res["symbol"],
+                "Monday_Date": res["monday_date"],
+                "Signal": res["signal_label"],
+                "Bias": res["bias"],
+                "Daily_Open": res["daily_open"],
+                "Daily_R1": res["daily_r1"],
+                "Daily_S1": res["daily_s1"],
+                "Daily_PP": res["daily_pp"],
+                "Dist_vs_Daily_Lvl%": res["dist_daily_level_pct"],
+                "Weekly_R1": res["weekly_r1"],
+                "Weekly_S1": res["weekly_s1"],
+                "Double_Aligned": res["double_aligned"],
+                "Prev_Close": res["prev_close"],
+                "Day_Close": res["day_close"],
+                "Open_Source": res["open_source"],
+            })
+
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).sort_values(
+        by=["Double_Aligned", "Dist_vs_Daily_Lvl%"], ascending=[False, False]
+    ).reset_index(drop=True)
 
 @st.cache_data(ttl=900, show_spinner=False)
 def get_monday_backtest_cached(
@@ -778,7 +984,13 @@ with c_ref2:
 
 # ----------------- Data Ingestion -----------------
 with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Architecture V2.0)..."):
-    raw_df, base_meta = get_v2_data(selected_symbols, timeframe, bench_key)
+    raw_df, base_meta = get_v2_data(
+        selected_symbols,
+        timeframe,
+        bench_key,
+        min_sq_bars=bb_kc_min_bars,
+        req_kc=bb_kc_require_kc,
+    )
     if "intraday_cache" in base_meta:
         st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
     if "daily_cache" in base_meta:
@@ -828,6 +1040,20 @@ if not rot_summary_df.empty:
             f"🔄 **Top-Down Sector Gatekeeper Active ({sector_gate_mode}):** "
             f"Filtered **{pre_gate_cnt}** stocks down to **{len(all_df)}** stocks aligned with confirmed institutional sector rotation."
         )
+
+# Part I: NSE F&O Derivatives & Risk Layer Enrichment
+nse_ban_set = get_nse_ban_list_cached()
+nse_lot_map = get_nse_lot_sizes_cached()
+trading_days_exp = get_nse_trading_days_to_expiry_cached()
+all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
+    all_df,
+    daily_cache=base_meta.get("daily_cache", {}),
+    ban_list=nse_ban_set,
+    lot_sizes=nse_lot_map,
+    trading_days_to_expiry=trading_days_exp,
+    max_risk_inr=risk_max_inr,
+    rollover_days=risk_rollover_days,
+)
 
 # ----------------- Top Metric Cards Row -----------------
 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -956,12 +1182,14 @@ with sw_col4:
     """, unsafe_allow_html=True)
 
 # ----------------- Main View Tabs -----------------
-tab1, tab2, tab3, tab_fib, tab_swing, tab4, tab5 = st.tabs([
+tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
     "🎯 Core MTF Breakouts",
-    "📊 Volume & F&O Validations",
-    "🔮 Weekly Money Zone, Monday R1 & S1",
+    "🔮 Weekly Money Zone",
+    "📅 Monday R1 & S1 (Strict Open)",
     "📐 Advanced Fibonacci & Confluence",
+    "📊 Volume & F&O Validations",
     "🚀 High-Conviction Swing (Spec)",
+    "🛡️ F&O Risk Layer & Trade Journal",
     "📈 Interactive Chart",
     "📜 Architecture Spec & Pine Script"
 ])
@@ -1003,9 +1231,9 @@ with tab1:
 
     csv_data = view_df.to_csv(index=False).encode("utf-8")
     st.download_button("📥 Export MTF Data (CSV)", csv_data, "mtf_screener_v2.csv", "text/csv")
-    st.info("💡 **1-Hour Classical Pattern Alert:** Looking for institutional top and bottom reversals? Head & Shoulders and Inverse H&S formations with dynamic sloped necklines and measured-move targets are actively scanned in **Tab 4 ➔ Part III: 🏛️ 1H Classical Patterns**.")
-    st.info("🏛️ **Sector Rotation Alert:** Institutional capital flow & Mansfield Relative Strength across all 13 NSE Sectoral Indices vs Nifty 750 is live in **Page 4 (Sidebar)** and **Tab 5 ➔ Part III: 🏛️ Sector RS vs Nifty 750**.")
-    st.info("⚡ **100-Day EMA & Fib Confluence Alert:** Programmatic detection of standalone 100-day EMA pullbacks and high-conviction 100 EMA + Fib retracement clusters (0.382 / 0.500 / 0.618) is live in **Tab 4 ➔ Part IV: ⚡ 100-Day EMA Rejection & Fib Confluence**.")
+    st.info("💡 **1-Hour Classical Pattern Alert:** Looking for institutional top and bottom reversals? Head & Shoulders and Inverse H&S formations with dynamic sloped necklines and measured-move targets are actively scanned in **Advanced Fibonacci & Confluence ➔ Part III: 🏛️ 1H Classical Patterns**.")
+    st.info("🏛️ **Sector Rotation Alert:** Institutional capital flow & Mansfield Relative Strength across all 13 NSE Sectoral Indices vs Nifty 750 is live in **Page 4 (Sidebar)** and **High-Conviction Swing ➔ Sector RS vs Nifty 750**.")
+    st.info("⚡ **100-Day EMA & Fib Confluence Alert:** Programmatic detection of standalone 100-day EMA pullbacks and high-conviction 100 EMA + Fib retracement clusters (0.382 / 0.500 / 0.618) is live in **Advanced Fibonacci & Confluence ➔ Part IV: ⚡ 100-Day EMA Rejection & Fib Confluence**.")
 
 
 # =====================================================================
@@ -1294,17 +1522,15 @@ with tab2:
 
 
 # =====================================================================
-# TAB 3: WEEKLY PIVOT, MONEY ZONE & MONDAY R1 REJECTION SCANNER
+# TAB 2 POSITION: WEEKLY PIVOT & MONEY ZONE MATRIX
 # =====================================================================
 with tab3:
-    st.markdown("#### 3. Weekly Pivot, Money Zone Matrix, Monday R1/S1 & 3-Week Follow-Through Backtest")
-    st.caption("Module: `Weekly_Pivot_Money_Zone` + `Monday_Weekly_R1_Rejection_Scanner` + `Monday_Weekly_S1_Bounce_Scanner` + `Monday_1H_FollowThrough_Backtest` | Forward-looking Friday-for-Monday setups, live Monday opening-hour (09:15-10:15 AM) R1/S1 scanners, and 2-year 3-week follow-through backtest leaderboard.")
+    st.markdown("#### 2. Weekly Pivot, Money Zone Matrix & 3-Week Follow-Through Backtest")
+    st.caption("Module: `Weekly_Pivot_Money_Zone` + `Monday_1H_FollowThrough_Backtest` | Forward-looking Friday-for-Monday CPR/Camarilla/Value Area watchlist & 2-year 3-week follow-through leaderboard. Live Monday R1/S1 Strict Open scanning is in **Tab 3: 📅 Monday R1 & S1 (Strict Open)**.")
 
-    mz_sub1, mz_sub2, mz_sub3, mz_sub4 = st.tabs([
+    mz_sub1, mz_sub4 = st.tabs([
         "🔮 Part I: Weekly Pivot & Money Zone Matrix (Forward Watchlist)",
-        "🔴 Part II: Monday Weekly R1 1st-Hour Rejection (Bearish Confluence)",
-        "🟢 Part III: Monday Weekly S1 1st-Hour Support Bounce (Bullish Confluence)",
-        "📊 Part IV: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
+        "📊 Part II: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
     ])
 
     with mz_sub1:
@@ -1359,320 +1585,6 @@ with tab3:
             **⚡ Camarilla Alignment**
             - **Condition:** Weekly Cam H4 within 0.2% of Weekly VAH
             - **Execution:** LTP crosses H4 + 0.15% buffer
-            """)
-
-    with mz_sub2:
-        st.markdown("##### ⚡ Monday Weekly R1 1st-Hour (09:15–10:15 AM IST) Rejection & Resistance Confluence Scanner")
-        st.caption(r"Module: `Monday_R1_Rejection_Scanner` | Combines Weekly R1 with Monday opening-hour candle action. Detects bearish rejections at R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
-
-        # Controls
-        col_mr1, col_mr2, col_mr3 = st.columns([1, 1, 1])
-        with col_mr1:
-            touch_tol_pct = st.slider(
-                "Touch Tolerance % (Section 2)",
-                min_value=0.05,
-                max_value=1.00,
-                value=0.20,
-                step=0.05,
-                help="Allowable shortfall below Weekly R1 when 1st-hour high reverses just shy of exact touch (default 0.2%)."
-            ) / 100.0
-        with col_mr2:
-            conf_tol_pct = st.slider(
-                "Confluence Band % (Section 2)",
-                min_value=0.25,
-                max_value=2.00,
-                value=0.75,
-                step=0.05,
-                help="Maximum percentage band around Weekly R1 within which secondary resistances qualify as a confluence cluster."
-            ) / 100.0
-        with col_mr3:
-            gap_filter = st.toggle(
-                "Strict Open >= R1 Filter",
-                value=False,
-                help="Section 7: Restricts signals strictly to stocks that opened right at or above Weekly R1 (Open >= R1 * 0.995)."
-            )
-
-        # Call cached scanner
-        mr1_df = get_monday_r1_rejections_cached(
-            tuple(selected_symbols),
-            touch_tol_pct,
-            conf_tol_pct,
-            gap_filter
-        )
-
-        # Annotate with Sector Rotation & apply Bearish Gatekeeper if active
-        if not mr1_df.empty and not rot_summary_df.empty:
-            mr1_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
-                mr1_df, rot_summary_df, symbol_col="Symbol"
-            )
-            if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
-                mr1_df = sector_rotation_engine.apply_sector_gatekeeper(
-                    mr1_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
-                )
-
-        # KPI row
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Total Rejection Setups</div>
-                <div class="metric-val" style="color: #FF5252;">{len(mr1_df)}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k2:
-            multi_conf_count = int((mr1_df["Confluence_Count"] >= 2).sum()) if not mr1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Multi-Confluence (≥ 2)</div>
-                <div class="metric-val" style="color: #FFD54F;">{multi_conf_count}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k3:
-            max_conf = int(mr1_df["Confluence_Count"].max()) if not mr1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Top Confluence Count</div>
-                <div class="metric-val" style="color: #00E5FF;">{max_conf} Levels</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k4:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Execution Run Window</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">Mondays ≥ 10:16 AM</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-        if not mr1_df.empty:
-            # Search filter
-            search_mr1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday Rejections:", "").strip().upper()
-            filtered_mr1 = mr1_df
-            if search_mr1:
-                filtered_mr1 = filtered_mr1[
-                    filtered_mr1["Symbol"].str.contains(search_mr1) |
-                    filtered_mr1["Confluences"].str.upper().str.contains(search_mr1)
-                ]
-
-            h_mr1_tbl = min(500, max(260, 55 + len(filtered_mr1) * 38))
-            st.dataframe(
-                filtered_mr1.style.format({
-                    "Weekly_R1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_Pts": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
-                width="stretch",
-                height=h_mr1_tbl,
-                column_config={
-                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
-                    "Monday_Date": st.column_config.TextColumn("Monday Date", width="small"),
-                    "Weekly_R1": st.column_config.TextColumn("Weekly R1", width="small"),
-                    "1H_Close": st.column_config.TextColumn("1H Close", width="small"),
-                    "Entry_Trigger": st.column_config.TextColumn("Entry (< 1H Low)", help="Short breakdown execution trigger: Sell below Monday's 1st-hour low.", width="small"),
-                    "Stop_Loss": st.column_config.TextColumn("Stop Loss (> 1H High)", help="Protective invalidation anchor: Stop-loss above Monday's 1st-hour high.", width="small"),
-                    "Risk_%": st.column_config.TextColumn("Risk %", width="small"),
-                    "Confluence_Count": st.column_config.NumberColumn("Confluences", help="Number of secondary resistance levels within tolerance band.", width="small"),
-                    "Confluences": st.column_config.TextColumn("Overlapping Resistances", help="List of overlapping resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, EMA 100/200) ordered closest first.", width="large"),
-                    "Pattern": st.column_config.TextColumn("Rejection Anatomy", width="medium"),
-                    "Candle_Time": st.column_config.TextColumn("1H Candle Time (IST)", width="medium")
-                }
-            )
-
-            # CSV Download
-            csv_mr1 = filtered_mr1.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Export Monday Weekly R1 Rejection Setups (CSV)",
-                data=csv_mr1,
-                file_name=f"Monday_Weekly_R1_Rejections_{base_meta.get('live_date', 'today')}.csv",
-                mime="text/csv",
-                width="stretch"
-            )
-        else:
-            st.info("ℹ️ No Monday Weekly R1 Rejection setups detected for the current filter criteria and selected universe. (Scanner evaluates the 09:15–10:15 AM IST hourly candle on Mondays).")
-
-        # Developer documentation expander
-        with st.expander("📖 Developer Documentation: Monday Weekly R1 1st-Hour Rejection & Resistance Confluence Architecture"):
-            st.markdown(r"""
-            #### 1. System Overview & Strict No-Lookahead Guarantee
-            - **Run Window:** Mondays at/after 10:16 AM IST once the 09:15–10:15 AM 60-minute candle is finalized.
-            - **Strict No-Lookahead Guarantee:** All pivot, swing, and moving-average levels are computed strictly prior to Monday (`date < target_monday.date()`). Monthly pivots further filter for prior completed month (`to_period("M") < target_monday.to_period("M")`).
-
-            #### 2. Multi-Timeframe Resistance Calculations (9 Derived Levels)
-            - **Weekly R1 (Primary Anchor):** $P_w = (H_w + L_w + C_w) / 3$; $R_1 = 2 P_w - L_w$.
-            - **PWH (Structural Supply):** Previous completed week High ($H_w$).
-            - **PDH (Short-Term Resistance):** Previous trading day High (Friday).
-            - **Weekly Camarilla H3 & H4:** $C_w + (R_w \times 1.1 / 4)$ and $C_w + (R_w \times 1.1 / 2)$.
-            - **Monthly Pivot & R1:** Prior completed month Macro Pivot $(H_m + L_m + C_m) / 3$ and $2 \times \text{PP}_m - L_m$.
-            - **100-Day & 200-Day Daily EMAs:** Exponential moving averages computed on daily closes (`adjust=False`).
-
-            #### 3. Core Rejection Criteria (All 3 Must Pass)
-            1. **Test or Pierce Weekly R1:** $H \ge \text{Weekly\_R1} \times (1 - \text{TOUCH\_TOL\_PCT})$ (default $0.2\%$).
-            2. **Close Below Weekly R1:** $C < \text{Weekly\_R1}$.
-            3. **Bearish Rejection Structure:** Red candle ($C < O$) OR upper rejection wick $\ge$ real body ($H - \max(O,C) \ge |C-O|$).
-
-            #### 4. Execution Levels & Confluence Clustering
-            - **Short Breakdown Entry Trigger:** Below Monday's 1st-hour low ($L$).
-            - **Protective Stop Loss:** Above Monday's 1st-hour high ($H$).
-            - **Confluence Condition:** $|V - \text{Weekly\_R1}| / \text{Weekly\_R1} \le 0.75\%$. Setups are ranked by `confluence_count` descending so the tightest institutional clusters appear first.
-            """)
-
-    with mz_sub3:
-        st.markdown("##### 🟢 Monday Weekly S1 1st-Hour (09:15–10:15 AM IST) Support Bounce & Confluence Scanner")
-        st.caption("Module: `Monday_S1_Bounce_Scanner` | Combines Weekly S1 with Monday opening-hour candle action. Detects bullish bounces/absorption at S1 and clusters 8 secondary support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, 100/200 EMAs) within a $\\le 0.75\\%$ band.")
-
-        # Controls
-        col_ms1, col_ms2, col_ms3 = st.columns([1, 1, 1])
-        with col_ms1:
-            touch_tol_s1 = st.slider(
-                "Touch Tolerance % (Section 2)",
-                min_value=0.05,
-                max_value=1.00,
-                value=0.20,
-                step=0.05,
-                key="s1_touch_tol_v2",
-                help="Allowable shortfall above Weekly S1 when 1st-hour low reverses just shy of exact touch (default 0.2%)."
-            ) / 100.0
-        with col_ms2:
-            conf_tol_s1 = st.slider(
-                "Confluence Band % (Section 2)",
-                min_value=0.25,
-                max_value=2.00,
-                value=0.75,
-                step=0.05,
-                key="s1_conf_tol_v2",
-                help="Maximum percentage band around Weekly S1 within which secondary supports qualify as a confluence cluster."
-            ) / 100.0
-        with col_ms3:
-            gap_filter_s1 = st.toggle(
-                "Strict Open <= S1 Filter",
-                value=False,
-                key="s1_gap_filter_v2",
-                help="Section 7: Restricts signals strictly to stocks that opened right at or below Weekly S1 (Open <= S1 * 1.005)."
-            )
-
-        # Call cached scanner
-        ms1_df = get_monday_s1_bounces_cached(
-            tuple(selected_symbols),
-            touch_tol_s1,
-            conf_tol_s1,
-            gap_filter_s1
-        )
-
-        # KPI row
-        sk1, sk2, sk3, sk4 = st.columns(4)
-        with sk1:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Total Support Bounce Setups</div>
-                <div class="metric-val" style="color: #00E676;">{len(ms1_df)}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk2:
-            multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Multi-Support Confluence (≥ 2)</div>
-                <div class="metric-val" style="color: #FFD54F;">{multi_conf_s1}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk3:
-            max_conf_s1 = int(ms1_df["Confluence_Count"].max()) if not ms1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Top Support Confluence</div>
-                <div class="metric-val" style="color: #00E5FF;">{max_conf_s1} Levels</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk4:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Execution Run Window</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">Mondays ≥ 10:16 AM</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-        if not ms1_df.empty:
-            # Search filter
-            search_ms1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday S1 Bounces:", "", key="search_ms1_v2").strip().upper()
-            filtered_ms1 = ms1_df
-            if search_ms1:
-                filtered_ms1 = filtered_ms1[
-                    filtered_ms1["Symbol"].str.contains(search_ms1) |
-                    filtered_ms1["Confluences"].str.upper().str.contains(search_ms1)
-                ]
-
-            h_ms1_tbl = min(500, max(260, 55 + len(filtered_ms1) * 38))
-            st.dataframe(
-                filtered_ms1.style.format({
-                    "Weekly_S1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_Pts": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
-                width="stretch",
-                height=h_ms1_tbl,
-                column_config={
-                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
-                    "Monday_Date": st.column_config.TextColumn("Monday Date", width="small"),
-                    "Weekly_S1": st.column_config.TextColumn("Weekly S1", width="small"),
-                    "1H_Close": st.column_config.TextColumn("1H Close", width="small"),
-                    "Entry_Trigger": st.column_config.TextColumn("Entry (> 1H High)", help="Long breakout execution trigger: Buy above Monday's 1st-hour high.", width="small"),
-                    "Stop_Loss": st.column_config.TextColumn("Stop Loss (< 1H Low)", help="Protective invalidation anchor: Stop-loss below Monday's 1st-hour low.", width="small"),
-                    "Risk_%": st.column_config.TextColumn("Risk %", width="small"),
-                    "Confluence_Count": st.column_config.NumberColumn("Confluences", help="Number of secondary support levels within tolerance band.", width="small"),
-                    "Confluences": st.column_config.TextColumn("Overlapping Supports", help="List of overlapping support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, EMA 100/200) ordered closest first.", width="large"),
-                    "Pattern": st.column_config.TextColumn("Bounce Anatomy", width="medium"),
-                    "Candle_Time": st.column_config.TextColumn("1H Candle Time (IST)", width="medium")
-                }
-            )
-
-            # CSV Download
-            csv_ms1 = filtered_ms1.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Export Monday Weekly S1 Bounce Setups (CSV)",
-                data=csv_ms1,
-                file_name=f"Monday_Weekly_S1_Bounces_{base_meta.get('live_date', 'today')}.csv",
-                mime="text/csv",
-                width="stretch",
-                key="btn_dl_s1_v2"
-            )
-        else:
-            st.info("ℹ️ No Monday Weekly S1 Support Bounce setups detected for the current filter criteria and selected universe. (Scanner evaluates the 09:15–10:15 AM IST hourly candle on Mondays).")
-
-        # Developer documentation expander
-        with st.expander("📖 Developer Documentation: Monday Weekly S1 1st-Hour Support Bounce & Confluence Architecture"):
-            st.markdown(r"""
-            #### 1. System Overview & Strict No-Lookahead Guarantee
-            - **Run Window:** Mondays at/after 10:16 AM IST once the 09:15–10:15 AM 60-minute candle is finalized.
-            - **Strict No-Lookahead Guarantee:** All pivot, swing, and moving-average levels are computed strictly prior to Monday (`date < target_monday.date()`). Monthly pivots further filter for prior completed month (`to_period("M") < target_monday.to_period("M")`).
-
-            #### 2. Multi-Timeframe Support Calculations (9 Derived Levels)
-            - **Weekly S1 (Primary Anchor):** $P_w = (H_w + L_w + C_w) / 3$; $S_1 = 2 P_w - H_w$.
-            - **PWL (Structural Demand):** Previous completed week Low ($L_w$).
-            - **PDL (Short-Term Support):** Previous trading day Low (Friday).
-            - **Weekly Camarilla L3 & L4:** $C_w - (R_w \times 1.1 / 4)$ and $C_w - (R_w \times 1.1 / 2)$.
-            - **Monthly Pivot & S1:** Prior completed month Macro Pivot $(H_m + L_m + C_m) / 3$ and $2 \times \text{PP}_m - H_m$.
-            - **100-Day & 200-Day Daily EMAs:** Exponential moving averages computed on daily closes (`adjust=False`).
-
-            #### 3. Core Support Bounce Criteria (All 3 Must Pass)
-            1. **Test or Undercut Weekly S1:** $L \le \text{Weekly\_S1} \times (1 + \text{TOUCH\_TOL\_PCT})$ (default $0.2\%$).
-            2. **Close Back Above Weekly S1:** $C > \text{Weekly\_S1}$.
-            3. **Bullish Reversal Structure:** Green candle ($C > O$) OR lower rejection wick $\ge$ real body ($\min(O,C) - L \ge |C-O|$).
-
-            #### 4. Execution Levels & Confluence Clustering
-            - **Long Breakout Entry Trigger:** Above Monday's 1st-hour high ($H$).
-            - **Protective Stop Loss:** Below Monday's 1st-hour low ($L$).
-            - **Confluence Condition:** $|V - \text{Weekly\_S1}| / \text{Weekly\_S1} \le 0.75\%$. Setups are ranked by `confluence_count` descending so the tightest institutional support clusters appear first.
             """)
 
     with mz_sub4:
@@ -1867,6 +1779,524 @@ with tab3:
               - $W_2\text{ Continuation } \% = \frac{\sum (W_1\text{ Red} \land W_2\text{ Red})}{\sum W_1\text{ Red}} \times 100$
               - $W_3\text{ Continuation } \% = \frac{\sum (W_2\text{ Red} \land W_3\text{ Red})}{\sum W_2\text{ Red}} \times 100$
             """)
+
+
+# =====================================================================
+# TAB 3 POSITION: DEDICATED MONDAY R1 & S1 (STRICT OPEN) SCANNER
+# =====================================================================
+with tab_mon_r1_s1:
+    st.markdown("#### 3. 📅 Monday Weekly R1 & S1 Scanner (Strict Monday Open)")
+    st.caption(
+        "Evaluates strictly the **Monday 09:15–10:15 AM IST 1H opening candle** for stocks that opened **at/beyond Weekly R1** "
+        "(Bearish Rejection setups) or **at/below Weekly S1** (Bullish Bounce setups)."
+    )
+
+    ist_today_date = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    c_mon_top1, c_mon_top2, c_mon_top3 = st.columns([1.4, 1, 1])
+    with c_mon_top1:
+        strict_today_only = st.toggle(
+            f"Restrict Strictly to Today's Monday ({ist_today_date.strftime('%Y-%m-%d')})",
+            value=False,
+            key="mon_r1_s1_strict_today",
+            help="When ON, filters strictly to today's Monday 09:15 AM bar (empty on Tue-Fri or pre-market). When OFF, uses the latest Monday 09:15 AM bar."
+        )
+    with c_mon_top2:
+        strict_mon_open_default = st.toggle(
+            "Strict Monday Open at R1 / S1",
+            value=True,
+            key="mon_r1_s1_strict_open",
+            help="ON (Default): Strictly requires Monday 1H Open >= R1*0.995 (for R1) or 1H Open <= S1*1.005 (for S1)."
+        )
+    with c_mon_top3:
+        open_band_pct = st.slider(
+            "Open Proximity Buffer %",
+            min_value=0.10,
+            max_value=2.00,
+            value=0.50,
+            step=0.10,
+            key="mon_r1_s1_open_buf",
+            help="Allowable buffer around Weekly R1/S1 when evaluating raw Monday Opens (default 0.50%)."
+        ) / 100.0
+
+    strict_date_arg = ist_today_date.isoformat() if strict_today_only else ""
+
+    mon_sub_daily, mon_sub_comb, mon_sub_r1, mon_sub_s1 = st.tabs([
+        "⚡ Daily Open > Daily R1 / < Daily S1 (Monday)",
+        "🧭 Weekly R1 & S1 Combined View",
+        "🔴 Monday Weekly R1 Open Rejection (Short)",
+        "🟢 Monday Weekly S1 Open Bounce (Long)"
+    ])
+
+    with mon_sub_daily:
+        st.markdown("##### ⚡ New-Week Monday: Strict Daily Open > Daily R1 & Daily Open < Daily S1")
+        st.caption(
+            "Computes prior day (Friday) Daily Pivots ($PP_d = (PDH+PDL+PDC)/3$, $R1_d = 2PP_d - PDL$, $S1_d = 2PP_d - PDH$) "
+            "and flags stocks whose Monday opening price satisfies **`Daily Open > Daily R1`** or **`Daily Open < Daily S1`**."
+        )
+
+        daily_open_df = get_monday_daily_open_r1_s1_cached(
+            tuple(selected_symbols),
+            strict_date_arg,
+        )
+
+        above_cnt = int((daily_open_df["Bias"] == "ABOVE_DAILY_R1").sum()) if not daily_open_df.empty else 0
+        below_cnt = int((daily_open_df["Bias"] == "BELOW_DAILY_S1").sum()) if not daily_open_df.empty else 0
+        dbl_cnt = int(daily_open_df["Double_Aligned"].sum()) if not daily_open_df.empty else 0
+        mon_dt_lbl = daily_open_df["Monday_Date"].iloc[0] if not daily_open_df.empty else ("Today" if strict_today_only else "Latest Mon")
+
+        dm1, dm2, dm3, dm4 = st.columns(4)
+        dm1.metric("🟢 Daily Open > Daily R1", above_cnt)
+        dm2.metric("🔴 Daily Open < Daily S1", below_cnt)
+        dm3.metric("🔥 Daily + Weekly Aligned", dbl_cnt)
+        dm4.metric("📅 Evaluated Monday Date", mon_dt_lbl)
+
+        daily_filter_mode = st.radio(
+            "Filter Monday Daily Open Condition:",
+            options=[
+                "All (> Daily R1 or < Daily S1)",
+                "🟢 Daily Open > Daily R1 Only",
+                "🔴 Daily Open < Daily S1 Only",
+                "🔥 Double Aligned Only (Matches Daily & Weekly R1/S1)",
+            ],
+            horizontal=True,
+            key="mon_daily_r1_s1_filter_radio",
+        )
+
+        view_daily_mon = daily_open_df.copy()
+        if not view_daily_mon.empty:
+            if daily_filter_mode.startswith("🟢"):
+                view_daily_mon = view_daily_mon[view_daily_mon["Bias"] == "ABOVE_DAILY_R1"]
+            elif daily_filter_mode.startswith("🔴"):
+                view_daily_mon = view_daily_mon[view_daily_mon["Bias"] == "BELOW_DAILY_S1"]
+            elif daily_filter_mode.startswith("🔥"):
+                view_daily_mon = view_daily_mon[view_daily_mon["Double_Aligned"] == True]
+
+        if not view_daily_mon.empty:
+            disp_cols = [
+                "Symbol", "Monday_Date", "Signal", "Daily_Open", "Daily_R1", "Daily_S1",
+                "Dist_vs_Daily_Lvl%", "Daily_PP", "Weekly_R1", "Weekly_S1",
+                "Double_Aligned", "Prev_Close", "Day_Close", "Open_Source"
+            ]
+            st.dataframe(
+                view_daily_mon[disp_cols].style.format({
+                    "Daily_Open": "₹{:.2f}",
+                    "Daily_R1": "₹{:.2f}",
+                    "Daily_S1": "₹{:.2f}",
+                    "Daily_PP": "₹{:.2f}",
+                    "Dist_vs_Daily_Lvl%": "{:+.2f}%",
+                    "Weekly_R1": "₹{:.2f}",
+                    "Weekly_S1": "₹{:.2f}",
+                    "Prev_Close": "₹{:.2f}",
+                    "Day_Close": "₹{:.2f}",
+                }, na_rep="N/A"),
+                width="stretch",
+                height=min(520, max(240, 55 + len(view_daily_mon) * 36)),
+                hide_index=True,
+            )
+            csv_d_mon = view_daily_mon[disp_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "📥 Export Monday Daily Open > R1 / < S1 CSV",
+                data=csv_d_mon,
+                file_name=f"Monday_Daily_Open_R1_S1_{base_meta.get('live_date', 'today')}.csv",
+                mime="text/csv",
+                key="btn_dl_mon_daily_r1_s1",
+            )
+        else:
+            st.info("ℹ️ No F&O stocks currently match the Monday Daily Open > Daily R1 or < Daily S1 condition.")
+
+    with mon_sub_r1:
+        st.markdown("##### 🔴 Monday Weekly R1 1st-Hour (09:15–10:15 AM IST) Open & Rejection Scanner")
+        col_mr1, col_mr2, col_mr3 = st.columns([1, 1, 1])
+        with col_mr1:
+            touch_tol_pct = st.slider(
+                "Touch Tolerance % (Section 2)",
+                min_value=0.05,
+                max_value=1.00,
+                value=0.20,
+                step=0.05,
+                key="mr1_touch_tol_tab3",
+                help="Allowable shortfall below Weekly R1 when 1st-hour high reverses just shy of exact touch (default 0.2%)."
+            ) / 100.0
+        with col_mr2:
+            conf_tol_pct = st.slider(
+                "Confluence Band % (Section 2)",
+                min_value=0.25,
+                max_value=2.00,
+                value=0.75,
+                step=0.05,
+                key="mr1_conf_tol_tab3",
+                help="Maximum percentage band around Weekly R1 within which secondary resistances qualify as a confluence cluster."
+            ) / 100.0
+        with col_mr3:
+            gap_filter = st.toggle(
+                "Strict Open >= R1 Filter",
+                value=strict_mon_open_default,
+                key="mr1_gap_filter_tab3",
+                help="Section 7: Restricts signals strictly to stocks that opened right at or above Weekly R1 (Open >= R1 * 0.995)."
+            )
+
+        mr1_df = get_monday_r1_rejections_cached(
+            tuple(selected_symbols),
+            touch_tol_pct,
+            conf_tol_pct,
+            gap_filter,
+            strict_date_arg,
+        )
+
+        if not mr1_df.empty and not rot_summary_df.empty:
+            mr1_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
+                mr1_df, rot_summary_df, symbol_col="Symbol"
+            )
+            if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
+                mr1_df = sector_rotation_engine.apply_sector_gatekeeper(
+                    mr1_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
+                )
+
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">R1 Open Rejections</div>
+                <div class="metric-val" style="color: #FF5252;">{len(mr1_df)}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with k2:
+            multi_conf_count = int((mr1_df["Confluence_Count"] >= 2).sum()) if not mr1_df.empty else 0
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Multi-Confluence (≥ 2)</div>
+                <div class="metric-val" style="color: #FFD54F;">{multi_conf_count}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with k3:
+            mon_date_lbl_r1 = mr1_df["Monday_Date"].iloc[0] if not mr1_df.empty else ("Today" if strict_today_only else "Latest Mon")
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Evaluated Monday Date</div>
+                <div class="metric-val" style="font-size: 1.15rem; color: #00E5FF; padding-top: 8px;">{mon_date_lbl_r1}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with k4:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Strict Open >= R1</div>
+                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{"ON" if gap_filter else "OFF"}</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        if not mr1_df.empty:
+            search_mr1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday R1:", "", key="search_mr1_tab3").strip().upper()
+            filtered_mr1 = mr1_df
+            if search_mr1:
+                filtered_mr1 = filtered_mr1[
+                    filtered_mr1["Symbol"].str.contains(search_mr1) |
+                    filtered_mr1["Confluences"].str.upper().str.contains(search_mr1)
+                ]
+
+            h_mr1_tbl = min(500, max(260, 55 + len(filtered_mr1) * 38))
+            st.dataframe(
+                filtered_mr1.style.format({
+                    "Weekly_R1": "₹{:.2f}",
+                    "1H_Open": "₹{:.2f}",
+                    "Open_vs_R1%": "{:+.2f}%",
+                    "1H_High": "₹{:.2f}",
+                    "1H_Low": "₹{:.2f}",
+                    "1H_Close": "₹{:.2f}",
+                    "Entry_Trigger": "₹{:.2f}",
+                    "Stop_Loss": "₹{:.2f}",
+                    "Risk_Pts": "₹{:.2f}",
+                    "Risk_%": "{:.2f}%"
+                }),
+                width="stretch",
+                height=h_mr1_tbl,
+                column_config={
+                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
+                    "Monday_Date": st.column_config.TextColumn("Monday Date", width="small"),
+                    "Weekly_R1": st.column_config.TextColumn("Weekly R1", width="small"),
+                    "1H_Open": st.column_config.TextColumn("Mon Open", width="small"),
+                    "Open_vs_R1%": st.column_config.TextColumn("Open vs R1%", width="small"),
+                    "1H_Close": st.column_config.TextColumn("1H Close", width="small"),
+                    "Entry_Trigger": st.column_config.TextColumn("Entry (< 1H Low)", width="small"),
+                    "Stop_Loss": st.column_config.TextColumn("Stop Loss (> 1H High)", width="small"),
+                    "Risk_%": st.column_config.TextColumn("Risk %", width="small"),
+                    "Confluence_Count": st.column_config.NumberColumn("Confluences", width="small"),
+                    "Confluences": st.column_config.TextColumn("Overlapping Resistances", width="large"),
+                    "Pattern": st.column_config.TextColumn("Rejection Anatomy", width="medium"),
+                    "Candle_Time": st.column_config.TextColumn("1H Candle Time (IST)", width="medium")
+                }
+            )
+            csv_mr1 = filtered_mr1.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Export Monday Weekly R1 Rejection Setups (CSV)",
+                data=csv_mr1,
+                file_name=f"Monday_Weekly_R1_Rejections_{base_meta.get('live_date', 'today')}.csv",
+                mime="text/csv",
+                width="stretch",
+                key="btn_dl_r1_tab3"
+            )
+        else:
+            st.info("ℹ️ No Monday Weekly R1 Open Rejection setups match the current strict open criteria.")
+
+        with st.expander("📖 Developer Documentation: Monday Weekly R1 1st-Hour Rejection & Resistance Confluence Architecture"):
+            st.markdown(r"""
+            #### 1. System Overview & Strict No-Lookahead Guarantee
+            - **Run Window:** Mondays at/after 10:16 AM IST once the 09:15–10:15 AM 60-minute candle is finalized.
+            - **Strict No-Lookahead Guarantee:** All pivot, swing, and moving-average levels are computed strictly prior to Monday (`date < target_monday.date()`). Monthly pivots further filter for prior completed month (`to_period("M") < target_monday.to_period("M")`).
+
+            #### 2. Multi-Timeframe Resistance Calculations (9 Derived Levels)
+            - **Weekly R1 (Primary Anchor):** $P_w = (H_w + L_w + C_w) / 3$; $R_1 = 2 P_w - L_w$.
+            - **PWH, PDH, Weekly Cam H3/H4, Monthly PP/R1, 100 & 200 Daily EMAs.**
+
+            #### 3. Core Rejection & Strict Open Criteria
+            1. **Strict Monday Open:** `1H_Open >= Weekly_R1 * 0.995` (enabled by default in Tab 3).
+            2. **Test or Pierce Weekly R1:** $H \ge \text{Weekly\_R1} \times (1 - \text{TOUCH\_TOL\_PCT})$.
+            3. **Close Below Weekly R1:** $C < \text{Weekly\_R1}$.
+            4. **Bearish Rejection Structure:** Red candle ($C < O$) OR upper rejection wick $\ge$ real body.
+            """)
+
+    with mon_sub_s1:
+        st.markdown("##### 🟢 Monday Weekly S1 1st-Hour (09:15–10:15 AM IST) Open & Support Bounce Scanner")
+        col_ms1, col_ms2, col_ms3 = st.columns([1, 1, 1])
+        with col_ms1:
+            touch_tol_s1 = st.slider(
+                "Touch Tolerance % (Section 2)",
+                min_value=0.05,
+                max_value=1.00,
+                value=0.20,
+                step=0.05,
+                key="s1_touch_tol_v2",
+                help="Allowable shortfall above Weekly S1 when 1st-hour low reverses just shy of exact touch (default 0.2%)."
+            ) / 100.0
+        with col_ms2:
+            conf_tol_s1 = st.slider(
+                "Confluence Band % (Section 2)",
+                min_value=0.25,
+                max_value=2.00,
+                value=0.75,
+                step=0.05,
+                key="s1_conf_tol_v2",
+                help="Maximum percentage band around Weekly S1 within which secondary supports qualify as a confluence cluster."
+            ) / 100.0
+        with col_ms3:
+            gap_filter_s1 = st.toggle(
+                "Strict Open <= S1 Filter",
+                value=strict_mon_open_default,
+                key="s1_gap_filter_v2",
+                help="Section 7: Restricts signals strictly to stocks that opened right at or below Weekly S1 (Open <= S1 * 1.005)."
+            )
+
+        ms1_df = get_monday_s1_bounces_cached(
+            tuple(selected_symbols),
+            touch_tol_s1,
+            conf_tol_s1,
+            gap_filter_s1,
+            strict_date_arg,
+        )
+
+        sk1, sk2, sk3, sk4 = st.columns(4)
+        with sk1:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">S1 Open Bounces</div>
+                <div class="metric-val" style="color: #00E676;">{len(ms1_df)}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk2:
+            multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Multi-Support Confluence (≥ 2)</div>
+                <div class="metric-val" style="color: #FFD54F;">{multi_conf_s1}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk3:
+            mon_date_lbl_s1 = ms1_df["Monday_Date"].iloc[0] if not ms1_df.empty else ("Today" if strict_today_only else "Latest Mon")
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Evaluated Monday Date</div>
+                <div class="metric-val" style="font-size: 1.15rem; color: #00E5FF; padding-top: 8px;">{mon_date_lbl_s1}</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with sk4:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-lbl">Strict Open <= S1</div>
+                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{"ON" if gap_filter_s1 else "OFF"}</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        if not ms1_df.empty:
+            search_ms1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday S1 Bounces:", "", key="search_ms1_v2").strip().upper()
+            filtered_ms1 = ms1_df
+            if search_ms1:
+                filtered_ms1 = filtered_ms1[
+                    filtered_ms1["Symbol"].str.contains(search_ms1) |
+                    filtered_ms1["Confluences"].str.upper().str.contains(search_ms1)
+                ]
+
+            h_ms1_tbl = min(500, max(260, 55 + len(filtered_ms1) * 38))
+            st.dataframe(
+                filtered_ms1.style.format({
+                    "Weekly_S1": "₹{:.2f}",
+                    "1H_Open": "₹{:.2f}",
+                    "Open_vs_S1%": "{:+.2f}%",
+                    "1H_High": "₹{:.2f}",
+                    "1H_Low": "₹{:.2f}",
+                    "1H_Close": "₹{:.2f}",
+                    "Entry_Trigger": "₹{:.2f}",
+                    "Stop_Loss": "₹{:.2f}",
+                    "Risk_Pts": "₹{:.2f}",
+                    "Risk_%": "{:.2f}%"
+                }),
+                width="stretch",
+                height=h_ms1_tbl,
+                column_config={
+                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
+                    "Monday_Date": st.column_config.TextColumn("Monday Date", width="small"),
+                    "Weekly_S1": st.column_config.TextColumn("Weekly S1", width="small"),
+                    "1H_Open": st.column_config.TextColumn("Mon Open", width="small"),
+                    "Open_vs_S1%": st.column_config.TextColumn("Open vs S1%", width="small"),
+                    "1H_Close": st.column_config.TextColumn("1H Close", width="small"),
+                    "Entry_Trigger": st.column_config.TextColumn("Entry (> 1H High)", width="small"),
+                    "Stop_Loss": st.column_config.TextColumn("Stop Loss (< 1H Low)", width="small"),
+                    "Risk_%": st.column_config.TextColumn("Risk %", width="small"),
+                    "Confluence_Count": st.column_config.NumberColumn("Confluences", width="small"),
+                    "Confluences": st.column_config.TextColumn("Overlapping Supports", width="large"),
+                    "Pattern": st.column_config.TextColumn("Bounce Anatomy", width="medium"),
+                    "Candle_Time": st.column_config.TextColumn("1H Candle Time (IST)", width="medium")
+                }
+            )
+            csv_ms1 = filtered_ms1.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Export Monday Weekly S1 Bounce Setups (CSV)",
+                data=csv_ms1,
+                file_name=f"Monday_Weekly_S1_Bounces_{base_meta.get('live_date', 'today')}.csv",
+                mime="text/csv",
+                width="stretch",
+                key="btn_dl_s1_v2"
+            )
+        else:
+            st.info("ℹ️ No Monday Weekly S1 Support Bounce setups match the current strict open criteria.")
+
+        with st.expander("📖 Developer Documentation: Monday Weekly S1 1st-Hour Support Bounce & Confluence Architecture"):
+            st.markdown(r"""
+            #### 1. System Overview & Strict No-Lookahead Guarantee
+            - **Run Window:** Mondays at/after 10:16 AM IST once the 09:15–10:15 AM 60-minute candle is finalized.
+            - **Weekly S1 (Primary Anchor):** $P_w = (H_w + L_w + C_w) / 3$; $S_1 = 2 P_w - H_w$.
+
+            #### 2. Core Support Bounce & Strict Open Criteria
+            1. **Strict Monday Open:** `1H_Open <= Weekly_S1 * 1.005` (enabled by default in Tab 3).
+            2. **Test or Undercut Weekly S1:** $L \le \text{Weekly\_S1} \times (1 + \text{TOUCH\_TOL\_PCT})$.
+            3. **Close Back Above Weekly S1:** $C > \text{Weekly\_S1}$.
+            4. **Bullish Reversal Structure:** Green candle ($C > O$) OR lower rejection wick $\ge$ real body.
+            """)
+
+    with mon_sub_comb:
+        st.markdown("##### ⚡ Unified Strict Monday Open Matrix (R1 & S1 Qualifying Stocks)")
+        show_open_only_unconfirmed = st.checkbox(
+            "Include All Monday Opens Near/Beyond R1 or S1 (Before 1H Rejection/Bounce Confirmation)",
+            value=False,
+            key="mon_comb_include_unconfirmed",
+            help="When unchecked, shows strictly Confirmed R1 Rejections (Open >= R1) and Confirmed S1 Bounces (Open <= S1). When checked, shows EVERY stock that opened at/beyond Weekly R1 or S1 on Monday."
+        )
+
+        if show_open_only_unconfirmed:
+            comb_df = get_monday_open_r1_s1_raw_cached(
+                tuple(selected_symbols),
+                open_band_pct,
+                strict_date_arg,
+            )
+            cm1, cm2, cm3 = st.columns(3)
+            r1_open_cnt = int((comb_df["Level_Type"] == "Weekly R1").sum()) if not comb_df.empty else 0
+            s1_open_cnt = int((comb_df["Level_Type"] == "Weekly S1").sum()) if not comb_df.empty else 0
+            cm1.metric("🔴 Opened at/above Weekly R1", r1_open_cnt)
+            cm2.metric("🟢 Opened at/below Weekly S1", s1_open_cnt)
+            cm3.metric("📅 Total Monday R1/S1 Opens", len(comb_df))
+
+            if not comb_df.empty:
+                st.dataframe(
+                    comb_df.style.format({
+                        "Weekly_Level": "₹{:.2f}",
+                        "1H_Open": "₹{:.2f}",
+                        "Open_vs_Level%": "{:+.2f}%",
+                        "1H_High": "₹{:.2f}",
+                        "1H_Low": "₹{:.2f}",
+                        "1H_Close": "₹{:.2f}",
+                    }),
+                    width="stretch",
+                    height=min(520, max(240, 55 + len(comb_df) * 36)),
+                    hide_index=True,
+                )
+                csv_comb = comb_df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "📥 Export All Monday R1/S1 Open Matches (CSV)",
+                    data=csv_comb,
+                    file_name=f"Monday_Strict_Open_R1_S1_{base_meta.get('live_date', 'today')}.csv",
+                    mime="text/csv",
+                    key="btn_dl_mon_comb_raw",
+                )
+            else:
+                st.info("ℹ️ No stocks opened at/beyond Weekly R1 or Weekly S1 on the evaluated Monday.")
+        else:
+            comb_rows = []
+            if not mr1_df.empty:
+                r1_part = mr1_df.copy()
+                r1_part.insert(1, "Setup_Side", "🔴 R1 Open Rejection (Short)")
+                r1_part = r1_part.rename(columns={"Weekly_R1": "Weekly_Level", "Open_vs_R1%": "Open_vs_Level%"})
+                comb_rows.append(r1_part)
+            if not ms1_df.empty:
+                s1_part = ms1_df.copy()
+                s1_part.insert(1, "Setup_Side", "🟢 S1 Open Bounce (Long)")
+                s1_part = s1_part.rename(columns={"Weekly_S1": "Weekly_Level", "Open_vs_S1%": "Open_vs_Level%"})
+                comb_rows.append(s1_part)
+
+            cm1, cm2, cm3 = st.columns(3)
+            cm1.metric("🔴 Confirmed R1 Open Rejections", len(mr1_df))
+            cm2.metric("🟢 Confirmed S1 Open Bounces", len(ms1_df))
+            cm3.metric("📅 Total Strict Monday R1/S1", len(mr1_df) + len(ms1_df))
+
+            if comb_rows:
+                unified_df = pd.concat(comb_rows, ignore_index=True)
+                unified_cols = [
+                    c for c in [
+                        "Symbol", "Setup_Side", "Monday_Date", "Weekly_Level", "1H_Open",
+                        "Open_vs_Level%", "1H_High", "1H_Low", "1H_Close",
+                        "Entry_Trigger", "Stop_Loss", "Risk_%", "Confluence_Count",
+                        "Confluences", "Pattern", "Candle_Time"
+                    ] if c in unified_df.columns
+                ]
+                unified_df = unified_df[unified_cols].sort_values(
+                    by=["Confluence_Count", "Risk_%"], ascending=[False, True]
+                ).reset_index(drop=True)
+                st.dataframe(
+                    unified_df.style.format({
+                        "Weekly_Level": "₹{:.2f}",
+                        "1H_Open": "₹{:.2f}",
+                        "Open_vs_Level%": "{:+.2f}%",
+                        "1H_High": "₹{:.2f}",
+                        "1H_Low": "₹{:.2f}",
+                        "1H_Close": "₹{:.2f}",
+                        "Entry_Trigger": "₹{:.2f}",
+                        "Stop_Loss": "₹{:.2f}",
+                        "Risk_%": "{:.2f}%",
+                    }, na_rep="N/A"),
+                    width="stretch",
+                    height=min(520, max(260, 55 + len(unified_df) * 36)),
+                    hide_index=True,
+                )
+                csv_uni = unified_df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "📥 Export Combined Strict Monday R1/S1 Setups (CSV)",
+                    data=csv_uni,
+                    file_name=f"Monday_Confirmed_Strict_Open_R1_S1_{base_meta.get('live_date', 'today')}.csv",
+                    mime="text/csv",
+                    key="btn_dl_mon_comb_conf",
+                )
+            else:
+                st.info(
+                    "ℹ️ No Confirmed Strict-Open R1 Rejections or S1 Bounces found on the evaluated Monday. "
+                    "Enable the checkbox above to view raw Monday Opens near R1/S1 prior to 1H close confirmation."
+                )
 
 
 # =====================================================================
@@ -2333,8 +2763,9 @@ with tab_swing:
         """, unsafe_allow_html=True)
 
     # Sub-views inside Swing Tab
-    sw_sub1, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
+    sw_sub1, sw_sub_bbkc, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
         "⭐ High-Conviction Swing Candidates",
+        "💥 BB/KC Squeeze & Momentum",
         "⚡ Volatility Compression: Coiled Spring (NR7 + BB Squeeze)",
         "🏛️ Sector RS vs Nifty 750 (Mansfield & Rotation)",
         "📋 Full Universe Swing Optimization Monitor"
@@ -2355,6 +2786,109 @@ with tab_swing:
             st.dataframe(high_conv_df[available_sc_cols], width="stretch", height=h_sc)
         else:
             st.info("ℹ️ No stocks currently meet the strict High-Conviction Swing multi-dimensional criteria simultaneously. Check the 'Full Universe Swing Monitor' tab below to view all symbol rankings.")
+
+    with sw_sub_bbkc:
+        st.markdown("##### 💥 Bollinger Band / Keltner Channel Squeeze & Momentum Oscillator (LazyBear + TTM)")
+        st.caption(
+            "Tracks BB (SMA 20 ± 2.0σ) compressed inside KC (EMA 20 ± 1.5×ATR20) with 20-period Donchian/SMA Linear Regression "
+            "Momentum across 15m / 1H / Daily, discrete transition alerts, Head-Fake rejection, and Structural Confluence Boost (Fib 0.618 / Weekly CPR / PD VAH-VAL-POC)."
+        )
+
+        if not all_df.empty and "BB_KC_State_D" in all_df.columns:
+            sq_on_cnt = int((all_df["BB_KC_Dot_D"] == "BLACK").sum())
+            sq_fire_cnt = int(all_df["BB_KC_Fire_Any"].sum()) if "BB_KC_Fire_Any" in all_df.columns else 0
+            sq_conf_cnt = int(all_df["BB_KC_Confluence_Boost"].sum()) if "BB_KC_Confluence_Boost" in all_df.columns else 0
+            sq_warn_cnt = int(all_df["BB_KC_Exit_Warn_D"].sum()) if "BB_KC_Exit_Warn_D" in all_df.columns else 0
+
+            bk1, bk2, bk3, bk4 = st.columns(4)
+            bk1.metric("⚫ Squeeze ON (Daily)", sq_on_cnt)
+            bk2.metric("🔥 Fire Triggers (15m/1H/D)", sq_fire_cnt)
+            bk3.metric("🚀 Confluence Boosted", sq_conf_cnt)
+            bk4.metric("⚠️ Exit Decel Warnings", sq_warn_cnt)
+
+            bbkc_view_filter = st.radio(
+                "Filter BB/KC Squeeze & Momentum Universe",
+                options=[
+                    "All Universe",
+                    "🔥 Release Fire Only (LONG/SHORT_FIRE)",
+                    "⚫ Coiled Squeeze ON Only (BULL/BEAR_WATCH)",
+                    "🚀 Structural Confluence Boost Only",
+                    "⚠️ Momentum Decel Exit Warnings",
+                ],
+                horizontal=True,
+                key="bbkc_view_filter_radio",
+            )
+
+            bbkc_df = all_df.copy()
+            if bbkc_view_filter.startswith("🔥"):
+                bbkc_df = bbkc_df[bbkc_df["BB_KC_Fire_Any"] == True]
+            elif bbkc_view_filter.startswith("⚫"):
+                bbkc_df = bbkc_df[bbkc_df["BB_KC_Dot_D"] == "BLACK"]
+            elif bbkc_view_filter.startswith("🚀"):
+                bbkc_df = bbkc_df[bbkc_df["BB_KC_Confluence_Boost"] == True]
+            elif bbkc_view_filter.startswith("⚠️"):
+                bbkc_df = bbkc_df[bbkc_df["BB_KC_Exit_Warn_D"] == True]
+
+            if not bbkc_df.empty:
+                bbkc_df = bbkc_df.sort_values(
+                    by=["BB_KC_Fire_Any", "BB_KC_Confluence_Boost", "BB_KC_Squeeze_Bars_D"],
+                    ascending=[False, False, False],
+                ).reset_index(drop=True)
+                bbkc_cols = [
+                    "Symbol", "LTP", "Chg%", "BB_KC_State_Summary",
+                    "BB_KC_Dot_D", "BB_KC_Squeeze_Bars_D", "BB_KC_State_D",
+                    "BB_KC_Mom_D", "BB_KC_Mom_Color_D", "BB_KC_Alert_D",
+                    "BB_KC_Exit_Warn_D", "BB_KC_SL_D",
+                    "BB_KC_State_1H", "BB_KC_Alert_1H",
+                    "BB_KC_State_15m", "BB_KC_Alert_15m",
+                    "BB_KC_Confluence_Boost", "BB_KC_Confluence_Anchors",
+                ]
+                avail_bbkc_cols = [c for c in bbkc_cols if c in bbkc_df.columns]
+                h_bbkc = min(520, max(260, 55 + len(bbkc_df) * 35))
+                st.dataframe(bbkc_df[avail_bbkc_cols], width="stretch", height=h_bbkc, hide_index=True)
+
+                csv_bbkc = bbkc_df[avail_bbkc_cols].to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "📥 Export BB/KC Squeeze & Momentum CSV",
+                    data=csv_bbkc,
+                    file_name=f"bb_kc_squeeze_momentum_{datetime.date.today()}.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("ℹ️ No symbols match the selected BB/KC filter right now.")
+
+            with st.expander("🧪 Zero Look-Ahead BB/KC Squeeze Strategy Backtest (`t+1 Open` Execution)", expanded=False):
+                bt_col1, bt_col2 = st.columns([2, 1])
+                with bt_col1:
+                    bt_sym = st.selectbox(
+                        "Select Symbol for 1Y Daily Zero Look-Ahead Backtest",
+                        options=all_df["Symbol"].tolist(),
+                        index=0,
+                        key="bbkc_bt_symbol_select",
+                    )
+                with bt_col2:
+                    st.caption("Uses 1Y Daily OHLCV cache; signal evaluated at `t` Close, fills strictly at `t+1 Open`.")
+                df_bt_daily = st.session_state.get("daily_cache_v2", {}).get(bt_sym)
+                if df_bt_daily is not None and not df_bt_daily.empty:
+                    bt_res = bb_kc_squeeze_momentum_engine.backtest_bb_kc_squeeze_zero_lookahead(
+                        df_bt_daily,
+                        min_squeeze_bars=bb_kc_min_bars,
+                        require_kc_close=bb_kc_require_kc,
+                    )
+                    m_bt = bt_res["metrics"]
+                    bm1, bm2, bm3, bm4 = st.columns(4)
+                    bm1.metric("Total Trades", m_bt["total_trades"])
+                    bm2.metric("Win Rate", f"{m_bt['win_rate_pct']}%")
+                    bm3.metric("Total Return", f"{m_bt['total_return_pct']}%")
+                    bm4.metric("Max Drawdown", f"{m_bt['max_drawdown_pct']}%")
+                    if not bt_res["trades_df"].empty:
+                        st.dataframe(bt_res["trades_df"], width="stretch", height=240, hide_index=True)
+                    else:
+                        st.info(f"No historical squeeze releases detected on `{bt_sym}` with Min Squeeze Bars = {bb_kc_min_bars}.")
+                else:
+                    st.info("Daily 1Y cache unavailable for this symbol.")
+        else:
+            st.warning("BB/KC Squeeze & Momentum columns are not yet populated. Click Refresh Data.")
 
     with sw_sub2:
         st.markdown("##### ⚡ The 'Coiled Spring' Monitor: NR7 Range Contraction & 120-Day BB Squeeze")
@@ -2468,6 +3002,7 @@ with tab_swing:
             h_s_tbl = min(480, max(260, 50 + len(disp_s_df) * 36))
             styler_s = disp_s_df.style.format(format_s)
             try:
+                import matplotlib  # noqa: F401
                 styler_s = styler_s.background_gradient(
                     subset=["mansfield_rs", "composite_rs_score"],
                     cmap="RdYlGn",
@@ -2560,11 +3095,165 @@ with tab_swing:
 
 
 # =====================================================================
+# TAB RISK: NSE F&O RISK LAYER & ONE-CLICK TRADE JOURNAL SYNC
+# =====================================================================
+with tab_risk:
+    st.markdown("#### 🛡️ NSE F&O Derivatives Risk Layer & One-Click Trade Journal")
+    st.caption(
+        f"Spec Part I & Section 2.3: Rollover Guard (< {risk_rollover_days} trading days -> NEXT_MONTH), "
+        f"252-Day HVP Regime (`IVP` Proxy), Daily NSE F&O Ban Exclusion, Official Lot Sizer (Cap: ₹{risk_max_inr:,.0f}), "
+        f"and persistent One-Click Trade Journal (`trade_journal.db` / Google Sheets)."
+    )
+
+    risk_sub1, risk_sub2 = st.tabs([
+        "⚖️ Execution-Ready Risk Plan & Track Setup",
+        "📓 Live Trade Journal & Realized Expectancy"
+    ])
+
+    with risk_sub1:
+        if all_df.empty:
+            st.info("No stocks in active filter selection.")
+        else:
+            r_df = all_df.sort_values(by="Confluence_Score", ascending=False).copy()
+            ban_cnt = int((r_df["Is_In_Ban"] == True).sum())
+            act_cnt = int(((r_df["Actionable"] == True) & (r_df["Is_In_Ban"] == False)).sum())
+            rec_series = "NEXT_MONTH" if trading_days_exp < risk_rollover_days else "CURRENT_MONTH"
+
+            rk1, rk2, rk3, rk4 = st.columns(4)
+            rk1.metric("Trading Days to Expiry", f"{trading_days_exp} d", f"Series: {rec_series}")
+            rk2.metric("Actionable Within Risk Cap", f"{act_cnt}", f"Max Risk ₹{risk_max_inr:,.0f}")
+            rk3.metric("NSE F&O Ban Flagged", f"{ban_cnt}", f"Universe Ban List: {len(nse_ban_set)}")
+            rk4.metric("Top Confluence Score", f"{r_df['Confluence_Score'].max():.1f}/100" if not r_df.empty else "0/100")
+
+            view_r = r_df[(r_df["Actionable"] == True) & (r_df["Is_In_Ban"] == False)].copy() if hide_banned_overcap else r_df.copy()
+
+            risk_cols = [
+                "Symbol", "Confluence_Score", "Risk_Direction", "Primary_Setup_Type",
+                "Contract_Series", "Trading_Days_To_Expiry", "IVP", "IVP_Tag",
+                "Is_In_Ban", "Plan_Entry", "Plan_SL", "Plan_T1", "Plan_T2",
+                "Lot_Size", "Risk_Per_Lot_INR", "Recommended_Lots", "Sizing_Status"
+            ]
+            avail_r_cols = [c for c in risk_cols if c in view_r.columns]
+            r_fmt = {
+                "Confluence_Score": "{:.1f}",
+                "IVP": "{:.1f}%",
+                "Plan_Entry": "₹{:,.2f}",
+                "Plan_SL": "₹{:,.2f}",
+                "Plan_T1": "₹{:,.2f}",
+                "Plan_T2": "₹{:,.2f}",
+                "Risk_Per_Lot_INR": "₹{:,.2f}",
+            }
+            st.dataframe(
+                view_r[avail_r_cols].style.format({k: v for k, v in r_fmt.items() if k in avail_r_cols}, na_rep="N/A"),
+                width="stretch",
+                height=min(460, max(240, 55 + len(view_r) * 35)),
+                hide_index=True,
+            )
+
+            st.download_button(
+                "📥 Export Risk-Enriched Trade Plan (CSV)",
+                data=view_r[avail_r_cols].to_csv(index=False).encode("utf-8"),
+                file_name=f"fno_risk_plan_{datetime.date.today()}.csv",
+                mime="text/csv",
+                key="dl_risk_plan_csv",
+            )
+
+            st.markdown("---")
+            st.markdown("##### 📌 One-Click Trade Journal Sync (`Track Setup`)")
+            st.caption("Click **Track Setup** next to any top-ranked candidate to log Entry, SL, T1, T2, Contract Series, IVP Tag, and Lots into `trade_journal.db` (and Google Sheets if configured).")
+
+            top_track = view_r.head(15)
+            for idx_t, (_, t_row) in enumerate(top_track.iterrows()):
+                c_info_t, c_btn_t = st.columns([5, 1])
+                sym_t = str(t_row["Symbol"])
+                with c_info_t:
+                    ban_badge = " | 🚫 F&O BAN" if bool(t_row.get("Is_In_Ban", False)) else ""
+                    st.markdown(
+                        f"**{idx_t + 1}. {sym_t}** ({t_row['Risk_Direction']}) | "
+                        f"Score: `{t_row['Confluence_Score']:.1f}/100` | "
+                        f"Entry: `₹{t_row['Plan_Entry']:,.2f}` | SL: `₹{t_row['Plan_SL']:,.2f}` | "
+                        f"T1: `₹{t_row['Plan_T1']:,.2f}` | T2: `₹{t_row['Plan_T2']:,.2f}` | "
+                        f"`{t_row['Contract_Series']}` | `{t_row['IVP_Tag']}` ({t_row['IVP']:.1f}%) | "
+                        f"Lots: `{int(t_row['Recommended_Lots'])}` (`{t_row['Sizing_Status']}`){ban_badge}"
+                    )
+                with c_btn_t:
+                    if st.button("📌 Track Setup", key=f"btn_track_{sym_t}_{idx_t}", width="stretch"):
+                        res_log = trade_journal_engine.log_trade_setup({
+                            "symbol": sym_t,
+                            "direction": t_row["Risk_Direction"],
+                            "setup_type": t_row["Primary_Setup_Type"],
+                            "score": t_row["Confluence_Score"],
+                            "entry": t_row["Plan_Entry"],
+                            "sl": t_row["Plan_SL"],
+                            "t1": t_row["Plan_T1"],
+                            "t2": t_row["Plan_T2"],
+                            "contract_series": t_row["Contract_Series"],
+                            "ivp_tag": t_row["IVP_Tag"],
+                            "lots": max(1, int(t_row["Recommended_Lots"])),
+                        })
+                        st.success(f"Logged #{res_log['trade_id']} ({sym_t}) — {res_log['gsheet_note']}")
+
+    with risk_sub2:
+        st.markdown("##### 📓 Persistent Trade Journal (`trade_journal.db` & Google Sheets Sync)")
+        df_journal = trade_journal_engine.list_trade_journal()
+        j_stats = trade_journal_engine.compute_journal_expectancy_stats(df_journal)
+
+        jk1, jk2, jk3, jk4 = st.columns(4)
+        jk1.metric("Total Tracked Setups", j_stats["total_trades"], f"Open: {j_stats['open_trades']}")
+        jk2.metric("Resolved Trades", j_stats["closed_trades"])
+        jk3.metric("Live Win Rate", f"{j_stats['win_rate_pct']:.1f}%")
+        jk4.metric("Total Realized P&L", f"₹{j_stats['total_realized_pnl']:,.2f}", f"Avg: ₹{j_stats['avg_pnl_per_trade']:,.2f}")
+
+        if df_journal.empty:
+            st.info("No setups tracked yet. Click **📌 Track Setup** on any candidate in Tab 1 (`Execution-Ready Risk Plan`) to begin building your live trade journal.")
+        else:
+            st.dataframe(df_journal, width="stretch", hide_index=True)
+
+            st.markdown("###### ✏️ Update Trade Lifecycle & Realized P&L")
+            u1, u2, u3, u4 = st.columns([1.2, 1.5, 1.5, 1])
+            with u1:
+                sel_tid = st.selectbox("Trade ID", options=df_journal["trade_id"].tolist(), key="j_upd_tid")
+            with u2:
+                sel_status = st.selectbox("New Status", options=list(trade_journal_engine.VALID_TRADE_STATUSES), index=1, key="j_upd_status")
+            with u3:
+                sel_pnl = st.number_input("Realized P&L (₹)", value=0.0, step=500.0, key="j_upd_pnl")
+            with u4:
+                st.write("")
+                if st.button("💾 Save Update", key="j_upd_save", width="stretch"):
+                    trade_journal_engine.update_trade_status(int(sel_tid), sel_status, float(sel_pnl))
+                    st.success(f"Updated Trade #{sel_tid} -> {sel_status} (₹{sel_pnl:,.2f})")
+                    st.rerun()
+
+            st.download_button(
+                "📥 Export Complete Trade Journal (CSV)",
+                data=df_journal.to_csv(index=False).encode("utf-8"),
+                file_name=f"trade_journal_{datetime.date.today()}.csv",
+                mime="text/csv",
+                key="dl_journal_csv",
+            )
+
+
+# =====================================================================
 # TAB 4: INTERACTIVE TECHNICAL CHART
 # =====================================================================
 with tab4:
-    st.markdown("#### 5. Multi-Timeframe Interactive Technical Chart & Fibonacci Overlay")
-    chart_sym = st.selectbox("Select Symbol for Deep Dive", options=selected_symbols, index=0)
+    st.markdown("#### 5. Multi-Timeframe Interactive Technical Chart, BB/KC Squeeze & Fibonacci Overlay")
+    ch_c1, ch_c2, ch_c3 = st.columns([2, 1.5, 1.5])
+    with ch_c1:
+        chart_sym = st.selectbox("Select Symbol for Deep Dive", options=selected_symbols, index=0)
+    with ch_c2:
+        chart_tf_mode = st.radio(
+            "Chart Timeframe",
+            options=["Intraday (5d)", "Daily (1Y - Last 90 Bars)"],
+            horizontal=True,
+            key="tab4_chart_tf_mode",
+        )
+    with ch_c3:
+        show_bbkc_overlay = st.checkbox(
+            "💥 Overlay BB/KC Squeeze & Momentum",
+            value=True,
+            key="tab4_show_bbkc",
+        )
 
     try:
         # Retrieve from in-memory intraday cache first for zero-latency instant rendering (< 5ms)
@@ -2575,96 +3264,212 @@ with tab4:
             if isinstance(df_chart_raw.columns, pd.MultiIndex):
                 df_chart_raw.columns = df_chart_raw.columns.get_level_values(-1)
 
-        if not df_chart_raw.empty:
-            chart_mtf = calculate_mtf_v2(df_chart_raw)
-            c_today = chart_mtf["curr_15m_df"]
+        df_daily_raw = st.session_state.get("daily_cache_v2", {}).get(chart_sym)
 
-            if not c_today.empty:
-                fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.75, 0.25])
+        if chart_tf_mode.startswith("Daily"):
+            if df_daily_raw is None or df_daily_raw.empty:
+                df_daily_raw = yf.download(f"{chart_sym}.NS", period="1y", interval="1d", progress=False)
+                if isinstance(df_daily_raw.columns, pd.MultiIndex):
+                    df_daily_raw.columns = df_daily_raw.columns.get_level_values(-1)
+            if df_daily_raw is not None and not df_daily_raw.empty:
+                bbkc_full = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
+                    df_daily_raw,
+                    min_squeeze_bars=bb_kc_min_bars,
+                    require_kc_close=bb_kc_require_kc,
+                ) if show_bbkc_overlay else df_daily_raw.copy()
+                c_plot = bbkc_full.tail(90).copy()
+                is_intraday_plot = False
+            else:
+                c_plot = pd.DataFrame()
+                is_intraday_plot = False
+            chart_mtf = calculate_mtf_v2(df_chart_raw) if (df_chart_raw is not None and not df_chart_raw.empty) else None
+        else:
+            if df_chart_raw is not None and not df_chart_raw.empty:
+                chart_mtf = calculate_mtf_v2(df_chart_raw)
+                # Compute BB/KC on full 5d intraday history first so 20-bar lookback is warm on bar 1 of today
+                bbkc_intra = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
+                    df_chart_raw,
+                    min_squeeze_bars=bb_kc_min_bars,
+                    require_kc_close=bb_kc_require_kc,
+                ) if show_bbkc_overlay else None
+                c_today = chart_mtf["curr_15m_df"]
+                if not c_today.empty and bbkc_intra is not None and not bbkc_intra.empty:
+                    bbkc_cols = [
+                        c for c in [
+                            "BB_Upper", "BB_Lower", "KC_Upper", "KC_Lower",
+                            "dot_color", "mom", "mom_color", "mom_hex",
+                            "squeeze_on", "squeeze_bars", "market_state", "alert_trigger",
+                        ] if c in bbkc_intra.columns
+                    ]
+                    c_plot = c_today.join(bbkc_intra[bbkc_cols], how="left")
+                else:
+                    c_plot = c_today.copy()
+                is_intraday_plot = True
+            else:
+                c_plot = pd.DataFrame()
+                chart_mtf = None
+                is_intraday_plot = True
 
-                # Candlesticks
-                fig.add_trace(go.Candlestick(
-                    x=c_today.index,
-                    open=c_today["Open"],
-                    high=c_today["High"],
-                    low=c_today["Low"],
-                    close=c_today["Close"],
-                    name="15m Price",
-                    increasing_line_color="#00E676",
-                    decreasing_line_color="#FF5252"
+        if not c_plot.empty:
+            has_osc = show_bbkc_overlay and ("mom" in c_plot.columns) and ("dot_color" in c_plot.columns)
+            if has_osc:
+                fig = make_subplots(
+                    rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                    row_heights=[0.56, 0.16, 0.28],
+                )
+            else:
+                fig = make_subplots(
+                    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                    row_heights=[0.75, 0.25],
+                )
+
+            # Candlesticks
+            fig.add_trace(go.Candlestick(
+                x=c_plot.index,
+                open=c_plot["Open"],
+                high=c_plot["High"],
+                low=c_plot["Low"],
+                close=c_plot["Close"],
+                name="Daily Price" if not is_intraday_plot else f"{timeframe} Price",
+                increasing_line_color="#00E676",
+                decreasing_line_color="#FF5252"
+            ), row=1, col=1)
+
+            # BB Upper / Lower & KC Upper / Lower Envelope Overlays
+            if has_osc and "BB_Upper" in c_plot.columns:
+                fig.add_trace(go.Scatter(
+                    x=c_plot.index, y=c_plot["BB_Upper"], name="BB Upper (2.0σ)",
+                    line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
+                ), row=1, col=1)
+                fig.add_trace(go.Scatter(
+                    x=c_plot.index, y=c_plot["BB_Lower"], name="BB Lower (2.0σ)",
+                    line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
+                ), row=1, col=1)
+                fig.add_trace(go.Scatter(
+                    x=c_plot.index, y=c_plot["KC_Upper"], name="KC Upper (1.5×ATR)",
+                    line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
+                ), row=1, col=1)
+                fig.add_trace(go.Scatter(
+                    x=c_plot.index, y=c_plot["KC_Lower"], name="KC Lower (1.5×ATR)",
+                    line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
                 ), row=1, col=1)
 
-                # Daily Anchored VWAP
+            # Daily Anchored VWAP & MTF Lines (Intraday mode)
+            if is_intraday_plot and "VWAP" in c_plot.columns:
                 fig.add_trace(go.Scatter(
-                    x=c_today.index,
-                    y=c_today["VWAP"],
+                    x=c_plot.index,
+                    y=c_plot["VWAP"],
                     name="Daily VWAP (09:15 Anchor)",
                     line=dict(color="#29B6F6", width=2)
                 ), row=1, col=1)
 
-                # PDH / PDL
+            if chart_mtf is not None:
                 if not np.isnan(chart_mtf["pdh"]):
                     fig.add_hline(y=chart_mtf["pdh"], line=dict(color="#66BB6A", dash="dash"), annotation_text="PDH", row=1, col=1)
                 if not np.isnan(chart_mtf["pdl"]):
                     fig.add_hline(y=chart_mtf["pdl"], line=dict(color="#EF5350", dash="dash"), annotation_text="PDL", row=1, col=1)
+                if is_intraday_plot:
+                    if not np.isnan(chart_mtf["ib_high"]):
+                        fig.add_hline(y=chart_mtf["ib_high"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB High", row=1, col=1)
+                    if not np.isnan(chart_mtf["ib_low"]):
+                        fig.add_hline(y=chart_mtf["ib_low"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB Low", row=1, col=1)
+                    if not np.isnan(chart_mtf["ib_close"]):
+                        fig.add_hline(y=chart_mtf["ib_close"], line=dict(color="#FFD54F", dash="dashdot"), annotation_text="10:15 1H Close", row=1, col=1)
 
-                # 1H Initial Balance Lines
-                if not np.isnan(chart_mtf["ib_high"]):
-                    fig.add_hline(y=chart_mtf["ib_high"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB High", row=1, col=1)
-                if not np.isnan(chart_mtf["ib_low"]):
-                    fig.add_hline(y=chart_mtf["ib_low"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB Low", row=1, col=1)
-                if not np.isnan(chart_mtf["ib_close"]):
-                    fig.add_hline(y=chart_mtf["ib_close"], line=dict(color="#FFD54F", dash="dashdot"), annotation_text="10:15 1H Close", row=1, col=1)
+            # Fibonacci & Target Extensions Overlay
+            stock_lookup = all_df[all_df["Symbol"] == chart_sym]
+            if not stock_lookup.empty:
+                s_row = stock_lookup.iloc[0]
+                f_618 = s_row.get("Fib_0618_1H", np.nan)
+                e_t1 = s_row.get("Ext_Target_1", np.nan)
+                e_t2 = s_row.get("Ext_Target_2", np.nan)
 
-                # Fibonacci & Target Extensions Overlay
-                stock_lookup = all_df[all_df["Symbol"] == chart_sym]
-                if not stock_lookup.empty:
-                    s_row = stock_lookup.iloc[0]
-                    f_618 = s_row.get("Fib_0618_1H", np.nan)
-                    e_t1 = s_row.get("Ext_Target_1", np.nan)
-                    e_t2 = s_row.get("Ext_Target_2", np.nan)
+                if not np.isnan(f_618) and f_618 > 0:
+                    fig.add_hline(y=f_618, line=dict(color="#FFD54F", width=1.5, dash="dash"), annotation_text=f"Fib 0.618 (₹{f_618:.2f})", row=1, col=1)
+                if not np.isnan(e_t1) and e_t1 > 0:
+                    fig.add_hline(y=e_t1, line=dict(color="#00E5FF", width=1.5, dash="dot"), annotation_text=f"Ext T1 1.272 (₹{e_t1:.2f})", row=1, col=1)
+                if not np.isnan(e_t2) and e_t2 > 0:
+                    fig.add_hline(y=e_t2, line=dict(color="#00E676", width=1.5, dash="dot"), annotation_text=f"Ext T2 1.618 (₹{e_t2:.2f})", row=1, col=1)
 
-                    if not np.isnan(f_618) and f_618 > 0:
-                        fig.add_hline(y=f_618, line=dict(color="#FFD54F", width=1.5, dash="dash"), annotation_text=f"Fib 0.618 (₹{f_618:.2f})", row=1, col=1)
-                    if not np.isnan(e_t1) and e_t1 > 0:
-                        fig.add_hline(y=e_t1, line=dict(color="#00E5FF", width=1.5, dash="dot"), annotation_text=f"Ext T1 1.272 (₹{e_t1:.2f})", row=1, col=1)
-                    if not np.isnan(e_t2) and e_t2 > 0:
-                        fig.add_hline(y=e_t2, line=dict(color="#00E676", width=1.5, dash="dot"), annotation_text=f"Ext T2 1.618 (₹{e_t2:.2f})", row=1, col=1)
+            # Volume Bar
+            fig.add_trace(go.Bar(
+                x=c_plot.index,
+                y=c_plot["Volume"],
+                name="Volume",
+                marker_color="#455A64"
+            ), row=2, col=1)
 
-                # Volume Bar
+            # Row 3: LazyBear 4-Color Momentum Histogram + Black/Grey Zero-Line Squeeze Dots
+            if has_osc:
+                bar_colors = c_plot["mom_hex"].fillna("#1B5E20").tolist()
                 fig.add_trace(go.Bar(
-                    x=c_today.index,
-                    y=c_today["Volume"],
-                    name="Volume",
-                    marker_color="#455A64"
-                ), row=2, col=1)
+                    x=c_plot.index,
+                    y=c_plot["mom"].fillna(0.0),
+                    name="Momentum (LinReg 20)",
+                    marker_color=bar_colors,
+                ), row=3, col=1)
+                dot_colors = [
+                    "#000000" if d == "BLACK" else "#9E9E9E"
+                    for d in c_plot["dot_color"].fillna("GREY").tolist()
+                ]
+                dot_lines = [
+                    "#FFD54F" if d == "BLACK" else "#424242"
+                    for d in c_plot["dot_color"].fillna("GREY").tolist()
+                ]
+                fig.add_trace(go.Scatter(
+                    x=c_plot.index,
+                    y=[0.0] * len(c_plot),
+                    mode="markers",
+                    name="Squeeze Dots (Black=ON, Grey=OFF)",
+                    marker=dict(size=8, color=dot_colors, line=dict(width=1.4, color=dot_lines)),
+                    hovertext=[
+                        f"{d} | Bars: {int(sb)} | State: {ms}"
+                        for d, sb, ms in zip(
+                            c_plot["dot_color"].fillna("GREY"),
+                            c_plot["squeeze_bars"].fillna(0),
+                            c_plot["market_state"].fillna("NEUTRAL"),
+                        )
+                    ],
+                ), row=3, col=1)
+                fig.add_hline(y=0.0, line=dict(color="#64748B", width=0.8), row=3, col=1)
 
-                fig.update_layout(
-                    title=f"{chart_sym} - Screener Architecture V2.0 Confluence Overlay",
-                    template="plotly_dark",
-                    height=580,
-                    margin=dict(l=20, r=20, t=40, b=20),
-                    xaxis_rangeslider_visible=False
-                )
-                st.plotly_chart(fig, width="stretch")
+            fig.update_layout(
+                title=f"{chart_sym} - Screener V2.0 Confluence & BB/KC Squeeze ({chart_tf_mode})",
+                template="plotly_dark",
+                height=720 if has_osc else 580,
+                margin=dict(l=20, r=20, t=40, b=20),
+                xaxis_rangeslider_visible=False
+            )
+            st.plotly_chart(fig, width="stretch")
 
-                if not stock_lookup.empty:
-                    s_row = stock_lookup.iloc[0]
+            if not stock_lookup.empty:
+                s_row = stock_lookup.iloc[0]
+                st.markdown(f"""
+                <div style="background: rgba(255, 213, 79, 0.08); border: 1px solid #FFD54F; border-radius: 6px; padding: 10px 14px; margin-top: 10px;">
+                    <span style="font-weight: 700; color: #FFD54F;">📐 Fibonacci Retracement & Confluence ({s_row.get('Swing_Type_1H', 'Neutral')}):</span> &nbsp;
+                    <b>1H Swing:</b> ₹{s_row.get('Swing_Low_1H')} - ₹{s_row.get('Swing_High_1H')} &nbsp;|&nbsp;
+                    <b>Golden Pocket (0.618):</b> ₹{s_row.get('Fib_0618_1H')} &nbsp;|&nbsp;
+                    <span style="color: #00E5FF; font-weight: 700;">Ext Target 1 (1.272):</span> ₹{s_row.get('Ext_Target_1')} &nbsp;|&nbsp;
+                    <span style="color: #00E676; font-weight: 700;">Ext Target 2 (1.618):</span> ₹{s_row.get('Ext_Target_2')} &nbsp;|&nbsp;
+                    <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} &nbsp;|&nbsp;
+                    <b>VP Confluence:</b> {s_row.get('Confluence_Node_Type', 'None')}
+                </div>
+                """, unsafe_allow_html=True)
+                if "BB_KC_State_D" in s_row:
                     st.markdown(f"""
-                    <div style="background: rgba(255, 213, 79, 0.08); border: 1px solid #FFD54F; border-radius: 6px; padding: 10px 14px; margin-top: 10px;">
-                        <span style="font-weight: 700; color: #FFD54F;">📐 Fibonacci Retracement & Confluence ({s_row.get('Swing_Type_1H', 'Neutral')}):</span> &nbsp;
-                        <b>1H Swing:</b> ₹{s_row.get('Swing_Low_1H')} - ₹{s_row.get('Swing_High_1H')} &nbsp;|&nbsp;
-                        <b>Golden Pocket (0.618):</b> ₹{s_row.get('Fib_0618_1H')} &nbsp;|&nbsp;
-                        <span style="color: #00E5FF; font-weight: 700;">Ext Target 1 (1.272):</span> ₹{s_row.get('Ext_Target_1')} &nbsp;|&nbsp;
-                        <span style="color: #00E676; font-weight: 700;">Ext Target 2 (1.618):</span> ₹{s_row.get('Ext_Target_2')} &nbsp;|&nbsp;
-                        <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} &nbsp;|&nbsp;
-                        <b>VP Confluence:</b> {s_row.get('Confluence_Node_Type', 'None')}
+                    <div style="background: rgba(0, 229, 255, 0.08); border: 1px solid #00E5FF; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
+                        <span style="font-weight: 700; color: #00E5FF;">💥 BB/KC Squeeze & Momentum State:</span> &nbsp;
+                        <b>Daily:</b> {s_row.get('BB_KC_State_Summary', 'N/A')} &nbsp;|&nbsp;
+                        <b>Mom:</b> {s_row.get('BB_KC_Mom_D', 0.0)} ({s_row.get('BB_KC_Mom_Color_D', 'N/A')}) &nbsp;|&nbsp;
+                        <b>Alert:</b> {s_row.get('BB_KC_Alert_D') or 'None'} &nbsp;|&nbsp;
+                        <b>Squeeze SL:</b> {f"₹{s_row.get('BB_KC_SL_D')}" if pd.notna(s_row.get('BB_KC_SL_D')) and s_row.get('BB_KC_SL_D') is not None else 'N/A'} &nbsp;|&nbsp;
+                        <b>1H:</b> {s_row.get('BB_KC_State_1H', 'N/A')} &nbsp;|&nbsp;
+                        <b>15m:</b> {s_row.get('BB_KC_State_15m', 'N/A')} &nbsp;|&nbsp;
+                        <b>Confluence Anchors:</b> {s_row.get('BB_KC_Confluence_Anchors', 'None')}
                     </div>
                     """, unsafe_allow_html=True)
-            else:
-                st.info("Waiting for intraday session candles to populate.")
         else:
-            st.warning("Could not download intraday chart candles.")
+            st.info("Waiting for chart candles to populate.")
     except Exception as e:
         st.error(f"Error rendering chart: {e}")
 

@@ -18,4 +18,5 @@ __pycache__/
 # Local cache & parquet snapshots
 .cache/
 *.parquet
+trade_journal.db
 

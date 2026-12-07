@@ -21,6 +21,8 @@ import fibonacci_screener_v2
 importlib.reload(fibonacci_screener_v2)
 import swing_optimization_filters
 importlib.reload(swing_optimization_filters)
+import bb_kc_squeeze_momentum_engine
+importlib.reload(bb_kc_squeeze_momentum_engine)
 from fo_stocks import get_yf_symbol, sanitize_symbol
 from volume_profile import calculate_volume_profile
 
@@ -989,6 +991,9 @@ def fetch_universe_data_v2(
         except Exception:
             df_benchmark = pd.DataFrame()
 
+    bb_kc_min_squeeze_bars = int(kwargs.get("bb_kc_min_squeeze_bars", 3))
+    bb_kc_require_kc_close = bool(kwargs.get("bb_kc_require_kc_close", True))
+
     records = []
     intraday_cache = {}
     daily_cache = {}
@@ -1162,6 +1167,34 @@ def fetch_universe_data_v2(
                 "bb_width_pct": 0.0, "bb_width_120_avg_pct": 0.0, "coiled_spring_tag": "Normal",
                 "is_swing_setup": False, "is_bullish_high_conviction": False, "is_bearish_high_conviction": False,
                 "swing_setup_tag": "Normal", "confluence_reasons": "None"
+            }
+
+        # Section 6: BB/KC Squeeze & Momentum Oscillator (15m / 1H / Daily + Confluence)
+        try:
+            bb_kc = bb_kc_squeeze_momentum_engine.evaluate_bb_kc_multi_timeframe(
+                df_intra=sub_intra,
+                df_daily=sub_1y,
+                ltp=ltp,
+                fib_0618=fib_v2.get("fib_0618_1h") or fib_v2.get("fib_0618"),
+                weekly_cpr_top=weekly_mz.get("next_w_high_cpr"),
+                weekly_cpr_bottom=weekly_mz.get("next_w_low_cpr"),
+                pd_val=vp.get("PD_VAL"),
+                pd_vah=vp.get("PD_VAH"),
+                pd_poc=vp.get("PD_POC"),
+                min_squeeze_bars=bb_kc_min_squeeze_bars,
+                require_kc_close=bb_kc_require_kc_close,
+            )
+        except Exception:
+            bb_kc = {
+                "bb_kc_state_d": "NEUTRAL", "bb_kc_dot_d": "GREY", "bb_kc_squeeze_bars_d": 0,
+                "bb_kc_mom_d": 0.0, "bb_kc_mom_color_d": "DARK_GREEN",
+                "bb_kc_long_fire_d": False, "bb_kc_short_fire_d": False,
+                "bb_kc_exit_warn_d": False, "bb_kc_alert_d": None, "bb_kc_sl_d": None,
+                "bb_kc_state_1h": "NEUTRAL", "bb_kc_alert_1h": None,
+                "bb_kc_state_15m": "NEUTRAL", "bb_kc_alert_15m": None,
+                "bb_kc_squeeze_on_any": False, "bb_kc_fire_any": False,
+                "bb_kc_confluence_boost": False, "bb_kc_confluence_anchors": "None",
+                "bb_kc_state_summary": "⚪ NEUTRAL (0d)",
             }
 
         records.append({
@@ -1359,7 +1392,27 @@ def fetch_universe_data_v2(
             "Is_Bullish_High_Conviction": swing_opt["is_bullish_high_conviction"],
             "Is_Bearish_High_Conviction": swing_opt["is_bearish_high_conviction"],
             "Swing_Setup_Tag": swing_opt["swing_setup_tag"],
-            "Swing_Confluence_Reasons": swing_opt["confluence_reasons"]
+            "Swing_Confluence_Reasons": swing_opt["confluence_reasons"],
+            # Section 6: BB/KC Squeeze & Momentum Oscillator
+            "BB_KC_State_D": bb_kc["bb_kc_state_d"],
+            "BB_KC_Dot_D": bb_kc["bb_kc_dot_d"],
+            "BB_KC_Squeeze_Bars_D": bb_kc["bb_kc_squeeze_bars_d"],
+            "BB_KC_Mom_D": bb_kc["bb_kc_mom_d"],
+            "BB_KC_Mom_Color_D": bb_kc["bb_kc_mom_color_d"],
+            "BB_KC_Long_Fire_D": bb_kc["bb_kc_long_fire_d"],
+            "BB_KC_Short_Fire_D": bb_kc["bb_kc_short_fire_d"],
+            "BB_KC_Exit_Warn_D": bb_kc["bb_kc_exit_warn_d"],
+            "BB_KC_Alert_D": bb_kc["bb_kc_alert_d"],
+            "BB_KC_SL_D": bb_kc["bb_kc_sl_d"],
+            "BB_KC_State_1H": bb_kc["bb_kc_state_1h"],
+            "BB_KC_Alert_1H": bb_kc["bb_kc_alert_1h"],
+            "BB_KC_State_15m": bb_kc["bb_kc_state_15m"],
+            "BB_KC_Alert_15m": bb_kc["bb_kc_alert_15m"],
+            "BB_KC_Squeeze_ON_Any": bb_kc["bb_kc_squeeze_on_any"],
+            "BB_KC_Fire_Any": bb_kc["bb_kc_fire_any"],
+            "BB_KC_Confluence_Boost": bb_kc["bb_kc_confluence_boost"],
+            "BB_KC_Confluence_Anchors": bb_kc["bb_kc_confluence_anchors"],
+            "BB_KC_State_Summary": bb_kc["bb_kc_state_summary"],
         })
 
     if not records:
@@ -1756,6 +1809,9 @@ def apply_screener_v2_filters(
         "spot_strong_75_count": int(df["Is_Spot_Strong_75"].sum()) if "Is_Spot_Strong_75" in df else 0,
         "fut_strong_70_count": int(df["Is_Fut_Strong_70"].sum()) if "Is_Fut_Strong_70" in df else 0,
         "fut_strong_75_count": int(df["Is_Fut_Strong_75"].sum()) if "Is_Fut_Strong_75" in df else 0,
+        "bb_kc_squeeze_on_count": int((df["BB_KC_Dot_D"] == "BLACK").sum()) if "BB_KC_Dot_D" in df else 0,
+        "bb_kc_fire_count": int(df["BB_KC_Fire_Any"].sum()) if "BB_KC_Fire_Any" in df else 0,
+        "bb_kc_confluence_count": int(df["BB_KC_Confluence_Boost"].sum()) if "BB_KC_Confluence_Boost" in df else 0,
     }
 
     return all_filtered, bullish_df, bearish_df, meta_stats

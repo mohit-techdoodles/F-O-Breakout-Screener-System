@@ -29,6 +29,7 @@ CONFIG: Dict[str, Any] = {
     "CONFLUENCE_TOL_PCT": 0.0075,   # 0.75% band for secondary support confluences
     "TIMEZONE": "Asia/Kolkata",     # Target exchange timezone
     "OPEN_AT_S1_FILTER": False,     # Optional: if True, requires Open <= Weekly_S1 * 1.005
+    "STRICT_MONDAY_DATE": None,     # Optional datetime.date: restricts scan strictly to this Monday
 }
 
 
@@ -205,6 +206,9 @@ def scan_monday_s1_from_data(
     except AttributeError:
         dow = df_1h.index.dayofweek
     mondays_1h = df_1h[(dow == 0) & (df_1h.index.hour == 9)]
+    strict_date = cfg.get("STRICT_MONDAY_DATE")
+    if strict_date is not None and not mondays_1h.empty:
+        mondays_1h = mondays_1h[mondays_1h.index.date == strict_date]
     if mondays_1h.empty:
         return None
 

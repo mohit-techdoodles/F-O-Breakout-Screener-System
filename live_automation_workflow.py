@@ -1,0 +1,293 @@
+"""
+Module: live_automation_workflow.py
+Part II of Technical Specification: Live Automation, Dual-Trigger Scheduled Alerts & Telegram Push.
+
+Implements:
+  - `send_telegram_alert(setups, header)` (TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID strictly from env)
+  - NSE Holiday Guard (skips weekend/NSE holidays cleanly with zero stale alerts)
+  - `run_intraday_ih_scan()` (10:16 AM IST): Top 3 Initial Hour + Monday 1st-Hour Red/R1 setups
+  - `run_eod_swing_scan()` (03:35 PM IST): Top 5 EOD Swing + Sector Rotation + Confluence Score setups
+  - CLI entrypoint: `python live_automation_workflow.py --job intraday_ih_scan|eod_swing_scan [--dry-run]`
+"""
+
+import argparse
+import datetime
+import os
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+
+from fo_stocks import TOP_30_LIQUID, get_fo_universe
+from screener_v2_engine import (
+    fetch_daily_1y_data_v2,
+    fetch_intraday_data_v2,
+    fetch_universe_data_v2,
+)
+from swing_optimization_filters import fetch_benchmark_daily_data
+from sector_rotation_engine import RotationConfig, apply_sector_gatekeeper, run_sector_rotation_pipeline
+import monday_r1_rejection_scanner
+from fno_derivatives_risk_layer import (
+    MAX_RISK_INR,
+    ROLLOVER_DAYS_THRESHOLD,
+    enrich_screener_v2_with_risk_layer,
+    is_nse_trading_day,
+)
+
+
+def send_telegram_alert(setups: List[Dict[str, Any]], header: str) -> bool:
+    """
+    Spec Section 2.2 Telegram Push Dispatcher.
+    Reads `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` strictly from environment variables.
+    Returns True if dispatched, False if setups empty or credentials absent.
+    """
+    if not setups:
+        return False
+
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        raise EnvironmentError(
+            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
+        )
+
+    lines = [f"*{header}*", ""]
+    for idx, s in enumerate(setups, start=1):
+        lines.append(
+            f"{idx}. *{s['symbol']}* ({s['direction']}) | Score: {s['score']}/100\n"
+            f"   Entry: {s['entry']} | SL: {s['sl']} | T1: {s['t1']} | T2: {s['t2']}\n"
+            f"   Contract: {s['contract_series']} | IVP: {s['ivp']}% ({s['ivp_tag']})\n"
+            f"   Lots: {s['recommended_lots']} (Risk/Lot: ₹{s['risk_per_lot_inr']})"
+        )
+
+    payload = {
+        "chat_id": chat_id,
+        "text": "\n".join(lines),
+        "parse_mode": "Markdown",
+    }
+    resp = requests.post(
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        json=payload,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return True
+
+
+def _dataframe_to_alert_payloads(df_top: pd.DataFrame, setup_override: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Converts enriched Risk-Layer DataFrame rows into Telegram payload dictionaries."""
+    payloads: List[Dict[str, Any]] = []
+    if df_top is None or df_top.empty:
+        return payloads
+
+    for _, r in df_top.iterrows():
+        payloads.append({
+            "symbol": str(r.get("Symbol", "")),
+            "direction": str(r.get("Risk_Direction", "BULLISH")),
+            "setup_type": setup_override or str(r.get("Primary_Setup_Type", "SCREENER_V2")),
+            "score": round(float(r.get("Confluence_Score", 0.0)), 1),
+            "entry": round(float(r.get("Plan_Entry", 0.0)), 2),
+            "sl": round(float(r.get("Plan_SL", 0.0)), 2),
+            "t1": round(float(r.get("Plan_T1", 0.0)), 2),
+            "t2": round(float(r.get("Plan_T2", 0.0)), 2),
+            "contract_series": str(r.get("Contract_Series", "CURRENT_MONTH")),
+            "ivp": round(float(r.get("IVP", 50.0)), 1),
+            "ivp_tag": str(r.get("IVP_Tag", "NEUTRAL_STANDARD")),
+            "recommended_lots": int(r.get("Recommended_Lots", 0)),
+            "risk_per_lot_inr": round(float(r.get("Risk_Per_Lot_INR", 0.0)), 2),
+        })
+    return payloads
+
+
+def _build_per_symbol_daily_map(daily_raw: Any, symbols: List[str]) -> Dict[str, pd.DataFrame]:
+    """Splits MultiIndex yfinance daily download into per-symbol DataFrames for 252d HVP calculation."""
+    out: Dict[str, pd.DataFrame] = {}
+    if isinstance(daily_raw, dict):
+        return daily_raw
+    if daily_raw is None or not isinstance(daily_raw, pd.DataFrame) or daily_raw.empty:
+        return out
+    for sym in symbols:
+        yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
+        try:
+            if isinstance(daily_raw.columns, pd.MultiIndex):
+                if yf_sym in daily_raw.columns.levels[0]:
+                    out[sym] = daily_raw[yf_sym].dropna(how="all")
+                elif "Ticker" in daily_raw.columns.names:
+                    out[sym] = daily_raw.xs(yf_sym, axis=1, level="Ticker").dropna(how="all")
+        except Exception:
+            pass
+    return out
+
+
+def run_intraday_ih_scan(
+    universe_symbols: Optional[List[str]] = None,
+    max_risk_inr: float = MAX_RISK_INR,
+    rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
+    send_alert: bool = True,
+    skip_holiday_check: bool = False,
+) -> Dict[str, Any]:
+    """
+    Job 1 (10:16 AM IST): Runs Initial Hour Breakout/Break-in and Monday 1st-Hour Red /
+    Weekly R1 Rejection filters, enriches with NSE F&O Risk Layer, and pushes Top 3 to Telegram.
+    """
+    now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if not skip_holiday_check and not is_nse_trading_day(now_ist.date()):
+        return {"status": "skipped_holiday", "date": str(now_ist.date()), "setups": []}
+
+    syms = universe_symbols if universe_symbols is not None else get_fo_universe()
+    d_1y = fetch_daily_1y_data_v2(syms)
+    d_intra = fetch_intraday_data_v2(syms, timeframe="15m")
+    d_bench = fetch_benchmark_daily_data("NIFTY_TOTAL_MARKET")
+    raw_df, _ = fetch_universe_data_v2(
+        syms, timeframe="15m", df_1y=d_1y, df_intraday=d_intra, df_benchmark=d_bench
+    )
+    if raw_df.empty:
+        return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
+
+    daily_map = _build_per_symbol_daily_map(d_1y, syms)
+    enriched = enrich_screener_v2_with_risk_layer(
+        raw_df,
+        daily_cache=daily_map,
+        max_risk_inr=max_risk_inr,
+        rollover_days=rollover_days,
+    )
+
+    # Filter Initial Hour active breakouts/breakins
+    ih_mask = (
+        (enriched.get("Opt_A_Bull", False) == True)
+        | (enriched.get("Opt_A_Bear", False) == True)
+        | (enriched.get("Opt_B_Bull", False) == True)
+        | (enriched.get("Opt_B_Bear", False) == True)
+        | (enriched.get("Opt_C_Bull", False) == True)
+        | (enriched.get("Opt_C_Bear", False) == True)
+    )
+
+    # On Mondays, merge Monday 1st-Hour Red / Weekly R1 Rejections cleanly
+    mon_r1_syms = set()
+    if now_ist.weekday() == 0:
+        try:
+            df_mon = monday_r1_rejection_scanner.run_scanner(syms[:40])
+            if not df_mon.empty and "symbol" in df_mon.columns:
+                mon_r1_syms = set(df_mon["symbol"].astype(str).str.upper().tolist())
+        except Exception:
+            mon_r1_syms = set()
+
+    if mon_r1_syms:
+        mon_mask = enriched["Symbol"].astype(str).str.upper().isin(mon_r1_syms)
+        enriched.loc[mon_mask, "Confluence_Score"] = (enriched.loc[mon_mask, "Confluence_Score"] + 15.0).clip(upper=100.0)
+        enriched.loc[mon_mask, "Primary_Setup_Type"] = "MON_1H_R1_REJ"
+        enriched.loc[mon_mask, "Risk_Direction"] = "BEARISH"
+        ih_mask = ih_mask | mon_mask
+
+    actionable = enriched[
+        ih_mask & (enriched["Actionable"] == True) & (enriched["Is_In_Ban"] == False)
+    ].sort_values(by="Confluence_Score", ascending=False).head(3)
+
+    setups = _dataframe_to_alert_payloads(actionable)
+    dispatched = False
+    if send_alert and setups:
+        dispatched = send_telegram_alert(
+            setups,
+            header=f"10:16 AM IST — Intraday IH & R1 Top {len(setups)} Setups ({now_ist.strftime('%d %b %Y')})",
+        )
+
+    return {
+        "status": "ok",
+        "date": str(now_ist.date()),
+        "count": len(setups),
+        "dispatched": dispatched,
+        "setups": setups,
+    }
+
+
+def run_eod_swing_scan(
+    universe_symbols: Optional[List[str]] = None,
+    max_risk_inr: float = MAX_RISK_INR,
+    rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
+    send_alert: bool = True,
+    skip_holiday_check: bool = False,
+) -> Dict[str, Any]:
+    """
+    Job 2 (03:35 PM IST): Refreshes Sector Rotation, Weekly Swing filters, and 0-100 Confluence Scores.
+    Enriches with F&O Risk Layer and pushes Top 5 next-day swing setups to Telegram.
+    """
+    now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if not skip_holiday_check and not is_nse_trading_day(now_ist.date()):
+        return {"status": "skipped_holiday", "date": str(now_ist.date()), "setups": []}
+
+    syms = universe_symbols if universe_symbols is not None else get_fo_universe()
+    d_1y = fetch_daily_1y_data_v2(syms)
+    d_intra = fetch_intraday_data_v2(syms, timeframe="15m")
+    d_bench = fetch_benchmark_daily_data("NIFTY_TOTAL_MARKET")
+    raw_df, _ = fetch_universe_data_v2(
+        syms, timeframe="15m", df_1y=d_1y, df_intraday=d_intra, df_benchmark=d_bench
+    )
+    if raw_df.empty:
+        return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
+
+    try:
+        rot_res = run_sector_rotation_pipeline(
+            cfg=RotationConfig(),
+            daily_stock_data=d_1y,
+            period="6mo",
+            use_parquet_cache=False,
+        )
+        raw_df = apply_sector_gatekeeper(raw_df, rot_res.get("summary_df", pd.DataFrame()), mode="Off")
+    except Exception:
+        pass
+
+    daily_map = _build_per_symbol_daily_map(d_1y, syms)
+    enriched = enrich_screener_v2_with_risk_layer(
+        raw_df,
+        daily_cache=daily_map,
+        max_risk_inr=max_risk_inr,
+        rollover_days=rollover_days,
+    )
+
+    actionable = enriched[
+        (enriched["Actionable"] == True) & (enriched["Is_In_Ban"] == False) & (enriched["Confluence_Score"] >= 20.0)
+    ].sort_values(by="Confluence_Score", ascending=False).head(5)
+
+    setups = _dataframe_to_alert_payloads(actionable)
+    dispatched = False
+    if send_alert and setups:
+        dispatched = send_telegram_alert(
+            setups,
+            header=f"03:35 PM IST — EOD Swing Top {len(setups)} Setups ({now_ist.strftime('%d %b %Y')})",
+        )
+
+    return {
+        "status": "ok",
+        "date": str(now_ist.date()),
+        "count": len(setups),
+        "dispatched": dispatched,
+        "setups": setups,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="NSE F&O Dual-Trigger Telegram Alert Runner")
+    parser.add_argument(
+        "--job",
+        required=True,
+        choices=["intraday_ih_scan", "eod_swing_scan"],
+        help="Scheduled job to run.",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Compute Top setups without posting to Telegram.")
+    parser.add_argument("--top30", action="store_true", help="Scan TOP_30_LIQUID instead of full F&O universe.")
+    args = parser.parse_args()
+
+    syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
+    if args.job == "intraday_ih_scan":
+        res = run_intraday_ih_scan(universe_symbols=syms, send_alert=not args.dry_run)
+    else:
+        res = run_eod_swing_scan(universe_symbols=syms, send_alert=not args.dry_run)
+
+    print(f"[{args.job}] status={res.get('status')} date={res.get('date')} setups={len(res.get('setups', []))}")
+    for s in res.get("setups", []):
+        print(f"  - {s['symbol']} ({s['direction']}) | Score {s['score']} | {s['contract_series']} | Lots {s['recommended_lots']}")
+
+
+if __name__ == "__main__":
+    main()

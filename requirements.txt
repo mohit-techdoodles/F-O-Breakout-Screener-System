@@ -7,4 +7,6 @@ requests>=2.31.0
 pytz
 scipy>=1.10.0
 matplotlib>=3.7.0
+gspread>=6.0.0
+google-auth>=2.20.0
 

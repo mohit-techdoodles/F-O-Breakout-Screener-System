@@ -335,6 +335,7 @@ with tab_tbl:
     
     styler_obj = display_df.style.format(format_dict)
     try:
+        import matplotlib  # noqa: F401
         styler_obj = styler_obj.background_gradient(
             subset=["mansfield_rs", "composite_rs_score"],
             cmap="RdYlGn",
