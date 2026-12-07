@@ -206,6 +206,12 @@ class TestFnoRiskLayerAndAutomation(unittest.TestCase):
             self.assertEqual(run_intraday_ih_scan()["status"], "skipped_holiday")
             self.assertEqual(run_eod_swing_scan()["status"], "skipped_holiday")
 
+    def test_vol_deriv_empty_fallback_has_full_schema(self):
+        import screener_v2_engine as sv2
+        empty_res = sv2.calculate_volume_and_derivatives_v2(pd.DataFrame(), curr_day_vol=0.0, ltp=100.0, prev_close=100.0)
+        for req_key in ("oi_change_pct", "oi_2d_pct", "oi_3d_pct", "oi_5d_pct", "oi_t1_pct", "oi_t2_pct", "oi_t3_pct", "oi_t4_pct"):
+            self.assertIn(req_key, empty_res)
+
 
 if __name__ == "__main__":
     unittest.main()

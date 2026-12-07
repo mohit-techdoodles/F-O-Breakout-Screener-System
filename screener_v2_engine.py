@@ -9,6 +9,7 @@ Technical Specifications based on Screener Architecture V2.0 (November 2026):
 
 import calendar
 import datetime
+import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple, Any
 from zoneinfo import ZoneInfo
@@ -565,7 +566,7 @@ def calculate_volume_and_derivatives_v2(
       * Long Unwinding: LTP_Change < 0 AND OI_Change < 0
       * Put-Call Ratio (PCR): Total Put OI / Total Call OI. Squeeze: PCR < 0.6 (oversold) or PCR > 1.2 (bullish).
     """
-    if daily_df.empty or len(daily_df) < 5:
+    if daily_df is None or daily_df.empty or len(daily_df) < 5:
         return {
             "rvol": 1.0,
             "volume_sma30": 0.0,
@@ -574,6 +575,13 @@ def calculate_volume_and_derivatives_v2(
             "is_high_delivery": False,
             "ltp_change_pct": 0.0,
             "oi_change_pct": 0.0,
+            "oi_2d_pct": 0.0,
+            "oi_3d_pct": 0.0,
+            "oi_5d_pct": 0.0,
+            "oi_t1_pct": 0.0,
+            "oi_t2_pct": 0.0,
+            "oi_t3_pct": 0.0,
+            "oi_t4_pct": 0.0,
             "oi_buildup": "Neutral",
             "pcr": 1.0,
             "pcr_condition": "Neutral"
@@ -888,38 +896,39 @@ def download_chunked(
     interval: str, 
     group_by: str = "ticker", 
     chunk_size: int = 60,
-    max_workers: int = 4
+    max_workers: int = 1
 ) -> pd.DataFrame:
     """
-    Downloads market data in parallel chunks to prevent Yahoo Finance HTTP 429
-    rate limits and socket thread pool exhaustion on large universes.
+    Downloads market data in chunks to prevent Yahoo Finance HTTP 429 rate limits
+    and yfinance SQLite tz-cache thread locking (`database is locked`).
     """
     if not tickers:
         return pd.DataFrame()
 
-    if len(tickers) <= chunk_size:
-        try:
-            return yf.download(tickers, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
-        except Exception:
-            return pd.DataFrame()
+    use_threads = os.environ.get("GITHUB_ACTIONS", "").lower() != "true"
 
-    chunks = [tickers[i:i + chunk_size] for i in range(0, len(tickers), chunk_size)]
-    
     def _fetch_single_chunk(c: List[str]) -> pd.DataFrame:
         try:
-            df = yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
+            df = yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=use_threads)
             if df is not None and not df.empty:
                 return df
         except Exception:
             pass
-        # Retry once on failure
+        # Retry sequentially (threads=False) to avoid SQLite `database is locked` contention
         try:
-            return yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
+            return yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=False)
         except Exception:
             return pd.DataFrame()
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
-        results = list(executor.map(_fetch_single_chunk, chunks))
+    if len(tickers) <= chunk_size:
+        return _fetch_single_chunk(tickers)
+
+    chunks = [tickers[i:i + chunk_size] for i in range(0, len(tickers), chunk_size)]
+    if max_workers <= 1:
+        results = [_fetch_single_chunk(c) for c in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
+            results = list(executor.map(_fetch_single_chunk, chunks))
 
     valid_dfs = [df for df in results if df is not None and not df.empty]
     if not valid_dfs:
@@ -1279,25 +1288,25 @@ def fetch_universe_data_v2(
             "Opt_C_Bear": mtf_info["opt_c_bear"],
             "Opt_C_Breakin": mtf_info["opt_c_breakin"],
             # Section 2: Volume & F&O
-            "RVOL": vol_deriv["rvol"],
-            "Volume_SMA30": vol_deriv["volume_sma30"],
-            "Is_RVOL_Valid": vol_deriv["is_rvol_valid"],
-            "RVOL_Tag": f"🔥 {vol_deriv['rvol']}x" if vol_deriv["is_rvol_valid"] else f"{vol_deriv['rvol']}x",
-            "Delivery%": vol_deriv["delivery_pct"],
-            "Is_High_Delivery": vol_deriv["is_high_delivery"],
-            "Delivery_Tag": f"🚚 {vol_deriv['delivery_pct']}%" if vol_deriv["is_high_delivery"] else f"{vol_deriv['delivery_pct']}%",
-            "OI_Change%": vol_deriv["oi_change_pct"],
-            "OI_1D%": vol_deriv["oi_change_pct"],
-            "OI_2D%": vol_deriv["oi_2d_pct"],
-            "OI_3D%": vol_deriv["oi_3d_pct"],
-            "OI_5D%": vol_deriv["oi_5d_pct"],
-            "OI_T1%": vol_deriv["oi_t1_pct"],
-            "OI_T2%": vol_deriv["oi_t2_pct"],
-            "OI_T3%": vol_deriv["oi_t3_pct"],
-            "OI_T4%": vol_deriv["oi_t4_pct"],
-            "OI_Buildup": vol_deriv["oi_buildup"],
-            "PCR": vol_deriv["pcr"],
-            "PCR_Condition": vol_deriv["pcr_condition"],
+            "RVOL": vol_deriv.get("rvol", 1.0),
+            "Volume_SMA30": vol_deriv.get("volume_sma30", 0),
+            "Is_RVOL_Valid": vol_deriv.get("is_rvol_valid", False),
+            "RVOL_Tag": f"🔥 {vol_deriv.get('rvol', 1.0)}x" if vol_deriv.get("is_rvol_valid", False) else f"{vol_deriv.get('rvol', 1.0)}x",
+            "Delivery%": vol_deriv.get("delivery_pct", 45.0),
+            "Is_High_Delivery": vol_deriv.get("is_high_delivery", False),
+            "Delivery_Tag": f"🚚 {vol_deriv.get('delivery_pct', 45.0)}%" if vol_deriv.get("is_high_delivery", False) else f"{vol_deriv.get('delivery_pct', 45.0)}%",
+            "OI_Change%": vol_deriv.get("oi_change_pct", 0.0),
+            "OI_1D%": vol_deriv.get("oi_change_pct", 0.0),
+            "OI_2D%": vol_deriv.get("oi_2d_pct", 0.0),
+            "OI_3D%": vol_deriv.get("oi_3d_pct", 0.0),
+            "OI_5D%": vol_deriv.get("oi_5d_pct", 0.0),
+            "OI_T1%": vol_deriv.get("oi_t1_pct", 0.0),
+            "OI_T2%": vol_deriv.get("oi_t2_pct", 0.0),
+            "OI_T3%": vol_deriv.get("oi_t3_pct", 0.0),
+            "OI_T4%": vol_deriv.get("oi_t4_pct", 0.0),
+            "OI_Buildup": vol_deriv.get("oi_buildup", "Neutral"),
+            "PCR": vol_deriv.get("pcr", 1.0),
+            "PCR_Condition": vol_deriv.get("pcr_condition", "Neutral"),
             # Section 3: Weekly Pivot & Money Zone Matrix
             "Next_W_Pivot": weekly_mz["next_w_pivot"],
             "Next_W_High_CPR": weekly_mz["next_w_high_cpr"],
