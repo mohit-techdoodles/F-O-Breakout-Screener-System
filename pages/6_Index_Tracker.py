@@ -380,11 +380,6 @@ with tab1:
         disp_perf["Index / Sector"] = df_filtered["Index_Name"]
         disp_perf["Category"] = df_filtered["Group"]
         disp_perf["Spot Close"] = df_filtered["LTP"].map(_fmt_num)
-        disp_perf["1D %"] = df_filtered["1D%"].map(_fmt_pct)
-        disp_perf["1W %"] = df_filtered["1W%"].map(_fmt_pct)
-        disp_perf["1M %"] = df_filtered["1M%"].map(_fmt_pct)
-        disp_perf["3M %"] = df_filtered["3M%"].map(_fmt_pct)
-        disp_perf["1Y %"] = df_filtered["1Y%"].map(_fmt_pct)
         disp_perf["From 52W High %"] = df_filtered["Dist_52W_High%"].map(_fmt_pct)
         disp_perf["EMA Score"] = df_filtered["EMA_Score"]
         disp_perf["Trend Bias"] = df_filtered["Trend_Bias"]
