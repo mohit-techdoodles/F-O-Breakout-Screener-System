@@ -3,9 +3,10 @@ Multi-Page Screener Module: Monthly R2 / S2 + Weekly Pivot Scanner (Page 8)
 File: pages/8_Monthly_R2_S2_Weekly_Pivot.py
 
 Implements:
-  1. Setup 1: Last Completed Month Closing >= Last Month MR2 + Current Month Weekly Pivot Touched.
+  1. Setup 1: Last Completed Month Closing >= Last Month MR2 + Current Week Daily Close
+              On/Above Current Week Weekly Pivot (within tolerance).
   2. Setup 2: Last Completed Month Closing <= Last Month MS2 (or Broad Touched MS2) +
-              Any Week in Current Month Closed >= Weekly Pivot (using Live LTP for running week).
+              Current Week Daily Close On/Above Current Week Weekly Pivot (using Live LTP for active session).
 """
 
 import datetime
@@ -117,12 +118,12 @@ else:
     universe_symbols = get_fo_universe()
 
 tol_pct = st.sidebar.slider(
-    "Weekly Pivot Touch Tolerance %",
-    min_value=0.10,
+    "Weekly Pivot 'On' Tolerance %",
+    min_value=0.00,
     max_value=2.50,
     value=0.50,
     step=0.05,
-    help="Tolerance band for Setup 1 Weekly Pivot (PP) touch inside the current month."
+    help="Tolerance below Weekly Pivot (PP) allowed to count as closing 'on' Weekly PP (`Daily Close >= W-PP * (1 - tol)`). Set 0% for strict `>= W-PP`."
 ) / 100.0
 
 ms2_mode = st.sidebar.radio(
@@ -178,7 +179,7 @@ prev_m_lbl = df_raw["Prev_Month_Label"].iloc[0]
 st.title("🎯 Monthly R2 / S2 + Weekly Pivot Scanner")
 st.caption(
     f"🗓️ **Current Month:** {curr_m_lbl} | **Last Completed Month:** {last_m_lbl} "
-    f"(MR2/MS2 from {prev_m_lbl} OHLC) | **Touch Tolerance:** ±{tol_pct * 100:.2f}%"
+    f"(MR2/MS2 from {prev_m_lbl} OHLC) | **Current Week Rule:** Any trading day Daily Close / Live LTP `>= Weekly PP` (Tol: -{tol_pct * 100:.2f}%)"
 )
 
 use_broad_s2 = ms2_mode.startswith("Broad")
@@ -202,14 +203,14 @@ with k1:
 with k2:
     st.markdown(f"""
     <div class="metric-card">
-        <div class="metric-lbl">Setup 1: MR2 + W-PP Touch</div>
+        <div class="metric-lbl">Setup 1: MR2 + Daily >= W-PP</div>
         <div class="metric-val" style="color: #10B981;">{len(df_s1)}</div>
     </div>
     """, unsafe_allow_html=True)
 with k3:
     st.markdown(f"""
     <div class="metric-card">
-        <div class="metric-lbl">Setup 2: MS2 + W-PP Close</div>
+        <div class="metric-lbl">Setup 2: MS2 + Daily >= W-PP</div>
         <div class="metric-val" style="color: #F59E0B;">{len(df_s2)}</div>
     </div>
     """, unsafe_allow_html=True)
@@ -224,19 +225,20 @@ with k4:
 
 # ----------------- Main 2-Tab Interface -----------------
 tab1, tab2 = st.tabs([
-    f"🚀 Setup 1: MR2 Close + Weekly Pivot Touch ({len(df_s1)})",
-    f"🔄 Setup 2: MS2 + Weekly Pivot Close Any Week ({len(df_s2)})"
+    f"🚀 Setup 1: MR2 + Daily Close >= Weekly PP ({len(df_s1)})",
+    f"🔄 Setup 2: MS2 + Daily Close >= Weekly PP ({len(df_s2)})"
 ])
 
 with tab1:
-    st.markdown(f"### 🚀 Setup 1: {last_m_lbl} MR2 Close + {curr_m_lbl} Weekly Pivot Touched")
+    st.markdown(f"### 🚀 Setup 1: {last_m_lbl} MR2 Close + Current Week Daily Close On/Above Weekly PP")
     st.markdown(
         f"Qualifies stocks whose **{last_m_lbl} Closing** was **at or above `Last-M MR2`**, "
-        f"AND whose daily/live price inside **{curr_m_lbl}** touched that week's **Weekly Pivot (PP)** within `±{tol_pct * 100:.2f}%`."
+        f"AND where **any trading day's Daily Close (or Live LTP) in the current week** finished **on or above `Weekly Pivot (PP)`** "
+        f"(`>= W-PP` with `-{tol_pct * 100:.2f}%` 'on' buffer)."
     )
 
     if df_s1.empty:
-        st.info(f"⚪ No stocks currently satisfy both **{last_m_lbl} Close >= MR2** and **{curr_m_lbl} Weekly Pivot Touch**.")
+        st.info(f"⚪ No stocks currently satisfy both **{last_m_lbl} Close >= MR2** and **Current Week Daily Close >= Weekly PP**.")
     else:
         disp_s1 = pd.DataFrame()
         disp_s1["Symbol"] = df_s1["Symbol"]
@@ -244,19 +246,19 @@ with tab1:
         disp_s1["Chg %"] = df_s1["Chg%"].map(_fmt_pct)
         disp_s1[f"{last_m_lbl} Close (₹)"] = df_s1["Last_M_Close"].map(_fmt_inr)
         disp_s1[f"{last_m_lbl} MR2 (₹)"] = df_s1["Last_M_MR2"].map(_fmt_inr)
-        disp_s1["Touch Date"] = df_s1["Setup1_Touch_Date"]
-        disp_s1["Touched Week"] = df_s1["Setup1_Week_Label"]
+        disp_s1["Qualifying Date"] = df_s1["Setup1_Touch_Date"]
+        disp_s1["Close Source"] = df_s1["Setup1_Close_Source"]
         disp_s1["Weekly Pivot PP (₹)"] = df_s1["Setup1_Weekly_PP"].map(_fmt_inr)
-        disp_s1["Week Low (₹)"] = df_s1["Setup1_Week_Low"].map(_fmt_inr)
-        disp_s1["Week High (₹)"] = df_s1["Setup1_Week_High"].map(_fmt_inr)
-        disp_s1["LTP vs W-PP %"] = df_s1["Setup1_Dist_WPP%"].map(_fmt_pct)
+        disp_s1["Daily Close / Live (₹)"] = df_s1["Setup1_Daily_Close"].map(_fmt_inr)
+        disp_s1["Close vs W-PP %"] = df_s1["Setup1_Dist_WPP%"].map(_fmt_pct)
+        disp_s1["Current Week"] = df_s1["Setup1_Week_Label"]
 
         st.dataframe(disp_s1, width="stretch", hide_index=True)
 
         st.download_button(
-            label="📥 Export Setup 1 (MR2 + Weekly Pivot Touch) CSV",
+            label="📥 Export Setup 1 (MR2 + Daily Close >= Weekly PP) CSV",
             data=disp_s1.to_csv(index=False).encode("utf-8"),
-            file_name=f"setup1_mr2_close_weekly_pivot_touch_{datetime.date.today()}.csv",
+            file_name=f"setup1_mr2_daily_close_weekly_pivot_{datetime.date.today()}.csv",
             mime="text/csv",
             key="dl_setup1_csv",
         )
@@ -272,19 +274,20 @@ with tab1:
                 f"{last_m_lbl} Close (₹)": df_mr2_all["Last_M_Close"].map(_fmt_inr),
                 f"{last_m_lbl} MR2 (₹)": df_mr2_all["Last_M_MR2"].map(_fmt_inr),
                 "Active Weekly PP (₹)": df_mr2_all["Curr_Weekly_PP"].map(_fmt_inr),
-                "W-PP Touched This Month?": df_mr2_all["Is_Curr_M_WPP_Touched"].map(lambda x: "✅ Yes" if x else "⏳ Waiting Pullback"),
+                "Daily Close >= W-PP This Week?": df_mr2_all["Is_Curr_W_WPP_Daily_Match"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
             })
             st.dataframe(d_mr2, width="stretch", hide_index=True)
 
 with tab2:
-    st.markdown(f"### 🔄 Setup 2: {last_m_lbl} MS2 + Weekly Pivot Close Any Week ({curr_m_lbl})")
+    st.markdown(f"### 🔄 Setup 2: {last_m_lbl} MS2 + Current Week Daily Close On/Above Weekly PP")
     st.markdown(
         f"Qualifies stocks matching the **Monthly S2 (`MS2`)** condition ({'Closed <= Last-M MS2' if not use_broad_s2 else 'Closed or Touched MS2'}), "
-        f"AND closing **on or above `Weekly Pivot (PP)`** in any week of **{curr_m_lbl}** (live LTP evaluated for the active week)."
+        f"AND where **any trading day's Daily Close (or Live LTP) in the current week** finished **on or above `Weekly Pivot (PP)`** "
+        f"(`>= W-PP` with `-{tol_pct * 100:.2f}%` 'on' buffer)."
     )
 
     if df_s2.empty:
-        st.info(f"⚪ No stocks currently satisfy both the **MS2 Condition** and **Weekly Close >= Weekly PP** in **{curr_m_lbl}**.")
+        st.info(f"⚪ No stocks currently satisfy both the **MS2 Condition** and **Current Week Daily Close >= Weekly PP**.")
     else:
         disp_s2 = pd.DataFrame()
         disp_s2["Symbol"] = df_s2["Symbol"]
@@ -293,18 +296,19 @@ with tab2:
         disp_s2["MS2 Match Type"] = df_s2["MS2_Trigger_Reason"]
         disp_s2[f"{last_m_lbl} Close (₹)"] = df_s2["Last_M_Close"].map(_fmt_inr)
         disp_s2[f"{last_m_lbl} MS2 (₹)"] = df_s2["Last_M_MS2"].map(_fmt_inr)
-        disp_s2["Qualifying Week"] = df_s2["Setup2_Week_Label"]
+        disp_s2["Qualifying Date"] = df_s2["Setup2_Match_Date"]
         disp_s2["Close Source"] = df_s2["Setup2_Close_Source"]
         disp_s2["Weekly Pivot PP (₹)"] = df_s2["Setup2_Weekly_PP"].map(_fmt_inr)
-        disp_s2["Week Close / Live (₹)"] = df_s2["Setup2_Week_Close"].map(_fmt_inr)
+        disp_s2["Daily Close / Live (₹)"] = df_s2["Setup2_Week_Close"].map(_fmt_inr)
         disp_s2["Close vs W-PP %"] = df_s2["Setup2_Dist_WPP%"].map(_fmt_pct)
+        disp_s2["Current Week"] = df_s2["Setup2_Week_Label"]
 
         st.dataframe(disp_s2, width="stretch", hide_index=True)
 
         st.download_button(
-            label="📥 Export Setup 2 (MS2 + Weekly Pivot Close) CSV",
+            label="📥 Export Setup 2 (MS2 + Daily Close >= Weekly PP) CSV",
             data=disp_s2.to_csv(index=False).encode("utf-8"),
-            file_name=f"setup2_ms2_weekly_pivot_close_{datetime.date.today()}.csv",
+            file_name=f"setup2_ms2_daily_close_weekly_pivot_{datetime.date.today()}.csv",
             mime="text/csv",
             key="dl_setup2_csv",
         )
@@ -322,6 +326,6 @@ with tab2:
                 f"{last_m_lbl} Close (₹)": df_ms2_all["Last_M_Close"].map(_fmt_inr),
                 f"{last_m_lbl} MS2 (₹)": df_ms2_all["Last_M_MS2"].map(_fmt_inr),
                 "Active Weekly PP (₹)": df_ms2_all["Curr_Weekly_PP"].map(_fmt_inr),
-                "Closed >= W-PP Any Week?": df_ms2_all["Has_Curr_M_WPP_Close"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
+                "Daily Close >= W-PP This Week?": df_ms2_all["Is_Curr_W_WPP_Daily_Match"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
             })
             st.dataframe(d_ms2, width="stretch", hide_index=True)

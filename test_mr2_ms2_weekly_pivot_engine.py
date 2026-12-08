@@ -43,15 +43,13 @@ def _build_three_month_daily_bars(
 
 
 class TestMr2Ms2WeeklyPivotEngine(unittest.TestCase):
-    def test_setup1_mr2_close_and_curr_month_weekly_pivot_touch(self):
+    def test_setup1_mr2_close_and_curr_week_daily_close_on_or_above_wpp(self):
         # Oct: H=110, L=95, C=102 -> PP=102.33, R2 = 102.33 + 15 = 117.33
         # Nov close = 122.0 >= 117.33 (Passes Last-M MR2 Close)
-        # In _build_three_month_daily_bars, week ending Nov 27 has H=122.5, L=101.5, C=112.0 -> Dec W1 Weekly PP = 112.0
+        # Week ending Nov 27 has H=122.5, L=101.5, C=112.0 -> Dec W1 Weekly PP = 112.0
         dec_bars = [
-            ("2026-12-01", 121.0, 122.0, 111.5, 119.0),  # Low 111.5 <= Weekly PP (112.0) <= High 122.0 -> touched!
-            ("2026-12-02", 119.0, 123.0, 118.5, 122.5),
-            ("2026-12-03", 122.5, 124.0, 121.5, 123.5),
-            ("2026-12-04", 123.5, 125.0, 122.5, 124.0),
+            ("2026-12-01", 111.0, 120.0, 110.5, 111.6),  # "On" Weekly PP within 0.5% tol (111.6 >= 112*0.995 = 111.44)
+            ("2026-12-02", 112.0, 115.0, 110.0, 110.5),  # Below W-PP
         ]
         df_d = _build_three_month_daily_bars(
             oct_range=(100.0, 110.0, 95.0, 102.0),
@@ -60,21 +58,28 @@ class TestMr2Ms2WeeklyPivotEngine(unittest.TestCase):
         )
         oct_piv = _compute_floor_pivot_dict(110.0, 95.0, 102.0)
         res = evaluate_stock_mr2_ms2_weekly_pivot(
-            "TESTMR2", df_d, tol_pct=0.005, target_date=pd.Timestamp("2026-12-04")
+            "TESTMR2", df_d, tol_pct=0.005, target_date=pd.Timestamp("2026-12-02")
         )
         self.assertIsNotNone(res)
         self.assertEqual(res["Last_M_MR2"], oct_piv["R2"])
         self.assertTrue(res["Is_Last_M_MR2_Close"])
-        self.assertTrue(res["Is_Curr_M_WPP_Touched"])
+        self.assertTrue(res["Is_Curr_W_WPP_Daily_Match"])
         self.assertTrue(res["Is_Setup1_Match"])
         self.assertEqual(res["Setup1_Touch_Date"], "2026-12-01")
+        self.assertEqual(res["Setup1_Close_Source"], "Daily Close (2026-12-01)")
+        self.assertEqual(res["Setup1_Daily_Close"], 111.6)
         self.assertFalse(res["Is_Setup2_Strict"])
 
-    def test_setup1_fails_when_only_nov_touched_wpp_not_dec(self):
-        # Nov closed above MR2, but in Dec price gapped up and NEVER touched Weekly PP
+    def test_fails_when_daily_close_below_wpp_and_ignores_prior_week(self):
+        # Week 1 (Nov 30-Dec 4) has Low ~101.5 (Nov 30), High 127.0, Close 123.0 -> W2_PP ~117.17
+        # Week 2 (current week 2026-12-08) intraday highs touch 124 (> W2_PP), while Daily Close < W2_PP*(1-tol)
         dec_bars = [
-            ("2026-12-01", 125.0, 127.0, 124.0, 126.0),
-            ("2026-12-02", 126.0, 128.0, 125.5, 127.5),
+            ("2026-12-01", 121.0, 124.0, 120.0, 123.0),
+            ("2026-12-02", 123.0, 125.0, 122.0, 124.0),
+            ("2026-12-03", 124.0, 126.0, 122.0, 125.0),
+            ("2026-12-04", 125.0, 127.0, 121.0, 123.0),
+            ("2026-12-07", 120.0, 125.0, 114.0, 115.0),  # Intraday > W2_PP, but Daily Close 115 < 117.17
+            ("2026-12-08", 115.5, 124.0, 113.0, 114.5),  # Daily Close 114.5 < 117.17 -> Must FAIL current week!
         ]
         df_d = _build_three_month_daily_bars(
             oct_range=(100.0, 110.0, 95.0, 102.0),
@@ -82,10 +87,10 @@ class TestMr2Ms2WeeklyPivotEngine(unittest.TestCase):
             dec_bars=dec_bars,
         )
         res = evaluate_stock_mr2_ms2_weekly_pivot(
-            "NOMATCH", df_d, tol_pct=0.005, target_date=pd.Timestamp("2026-12-04")
+            "NOMATCH", df_d, tol_pct=0.005, target_date=pd.Timestamp("2026-12-08")
         )
         self.assertTrue(res["Is_Last_M_MR2_Close"])
-        self.assertFalse(res["Is_Curr_M_WPP_Touched"])
+        self.assertFalse(res["Is_Curr_W_WPP_Daily_Match"])
         self.assertFalse(res["Is_Setup1_Match"])
 
     def test_setup2_ms2_close_and_live_price_reclaim_weekly_pivot(self):
@@ -93,7 +98,7 @@ class TestMr2Ms2WeeklyPivotEngine(unittest.TestCase):
         # Nov close = 84.0 <= 87.33 (Passes Last-M MS2 Close)
         dec_bars = [
             ("2026-12-01", 84.0, 86.0, 83.5, 85.0),
-            ("2026-12-04", 85.0, 92.0, 84.5, 91.5),  # Live close 91.5 reclaims above Weekly PP (~87.7)
+            ("2026-12-04", 85.0, 92.0, 84.5, 86.0),  # Daily close below W_PP (~87.7), live LTP=93.0 above W_PP!
         ]
         df_d = _build_three_month_daily_bars(
             oct_range=(100.0, 110.0, 95.0, 102.0),
@@ -105,11 +110,12 @@ class TestMr2Ms2WeeklyPivotEngine(unittest.TestCase):
         )
         self.assertIsNotNone(res)
         self.assertTrue(res["Is_Last_M_MS2_Close"])
-        self.assertTrue(res["Has_Curr_M_WPP_Close"])
+        self.assertTrue(res["Is_Curr_W_WPP_Daily_Match"])
         self.assertTrue(res["Is_Setup2_Strict"])
         self.assertTrue(res["Is_Setup2_Broad"])
         self.assertEqual(res["Setup2_Week_Close"], 93.0)
-        self.assertEqual(res["Setup2_Close_Source"], "Live Price (Running Week)")
+        self.assertEqual(res["Setup2_Close_Source"], "Live LTP (2026-12-04)")
+        self.assertEqual(res["Setup2_Match_Date"], "2026-12-04")
 
     def test_scan_universe_with_dict_cache(self):
         dec1 = [("2026-12-01", 121.0, 122.0, 111.5, 119.0), ("2026-12-04", 119.0, 124.0, 118.0, 123.0)]

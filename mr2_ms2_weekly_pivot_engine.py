@@ -3,15 +3,16 @@ Module: mr2_ms2_weekly_pivot_engine.py
 Monthly R2 / S2 + Weekly Pivot Multi-Timeframe Scanner Engine.
 
 Implements Client-Confirmed Specifications:
-  1. Setup 1 (MR2 Close + Current Month Weekly Pivot Touched):
+  1. Setup 1 (MR2 Close + Current Week Daily Close On/Above Weekly Pivot):
      - Last completed month's closing candle >= Last Month's Monthly R2 (MR2),
-       AND inside the current calendar month, price touched any week's Weekly Pivot (PP)
-       within `tol_pct` (Option A pullback touch).
-  2. Setup 2 (MS2 + Weekly Pivot Reclaim Close Any Week):
+       AND any trading day's Daily Close (or Live LTP for active session) in the
+       current week is on or above the current week's Weekly Pivot (PP) within `tol_pct`
+       (`day_close >= curr_weekly_pp * (1 - tol_pct)`).
+  2. Setup 2 (MS2 Condition + Current Week Daily Close On/Above Weekly Pivot):
      - Last completed month closed <= Last Month's Monthly S2 (MS2)
        [optional broad toggle: or low touched/traded below Last/Active MS2],
-       AND any week inside the current calendar month closed >= its Weekly Pivot (PP),
-       evaluating live price (LTP) for the currently running week.
+       AND any trading day's Daily Close (or Live LTP for active session) in the
+       current week is on or above the current week's Weekly Pivot (PP) within `tol_pct`.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -127,37 +128,44 @@ def evaluate_stock_mr2_ms2_weekly_pivot(
         else curr_price
     )
 
-    # Setup 1: Monthly R2 Close last month + Weekly PP touched inside current month
-    is_last_m_mr2_close = bool(last_m_close >= last_m_mr2)
-    s1_touches: List[Dict[str, Any]] = []
+    # Active trading week (strictly up to ref_date) and its Weekly Pivot from prior completed week
+    curr_w_p = df_up_to_ref.index[-1].to_period("W-FRI")
+    curr_weekly_pp = weekly_pp_map.get(curr_w_p, np.nan)
+    curr_w_bars = df_up_to_ref[df_up_to_ref.index.to_period("W-FRI") == curr_w_p]
+    curr_w_label = f"Week Ending {curr_w_p.end_time.strftime('%Y-%m-%d')}"
 
-    if not curr_m_daily.empty:
-        last_curr_m_ts = curr_m_daily.index[-1]
-        for dt_ts, bar in curr_m_daily.iterrows():
-            w_p = dt_ts.to_period("W-FRI")
-            w_pp = weekly_pp_map.get(w_p)
-            if w_pp is None or w_pp <= 0:
-                continue
-            b_high = max(float(bar["High"]), curr_price) if dt_ts == last_curr_m_ts else float(bar["High"])
-            b_low = min(float(bar["Low"]), curr_price) if dt_ts == last_curr_m_ts else float(bar["Low"])
-            if b_low <= w_pp * (1.0 + tol_pct) and b_high >= w_pp * (1.0 - tol_pct):
-                w_bars = df_up_to_ref[df_up_to_ref.index.to_period("W-FRI") == w_p]
-                w_high = max(float(w_bars["High"].max()), curr_price) if w_p == df_up_to_ref.index[-1].to_period("W-FRI") else float(w_bars["High"].max())
-                w_low = min(float(w_bars["Low"].min()), curr_price) if w_p == df_up_to_ref.index[-1].to_period("W-FRI") else float(w_bars["Low"].min())
-                s1_touches.append({
-                    "touch_date": dt_ts.strftime("%Y-%m-%d"),
-                    "week_label": f"Week Ending {w_p.end_time.strftime('%Y-%m-%d')}",
-                    "weekly_pp": w_pp,
+    curr_w_matches: List[Dict[str, Any]] = []
+    if not curr_w_bars.empty and pd.notna(curr_weekly_pp) and curr_weekly_pp > 0:
+        last_curr_w_ts = curr_w_bars.index[-1]
+        w_high = max(float(curr_w_bars["High"].max()), curr_price)
+        w_low = min(float(curr_w_bars["Low"].min()), curr_price)
+        has_live_ltp = (ltp is not None and not np.isnan(ltp))
+
+        for dt_ts, bar in curr_w_bars.iterrows():
+            is_last_bar = (dt_ts == last_curr_w_ts)
+            match_date_str = dt_ts.strftime("%Y-%m-%d")
+            day_close = curr_price if (is_last_bar and has_live_ltp) else float(bar["Close"])
+            close_src = f"Live LTP ({match_date_str})" if (is_last_bar and has_live_ltp) else f"Daily Close ({match_date_str})"
+            if day_close >= float(curr_weekly_pp) * (1.0 - tol_pct):
+                curr_w_matches.append({
+                    "match_date": match_date_str,
+                    "week_label": curr_w_label + (" (Live)" if (is_last_bar and has_live_ltp) else ""),
+                    "weekly_pp": float(curr_weekly_pp),
+                    "daily_close": round(day_close, 2),
                     "week_low": round(w_low, 2),
                     "week_high": round(w_high, 2),
-                    "dist_wpp_pct": round(((curr_price - w_pp) / w_pp) * 100.0, 2),
+                    "dist_wpp_pct": round(((day_close - float(curr_weekly_pp)) / float(curr_weekly_pp)) * 100.0, 2),
+                    "close_source": close_src,
                 })
 
-    curr_m_wpp_touched = len(s1_touches) > 0
-    latest_s1 = s1_touches[-1] if s1_touches else None
-    is_setup1_match = bool(is_last_m_mr2_close and curr_m_wpp_touched)
+    curr_w_daily_on_or_above = len(curr_w_matches) > 0
+    latest_w_match = curr_w_matches[-1] if curr_w_matches else None
 
-    # Setup 2: Monthly S2 Condition + Any Week in Current Month Closes >= Weekly PP (Incl. Live Price)
+    # Setup 1: Monthly R2 Close last month + Current Week Daily Close On/Above Weekly PP
+    is_last_m_mr2_close = bool(last_m_close >= last_m_mr2)
+    is_setup1_match = bool(is_last_m_mr2_close and curr_w_daily_on_or_above)
+
+    # Setup 2: Monthly S2 Condition + Current Week Daily Close On/Above Weekly PP
     is_last_m_ms2_close = bool(last_m_close <= last_m_ms2)
     is_last_m_ms2_touch = bool(last_m_low <= last_m_ms2)
     is_active_ms2_touch = bool(curr_m_low <= active_ms2)
@@ -172,40 +180,13 @@ def evaluate_stock_mr2_ms2_weekly_pivot(
     else:
         ms2_trigger_reason = "None"
 
-    s2_closes: List[Dict[str, Any]] = []
-    if not curr_m_daily.empty:
-        running_week_p = df_up_to_ref.index[-1].to_period("W-FRI")
-        curr_m_weeks = list(dict.fromkeys(curr_m_daily.index.to_period("W-FRI")))
-        for w_p in curr_m_weeks:
-            w_pp = weekly_pp_map.get(w_p)
-            if w_pp is None or w_pp <= 0:
-                continue
-            w_bars = df_up_to_ref[df_up_to_ref.index.to_period("W-FRI") == w_p]
-            if w_bars.empty:
-                continue
-            is_running = (w_p == running_week_p)
-            w_close = curr_price if is_running else float(w_bars["Close"].iloc[-1])
-            w_low = min(float(w_bars["Low"].min()), w_close)
-            w_high = max(float(w_bars["High"].max()), w_close)
-            if w_close >= w_pp:
-                s2_closes.append({
-                    "week_label": f"Week Ending {w_p.end_time.strftime('%Y-%m-%d')}" + (" (Live)" if is_running else ""),
-                    "weekly_pp": w_pp,
-                    "week_close": round(w_close, 2),
-                    "week_low": round(w_low, 2),
-                    "week_high": round(w_high, 2),
-                    "dist_wpp_pct": round(((w_close - w_pp) / w_pp) * 100.0, 2),
-                    "close_source": "Live Price (Running Week)" if is_running else "Friday Weekly Close",
-                })
+    is_setup2_strict = bool(is_last_m_ms2_close and curr_w_daily_on_or_above)
+    is_setup2_broad = bool(is_ms2_broad and curr_w_daily_on_or_above)
 
-    has_wpp_reclaim_close = len(s2_closes) > 0
-    latest_s2 = s2_closes[-1] if s2_closes else None
-    is_setup2_strict = bool(is_last_m_ms2_close and has_wpp_reclaim_close)
-    is_setup2_broad = bool(is_ms2_broad and has_wpp_reclaim_close)
-
-    # Current week's Weekly PP for reference
-    curr_w_p = df_up_to_ref.index[-1].to_period("W-FRI")
-    curr_weekly_pp = weekly_pp_map.get(curr_w_p, np.nan)
+    fallback_dist = (
+        round(((curr_price - float(curr_weekly_pp)) / float(curr_weekly_pp)) * 100.0, 2)
+        if pd.notna(curr_weekly_pp) and curr_weekly_pp > 0 else np.nan
+    )
 
     return {
         "Symbol": symbol,
@@ -223,33 +204,34 @@ def evaluate_stock_mr2_ms2_weekly_pivot(
         "Curr_Weekly_PP": curr_weekly_pp,
         # Setup 1 outputs
         "Is_Last_M_MR2_Close": is_last_m_mr2_close,
-        "Is_Curr_M_WPP_Touched": curr_m_wpp_touched,
+        "Is_Curr_M_WPP_Touched": curr_w_daily_on_or_above,
+        "Is_Curr_W_WPP_Daily_Match": curr_w_daily_on_or_above,
         "Is_Setup1_Match": is_setup1_match,
-        "Setup1_Touch_Count": len(s1_touches),
-        "Setup1_Touch_Date": latest_s1["touch_date"] if latest_s1 else "—",
-        "Setup1_Week_Label": latest_s1["week_label"] if latest_s1 else "—",
-        "Setup1_Weekly_PP": latest_s1["weekly_pp"] if latest_s1 else curr_weekly_pp,
-        "Setup1_Week_Low": latest_s1["week_low"] if latest_s1 else np.nan,
-        "Setup1_Week_High": latest_s1["week_high"] if latest_s1 else np.nan,
-        "Setup1_Dist_WPP%": latest_s1["dist_wpp_pct"] if latest_s1 else (
-            round(((curr_price - curr_weekly_pp) / curr_weekly_pp) * 100.0, 2)
-            if pd.notna(curr_weekly_pp) and curr_weekly_pp > 0 else np.nan
-        ),
+        "Setup1_Touch_Count": len(curr_w_matches),
+        "Setup1_Touch_Date": latest_w_match["match_date"] if latest_w_match else "—",
+        "Setup1_Week_Label": latest_w_match["week_label"] if latest_w_match else curr_w_label,
+        "Setup1_Weekly_PP": latest_w_match["weekly_pp"] if latest_w_match else curr_weekly_pp,
+        "Setup1_Daily_Close": latest_w_match["daily_close"] if latest_w_match else np.nan,
+        "Setup1_Close_Source": latest_w_match["close_source"] if latest_w_match else "—",
+        "Setup1_Week_Low": latest_w_match["week_low"] if latest_w_match else np.nan,
+        "Setup1_Week_High": latest_w_match["week_high"] if latest_w_match else np.nan,
+        "Setup1_Dist_WPP%": latest_w_match["dist_wpp_pct"] if latest_w_match else fallback_dist,
         # Setup 2 outputs
         "Is_Last_M_MS2_Close": is_last_m_ms2_close,
         "Is_MS2_Broad": is_ms2_broad,
         "MS2_Trigger_Reason": ms2_trigger_reason,
-        "Has_Curr_M_WPP_Close": has_wpp_reclaim_close,
+        "Has_Curr_M_WPP_Close": curr_w_daily_on_or_above,
         "Is_Setup2_Strict": is_setup2_strict,
         "Is_Setup2_Broad": is_setup2_broad,
-        "Setup2_Weeks_Matched": len(s2_closes),
-        "Setup2_Week_Label": latest_s2["week_label"] if latest_s2 else "—",
-        "Setup2_Weekly_PP": latest_s2["weekly_pp"] if latest_s2 else curr_weekly_pp,
-        "Setup2_Week_Close": latest_s2["week_close"] if latest_s2 else np.nan,
-        "Setup2_Week_Low": latest_s2["week_low"] if latest_s2 else np.nan,
-        "Setup2_Week_High": latest_s2["week_high"] if latest_s2 else np.nan,
-        "Setup2_Dist_WPP%": latest_s2["dist_wpp_pct"] if latest_s2 else np.nan,
-        "Setup2_Close_Source": latest_s2["close_source"] if latest_s2 else "—",
+        "Setup2_Weeks_Matched": len(curr_w_matches),
+        "Setup2_Match_Date": latest_w_match["match_date"] if latest_w_match else "—",
+        "Setup2_Week_Label": latest_w_match["week_label"] if latest_w_match else curr_w_label,
+        "Setup2_Weekly_PP": latest_w_match["weekly_pp"] if latest_w_match else curr_weekly_pp,
+        "Setup2_Week_Close": latest_w_match["daily_close"] if latest_w_match else np.nan,
+        "Setup2_Week_Low": latest_w_match["week_low"] if latest_w_match else np.nan,
+        "Setup2_Week_High": latest_w_match["week_high"] if latest_w_match else np.nan,
+        "Setup2_Dist_WPP%": latest_w_match["dist_wpp_pct"] if latest_w_match else fallback_dist,
+        "Setup2_Close_Source": latest_w_match["close_source"] if latest_w_match else "—",
     }
 
 
