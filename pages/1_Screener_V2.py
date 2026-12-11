@@ -2320,7 +2320,8 @@ with tab_fib:
             "Symbol", "LTP", "Chg%", "Swing_Type_1H", "Fib_0618_1H",
             "Ext_Target_1", "Ext_Target_2", "Dist_To_Ext_1%", "Ext_Setup_Tag", "Is_Ext_Breakout",
             "Is_Golden_Pocket_Confluence", "Is_Golden_Pocket", "Is_Golden_Zone_Pullback",
-            "Is_Cluster_Active", "Cluster_Level_Price", "Cluster_Labels",
+            "Is_Cluster_Active", "Cluster_Bias", "Cluster_Level_Price",
+            "Cluster_Target_1", "Cluster_Target_2", "Cluster_Labels",
             "Vol_Fib_Confluence_Flag", "Confluence_Node_Type", "Confluence_Node_Price",
             "Is_Fib_Rejection", "Rejection_Level", "Rejection_Wick%", "Rejection_Tag"
         ]
@@ -2349,6 +2350,8 @@ with tab_fib:
             "Ext_Target_2": "₹{:.2f}",
             "Dist_To_Ext_1%": "{:+.2f}%",
             "Cluster_Level_Price": "₹{:.2f}",
+            "Cluster_Target_1": "₹{:.2f}",
+            "Cluster_Target_2": "₹{:.2f}",
             "Confluence_Node_Price": "₹{:.2f}",
             "Rejection_Level": "₹{:.2f}",
             "Rejection_Wick%": "{:.1f}%"
@@ -3451,7 +3454,7 @@ with tab4:
                     <b>Golden Pocket (0.618):</b> ₹{s_row.get('Fib_0618_1H')} &nbsp;|&nbsp;
                     <span style="color: #00E5FF; font-weight: 700;">Ext Target 1 (1.272):</span> ₹{s_row.get('Ext_Target_1')} &nbsp;|&nbsp;
                     <span style="color: #00E676; font-weight: 700;">Ext Target 2 (1.618):</span> ₹{s_row.get('Ext_Target_2')} &nbsp;|&nbsp;
-                    <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} &nbsp;|&nbsp;
+                    <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} ({s_row.get('Cluster_Bias', 'None')}) &nbsp;|&nbsp;
                     <b>VP Confluence:</b> {s_row.get('Confluence_Node_Type', 'None')}
                 </div>
                 """, unsafe_allow_html=True)

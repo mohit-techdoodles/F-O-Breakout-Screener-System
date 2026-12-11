@@ -98,6 +98,58 @@ def get_fibonacci_array(swing_high: float, swing_low: float, swing_type: str) ->
 # PART I: ADVANCED FIBONACCI & TARGET ENHANCEMENTS (POINTS 1 - 4)
 # =====================================================================
 
+def resolve_cluster_direction(
+    ltp: float,
+    cluster_price: float,
+    swing_type: str = "Neutral",
+    chg_pct: float = 0.0,
+) -> bool:
+    """
+    Option 1 (Cluster Hold / Break Rule) for Category 1 MTF Fibonacci Clusters:
+      - `ltp >= cluster_price` -> True (Bullish: Cluster held as support)
+      - `ltp < cluster_price`  -> False (Bearish: Below Cluster resistance)
+    Falls back to `swing_type` / `chg_pct` only when `cluster_price` is unavailable.
+    """
+    if (
+        ltp is not None and cluster_price is not None
+        and not np.isnan(ltp) and not np.isnan(cluster_price)
+        and float(cluster_price) > 0
+    ):
+        return bool(float(ltp) >= float(cluster_price))
+    if swing_type in ("Bullish", "Bearish"):
+        return swing_type == "Bullish"
+    return bool((chg_pct or 0.0) >= 0.0)
+
+
+def project_option1_extension_targets(
+    swing_high: float,
+    swing_low: float,
+    ltp: float,
+    is_bull: bool,
+) -> Tuple[float, float]:
+    """Computes forward Option 1 Fibonacci extension targets (1.272 and 1.618)."""
+    if (
+        swing_high is None or swing_low is None
+        or np.isnan(swing_high) or np.isnan(swing_low)
+        or float(swing_high) <= float(swing_low)
+    ):
+        return np.nan, np.nan
+    rng = float(swing_high) - float(swing_low)
+    if is_bull:
+        t1 = float(swing_low) + 1.272 * rng
+        t2 = float(swing_low) + 1.618 * rng
+        if ltp is not None and not np.isnan(ltp) and t1 <= float(ltp):
+            t1 = float(ltp) + 0.272 * rng
+            t2 = float(ltp) + 0.618 * rng
+    else:
+        t1 = float(swing_high) - 1.272 * rng
+        t2 = float(swing_high) - 1.618 * rng
+        if ltp is not None and not np.isnan(ltp) and t1 >= float(ltp):
+            t1 = float(ltp) - 0.272 * rng
+            t2 = float(ltp) - 0.618 * rng
+    return round(t1, 2), round(t2, 2)
+
+
 def calculate_fibonacci_clusters(
     fibs_1h: Dict[str, float],
     fibs_15m: Dict[str, float],
@@ -861,6 +913,9 @@ def calculate_fibonacci_v2_enhancements(
         "is_cluster_active": False,
         "cluster_level_price": np.nan,
         "cluster_labels": "None",
+        "cluster_bias": "None",
+        "cluster_target_1": np.nan,
+        "cluster_target_2": np.nan,
         # Point 2: Extension Breakouts
         "is_ext_breakout": False,
         "ext_target_1": np.nan,
@@ -1000,11 +1055,17 @@ def calculate_fibonacci_v2_enhancements(
     default_res["dist_0618_pct"] = round(dist_0618_pct, 2)
     default_res["retrace_pct_1h"] = round(retrace_pct, 1)
 
-    # Point 1: MTF Clusters
+    # Point 1: MTF Clusters (Option 1: LTP >= Cluster Price -> Bullish, < -> Bearish)
     is_cl, cl_price, cl_lbls, _ = calculate_fibonacci_clusters(fibs_1h, fibs_15m, tolerance_pct=cluster_tol)
     default_res["is_cluster_active"] = is_cl
     default_res["cluster_level_price"] = cl_price
     default_res["cluster_labels"] = cl_lbls
+    if is_cl:
+        is_cl_bull = resolve_cluster_direction(ltp, cl_price, swing_type=st_1h, chg_pct=chg_pct)
+        ct1, ct2 = project_option1_extension_targets(sh_1h, sl_1h, ltp, is_cl_bull)
+        default_res["cluster_bias"] = "🟢 Bullish (≥ Cluster)" if is_cl_bull else "🔴 Bearish (< Cluster)"
+        default_res["cluster_target_1"] = ct1
+        default_res["cluster_target_2"] = ct2
 
     # Point 2: Extension Breakouts & Downside Breakdowns (Option A)
     curr_v = float(curr_candles["Volume"].iloc[-1]) if not curr_candles.empty else 0.0

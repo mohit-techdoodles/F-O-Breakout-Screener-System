@@ -30,6 +30,8 @@ from fibonacci_screener_v2 import (
     get_fibonacci_array,
     calculate_vol_fib_confluence,
     calculate_golden_pivot_confluence,
+    resolve_cluster_direction,
+    project_option1_extension_targets,
 )
 
 
@@ -376,6 +378,7 @@ def compute_category1_winrate_for_symbol(
     df_1h = standardize_columns(df_1h)
     highs = df_1h["High"].values.astype(float)
     lows = df_1h["Low"].values.astype(float)
+    closes = df_1h["Close"].values.astype(float)
     n = len(df_1h)
 
     trades: List[Dict[str, Any]] = []
@@ -414,7 +417,8 @@ def compute_category1_winrate_for_symbol(
             continue
 
         if lows[i] <= cluster_price * 1.005 and highs[i] >= cluster_price * 0.995:
-            direction = 1 if st_m == "Bullish" else -1
+            # Option 1 (Cluster Hold / Break Rule): Close >= Cluster -> Bullish, < Cluster -> Bearish
+            direction = 1 if resolve_cluster_direction(float(closes[i]), float(cluster_price), swing_type=st_m) else -1
             t1 = (sl_m + 1.272 * rng_m) if direction == 1 else (sh_m - 1.272 * rng_m)
             t2 = (sl_m + 1.618 * rng_m) if direction == 1 else (sh_m - 1.618 * rng_m)
             stop_lvl = (sl_m * 0.998) if direction == 1 else (sh_m * 1.002)
@@ -503,6 +507,7 @@ def compute_category3_winrate_for_symbol(
     df_1h = standardize_columns(df_1h)
     highs = df_1h["High"].values.astype(float)
     lows = df_1h["Low"].values.astype(float)
+    closes = df_1h["Close"].values.astype(float)
     n = len(df_1h)
 
     if hasattr(df_1h.index, "date"):
@@ -1346,7 +1351,11 @@ def compute_live_targets_option1(
     chg = float(row.get("Chg%", 0.0)) if pd.notna(row.get("Chg%", 0.0)) else 0.0
 
     # Determine direction by category
-    if category_num == 4:
+    if category_num == 1:
+        is_bull_dir = resolve_cluster_direction(
+            ltp, row.get("Cluster_Level_Price", np.nan), swing_type=st_type, chg_pct=chg
+        )
+    elif category_num == 4:
         is_bull_dir = "Bullish" in str(row.get("Rejection_Tag", "")) or (st_type != "Bearish")
     elif category_num == 5:
         is_b = bool(row.get("Is_Golden_Pivot_Bullish", False))
@@ -1397,21 +1406,7 @@ def compute_live_targets_option1(
             round(float(ext2), 2) if pd.notna(ext2) else np.nan,
         )
 
-    rng = float(sh) - float(sl)
-    if is_bull_dir:
-        t1 = float(sl) + 1.272 * rng
-        t2 = float(sl) + 1.618 * rng
-        if pd.notna(ltp) and t1 <= ltp:
-            t1 = ltp + 0.272 * rng
-            t2 = ltp + 0.618 * rng
-    else:
-        t1 = float(sh) - 1.272 * rng
-        t2 = float(sh) - 1.618 * rng
-        if pd.notna(ltp) and t1 >= ltp:
-            t1 = ltp - 0.272 * rng
-            t2 = ltp - 0.618 * rng
-
-    return round(t1, 2), round(t2, 2)
+    return project_option1_extension_targets(float(sh), float(sl), ltp, is_bull_dir)
 
 
 def compute_category_winrate_dispatch(
@@ -1541,6 +1536,18 @@ def enrich_category_dataframe_with_winrate(
     df["Historical Setups"] = samples
     df["Target 1 (₹)"] = live_t1s
     df["Target 2 (₹)"] = live_t2s
+    if category_num == 1 and "Cluster_Level_Price" in df.columns and "LTP" in df.columns:
+        df["Cluster Bias"] = [
+            "🟢 Bullish (≥ Cluster)"
+            if resolve_cluster_direction(
+                r.get("LTP", np.nan),
+                r.get("Cluster_Level_Price", np.nan),
+                swing_type=str(r.get("Swing_Type_1H", "Neutral")),
+                chg_pct=float(r.get("Chg%", 0.0) or 0.0) if pd.notna(r.get("Chg%", 0.0)) else 0.0,
+            )
+            else "🔴 Bearish (< Cluster)"
+            for _, r in df.iterrows()
+        ]
 
     aggregate_stats = {
         "t1_win_rate_pct": round(float(np.mean(t1_wrs)), 1),

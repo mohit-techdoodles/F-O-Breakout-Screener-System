@@ -112,6 +112,33 @@ class TestFibConfluenceWinrate(unittest.TestCase):
         cat9_row = pd.Series({"Weekly_Fib_Target_1": 980.25, "Weekly_Fib_Target_2": 945.10})
         self.assertEqual(compute_live_targets_option1(cat9_row, category_num=9), (980.25, 945.10))
 
+        # Cat 1 (Option 1 Cluster Hold/Break Rule — Nifty Metal case):
+        # Even when 1H swing is Bearish, LTP >= Cluster_Level_Price projects Bullish upside T1/T2
+        cat1_above = pd.Series({
+            "LTP": 11662.65,
+            "Chg%": -0.68,
+            "Swing_High_1H": 12038.75,
+            "Swing_Low_1H": 11560.75,
+            "Swing_Type_1H": "Bearish",
+            "Cluster_Level_Price": 11657.66,
+        })
+        c1_t1, c1_t2 = compute_live_targets_option1(cat1_above, category_num=1)
+        self.assertGreater(c1_t1, 11662.65)
+        self.assertGreater(c1_t2, c1_t1)
+
+        # LTP < Cluster_Level_Price -> Bearish downside T1/T2 even if Swing_Type_1H is Bullish
+        cat1_below = pd.Series({
+            "LTP": 11650.0,
+            "Chg%": 0.50,
+            "Swing_High_1H": 12038.75,
+            "Swing_Low_1H": 11560.75,
+            "Swing_Type_1H": "Bullish",
+            "Cluster_Level_Price": 11657.66,
+        })
+        b1_t1, b1_t2 = compute_live_targets_option1(cat1_below, category_num=1)
+        self.assertLess(b1_t1, 11650.0)
+        self.assertLess(b1_t2, b1_t1)
+
     def test_precompute_and_enrich_all_categories(self):
         hist_cache = {
             "TEST_A": (self.df_1h, self.df_d),
@@ -128,6 +155,7 @@ class TestFibConfluenceWinrate(unittest.TestCase):
                 "Swing_High_1H": [1100.0, 2200.0],
                 "Swing_Low_1H": [1000.0, 2000.0],
                 "Swing_Type_1H": ["Bullish", "Bearish"],
+                "Cluster_Level_Price": [1040.0, 2120.0],
                 "Ext_Target_1": [1127.2, 1945.6],
                 "Ext_Target_2": [1161.8, 1876.4],
                 "Weekly_Fib_Target_1": [1140.0, 1920.0],

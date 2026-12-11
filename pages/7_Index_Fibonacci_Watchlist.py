@@ -382,11 +382,11 @@ categories_data[1] = {
     "icon": "🎯",
     "name": "MTF Fibonacci Cluster (1H & 15m Confluence)",
     "group": "Part I: Advanced Fibonacci",
-    "desc": "Support/resistance zones where Macro (1H) and Micro (15m) Fibonacci retracements align within ±0.5%. Backtested via 1H Proxy across 730d.",
+    "desc": "Support/resistance zones where Macro (1H) and Micro (15m) Fibonacci retracements align within ±0.5%. Option 1 Rule: LTP >= Cluster Price -> Bullish 1.272/1.618 targets; LTP < Cluster Price -> Bearish targets. Backtested via 1H Proxy across 730d.",
     "df": df_cat1,
     "winrate_stats": cat1_stats,
     "display_cols": [
-        "Symbol", "LTP", "Chg%", *_COMMON_WINRATE_COLS,
+        "Symbol", "LTP", "Chg%", "Cluster Bias", *_COMMON_WINRATE_COLS,
         "Cluster_Level_Price", "Cluster_Labels", "Swing_Type_1H", "Spot_Range_Pos", "Category_Group", "Index_Role"
     ],
     "fmt": {
