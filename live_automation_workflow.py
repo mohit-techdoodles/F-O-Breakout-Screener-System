@@ -29,6 +29,7 @@ from screener_v2_engine import (
 from swing_optimization_filters import fetch_benchmark_daily_data
 from sector_rotation_engine import RotationConfig, apply_sector_gatekeeper, run_sector_rotation_pipeline
 import monday_r1_rejection_scanner
+import spot_fut_email_alerts
 from fno_derivatives_risk_layer import (
     MAX_RISK_INR,
     ROLLOVER_DAYS_THRESHOLD,
@@ -275,16 +276,38 @@ def run_eod_swing_scan(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NSE F&O Dual-Trigger Telegram Alert Runner")
+    parser = argparse.ArgumentParser(description="NSE F&O Dual-Trigger Telegram & Spot/Fut Email Alert Runner")
     parser.add_argument(
         "--job",
         required=True,
-        choices=["intraday_ih_scan", "eod_swing_scan"],
+        choices=[
+            "intraday_ih_scan",
+            "eod_swing_scan",
+            "spot_fut_email_intraday",
+            "spot_fut_email_closing",
+        ],
         help="Scheduled job to run.",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Compute Top setups without posting to Telegram.")
+    parser.add_argument("--dry-run", action="store_true", help="Compute setups without posting to Telegram/Email.")
     parser.add_argument("--top30", action="store_true", help="Scan TOP_30_LIQUID instead of full F&O universe.")
     args = parser.parse_args()
+
+    if args.job in ("spot_fut_email_intraday", "spot_fut_email_closing"):
+        sess_lbl = "Closing Summary" if args.job == "spot_fut_email_closing" else "Intraday Check"
+        res = spot_fut_email_alerts.run_spot_fut_70_75_email_scan(
+            session_label=sess_lbl,
+            send_email=not args.dry_run,
+        )
+        print(
+            f"[{args.job}] status={res.get('status')} date={res.get('date')} "
+            f"evaluated={res.get('evaluated_count', 0)} matched={res.get('matched_count', 0)} "
+            f"dispatched={res.get('dispatched', False)}"
+        )
+        m_df = res.get("matches_df", pd.DataFrame())
+        if isinstance(m_df, pd.DataFrame) and not m_df.empty:
+            for _, r in m_df.iterrows():
+                print(f"  - {r['Symbol']} | {r['Matched_Fields']} | Spot={r['Spot_Close']} | Fut={r['Fut_Close']}")
+        return
 
     syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
     if args.job == "intraday_ih_scan":

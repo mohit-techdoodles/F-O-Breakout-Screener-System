@@ -1,0 +1,40 @@
+{
+  "recipient_emails": [
+    "monali.techdoodles@gmail.com"
+  ],
+  "watchlist_symbols": [
+    "RELIANCE",
+    "TCS",
+    "HDFCBANK",
+    "INFY",
+    "ICICIBANK",
+    "SBIN",
+    "BHARTIARTL",
+    "ITC",
+    "KOTAKBANK",
+    "LT",
+    "AXISBANK",
+    "BAJFINANCE",
+    "MARUTI",
+    "TITAN",
+    "SUNPHARMA",
+    "TRENT",
+    "ADANIENT",
+    "HCLTECH",
+    "ASIANPAINT",
+    "NTPC",
+    "ONGC",
+    "POWERGRID",
+    "ULTRACEMCO",
+    "TATASTEEL",
+    "INDUSINDBK",
+    "JSWSTEEL",
+    "HINDALCO",
+    "M&M",
+    "TECHM",
+    "WIPRO"
+  ],
+  "rule_mode": "EXACT_70_75",
+  "only_when_triggered": true,
+  "updated_at_ist": "2026-12-14 11:04:40 IST"
+}

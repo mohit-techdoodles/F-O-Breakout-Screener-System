@@ -30,6 +30,7 @@ import monday_1h_red_followthrough_backtest
 import fno_derivatives_risk_layer
 import trade_journal_engine
 import bb_kc_squeeze_momentum_engine
+import spot_fut_email_alerts
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -46,6 +47,7 @@ importlib.reload(monday_1h_red_followthrough_backtest)
 importlib.reload(fno_derivatives_risk_layer)
 importlib.reload(trade_journal_engine)
 importlib.reload(bb_kc_squeeze_momentum_engine)
+importlib.reload(spot_fut_email_alerts)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -1519,6 +1521,125 @@ with tab2:
                 "Close_vs_1H_Range_Pos": st.column_config.NumberColumn("Close vs 1H Pos", format="%.2f")
             }
         )
+
+    with st.expander("📧 Email Alert Watchlist & On-Demand Trigger (Spot & Future Exact .70 / .75 Rule)", expanded=True):
+        st.caption(
+            "Option A Rule: Triggers ONLY when at least one selected stock ends in exact `.70` or `.75` paise "
+            "across Spot Close, Future Close, Spot High/Low, or Future High/Low (Cost-of-Carry model). "
+            "Scheduled Mon–Fri IST checks: `10:16 AM`, `12:30 PM`, `02:00 PM` (Intraday) and `03:35 PM` (Closing)."
+        )
+
+        saved_email_cfg = spot_fut_email_alerts.load_email_alert_config()
+        all_fo_opts = sorted(set(get_fo_universe()) | set(saved_email_cfg.get("watchlist_symbols", [])))
+
+        if "email_watch_syms_v2" not in st.session_state:
+            st.session_state["email_watch_syms_v2"] = [
+                s for s in saved_email_cfg.get("watchlist_symbols", TOP_30_LIQUID) if s in all_fo_opts
+            ]
+        if "email_recip_v2" not in st.session_state:
+            st.session_state["email_recip_v2"] = ", ".join(
+                saved_email_cfg.get("recipient_emails", [spot_fut_email_alerts.DEFAULT_RECIPIENT_EMAIL])
+            )
+
+        b_pre1, b_pre2, _ = st.columns([1.2, 1.3, 2.5])
+        with b_pre1:
+            if st.button("📋 Preset: Top 30 Liquid", key="btn_email_top30"):
+                st.session_state["email_watch_syms_v2"] = [s for s in TOP_30_LIQUID if s in all_fo_opts]
+        with b_pre2:
+            if st.button("🎯 Preset: Screened Stocks", key="btn_email_screened"):
+                st.session_state["email_watch_syms_v2"] = [
+                    s for s in all_df["Symbol"].tolist() if s in all_fo_opts
+                ][:50]
+
+        em_c1, em_c2 = st.columns([2, 1.3])
+        with em_c1:
+            selected_email_syms = st.multiselect(
+                "Select F&O Stocks for .70 / .75 Email Alerts",
+                options=all_fo_opts,
+                key="email_watch_syms_v2",
+                help="Only these selected stocks are monitored for Spot/Future .70 and .75 High/Low/Close hits.",
+            )
+        with em_c2:
+            email_recip_input = st.text_input(
+                "Recipient Email(s)",
+                key="email_recip_v2",
+                help="Defaults to krrunalraval@gmail.com. Separate multiple emails with commas.",
+            )
+            email_sess_choice = st.selectbox(
+                "Manual Alert Label",
+                options=["Intraday Snapshot", "Closing Summary"],
+                index=0,
+                key="email_sess_choice_v2",
+            )
+
+        preview_email_df = spot_fut_email_alerts.extract_exact_70_75_matches(
+            all_df, watchlist_symbols=selected_email_syms
+        )
+        if not preview_email_df.empty:
+            st.success(
+                f"🎯 **{len(preview_email_df)} of {len(selected_email_syms)} selected stock(s)** currently hit `.70 / .75` "
+                "(Spot/Future High, Low, or Close)."
+            )
+            st.dataframe(
+                preview_email_df[[
+                    "Symbol", "Chg%", "Matched_Fields", "Match_Session",
+                    "Spot_Close", "Spot_High", "Spot_Low",
+                    "Fut_Close", "Fut_High", "Fut_Low", "One_Hour_Break_Status"
+                ]].style.format({
+                    "Chg%": "{:+.2f}%",
+                    "Spot_Close": "₹{:.2f}", "Spot_High": "₹{:.2f}", "Spot_Low": "₹{:.2f}",
+                    "Fut_Close": "₹{:.2f}", "Fut_High": "₹{:.2f}", "Fut_Low": "₹{:.2f}",
+                }),
+                width="stretch",
+                height=min(320, max(160, 48 + len(preview_email_df) * 35)),
+                hide_index=True,
+            )
+        else:
+            st.info(
+                f"ℹ️ Currently **0 of {len(selected_email_syms)} selected stock(s)** match `.70 / .75`. "
+                "Per your setting, automated emails only trigger when >= 1 selected stock hits `.70` or `.75`."
+            )
+
+        ac_c1, ac_c2 = st.columns([1, 1])
+        with ac_c1:
+            if st.button("💾 Save Watchlist & Recipient Email", width="stretch", key="btn_save_email_cfg"):
+                saved_res = spot_fut_email_alerts.save_email_alert_config(
+                    watchlist_symbols=selected_email_syms,
+                    recipient_emails=email_recip_input,
+                    only_when_triggered=True,
+                )
+                st.success(
+                    f"✅ Saved {len(saved_res['watchlist_symbols'])} stock(s) for "
+                    f"`{', '.join(saved_res['recipient_emails'])}` ({saved_res['updated_at_ist']})."
+                )
+        with ac_c2:
+            if st.button("📧 Send Email Alert Now", width="stretch", key="btn_send_email_now"):
+                try:
+                    spot_fut_email_alerts.save_email_alert_config(
+                        watchlist_symbols=selected_email_syms,
+                        recipient_emails=email_recip_input,
+                        only_when_triggered=True,
+                    )
+                    send_res = spot_fut_email_alerts.run_spot_fut_70_75_email_scan(
+                        watchlist_symbols=selected_email_syms,
+                        recipients=email_recip_input,
+                        session_label=email_sess_choice,
+                        precomputed_df=all_df,
+                        only_when_triggered=True,
+                        send_email=True,
+                        skip_holiday_check=True,
+                    )
+                    if send_res.get("dispatched"):
+                        st.success(
+                            f"✅ Email alert sent to **{', '.join(send_res['recipients'])}** "
+                            f"for **{send_res['matched_count']} matched stock(s)**!"
+                        )
+                    else:
+                        st.warning(
+                            f"ℹ️ Email skipped (`status={send_res.get('status')}`): 0 selected stocks matched `.70 / .75` right now."
+                        )
+                except Exception as email_err:
+                    st.error(f"⚠️ Could not send email: {email_err}")
 
 
 # =====================================================================
