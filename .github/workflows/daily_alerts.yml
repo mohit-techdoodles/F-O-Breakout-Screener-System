@@ -1,27 +1,22 @@
 name: NSE F&O Dual-Trigger Telegram & Email Alerts
 
+# Exact-time scheduling is triggered via cron-job.org -> GitHub workflow_dispatch API
+# (GitHub's native `on: schedule` queues 20m-11h behind NSE market timestamps).
 on:
-  schedule:
-    # 10:16 AM IST (04:46 UTC) Monday-Friday — Telegram IH + Email Intraday .70/.75
-    - cron: '46 4 * * 1-5'
-    # 12:30 PM IST (07:00 UTC) Monday-Friday — Email Intraday .70/.75
-    - cron: '0 7 * * 1-5'
-    # 02:00 PM IST (08:30 UTC) Monday-Friday — Email Intraday .70/.75
-    - cron: '30 8 * * 1-5'
-    # 03:35 PM IST (10:05 UTC) Monday-Friday — Telegram EOD + Email Closing .70/.75
-    - cron: '5 10 * * 1-5'
   workflow_dispatch:
     inputs:
       job:
         description: 'Which scan job to run'
         required: true
-        default: 'spot_fut_email_intraday'
+        default: 'intraday_ih_and_email'
         type: choice
         options:
-          - intraday_ih_scan
-          - eod_swing_scan
+          - intraday_ih_and_email
+          - eod_swing_and_email
           - spot_fut_email_intraday
           - spot_fut_email_closing
+          - intraday_ih_scan
+          - eod_swing_scan
 
 jobs:
   run-alerts:
@@ -34,25 +29,12 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Select Job Name
-        id: pick
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "job=${{ github.event.inputs.job }}" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.schedule }}" == "46 4 * * 1-5" ]; then
-            echo "job=intraday_ih_and_email" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.schedule }}" == "5 10 * * 1-5" ]; then
-            echo "job=eod_swing_and_email" >> $GITHUB_OUTPUT
-          else
-            echo "job=spot_fut_email_intraday" >> $GITHUB_OUTPUT
-          fi
 
       - name: Run F&O Scanner, Telegram & Email Dispatcher
         env:
@@ -60,13 +42,4 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
-        run: |
-          if [ "${{ steps.pick.outputs.job }}" == "intraday_ih_and_email" ]; then
-            python live_automation_workflow.py --job intraday_ih_scan
-            python live_automation_workflow.py --job spot_fut_email_intraday
-          elif [ "${{ steps.pick.outputs.job }}" == "eod_swing_and_email" ]; then
-            python live_automation_workflow.py --job eod_swing_scan
-            python live_automation_workflow.py --job spot_fut_email_closing
-          else
-            python live_automation_workflow.py --job "${{ steps.pick.outputs.job }}"
-          fi
+        run: python live_automation_workflow.py --job "${{ github.event.inputs.job }}"

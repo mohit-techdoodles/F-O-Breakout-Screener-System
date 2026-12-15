@@ -129,12 +129,29 @@ def _build_per_symbol_daily_map(daily_raw: Any, symbols: List[str]) -> Dict[str,
     return out
 
 
+def _fetch_universe_bundle(syms: List[str]) -> Dict[str, Any]:
+    """Fetches daily, intraday, benchmark, and computed Screener V2 data in a single pass."""
+    d_1y = fetch_daily_1y_data_v2(syms)
+    d_intra = fetch_intraday_data_v2(syms, timeframe="15m")
+    d_bench = fetch_benchmark_daily_data("NIFTY_TOTAL_MARKET")
+    raw_df, _ = fetch_universe_data_v2(
+        syms, timeframe="15m", df_1y=d_1y, df_intraday=d_intra, df_benchmark=d_bench
+    )
+    return {
+        "d_1y": d_1y,
+        "d_intra": d_intra,
+        "d_bench": d_bench,
+        "raw_df": raw_df,
+    }
+
+
 def run_intraday_ih_scan(
     universe_symbols: Optional[List[str]] = None,
     max_risk_inr: float = MAX_RISK_INR,
     rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
     send_alert: bool = True,
     skip_holiday_check: bool = False,
+    precomputed_bundle: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Job 1 (10:16 AM IST): Runs Initial Hour Breakout/Break-in and Monday 1st-Hour Red /
@@ -145,12 +162,9 @@ def run_intraday_ih_scan(
         return {"status": "skipped_holiday", "date": str(now_ist.date()), "setups": []}
 
     syms = universe_symbols if universe_symbols is not None else get_fo_universe()
-    d_1y = fetch_daily_1y_data_v2(syms)
-    d_intra = fetch_intraday_data_v2(syms, timeframe="15m")
-    d_bench = fetch_benchmark_daily_data("NIFTY_TOTAL_MARKET")
-    raw_df, _ = fetch_universe_data_v2(
-        syms, timeframe="15m", df_1y=d_1y, df_intraday=d_intra, df_benchmark=d_bench
-    )
+    bundle = precomputed_bundle if precomputed_bundle is not None else _fetch_universe_bundle(syms)
+    d_1y = bundle["d_1y"]
+    raw_df = bundle["raw_df"].copy() if isinstance(bundle.get("raw_df"), pd.DataFrame) else pd.DataFrame()
     if raw_df.empty:
         return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
 
@@ -216,6 +230,7 @@ def run_eod_swing_scan(
     rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
     send_alert: bool = True,
     skip_holiday_check: bool = False,
+    precomputed_bundle: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Job 2 (03:35 PM IST): Refreshes Sector Rotation, Weekly Swing filters, and 0-100 Confluence Scores.
@@ -226,12 +241,9 @@ def run_eod_swing_scan(
         return {"status": "skipped_holiday", "date": str(now_ist.date()), "setups": []}
 
     syms = universe_symbols if universe_symbols is not None else get_fo_universe()
-    d_1y = fetch_daily_1y_data_v2(syms)
-    d_intra = fetch_intraday_data_v2(syms, timeframe="15m")
-    d_bench = fetch_benchmark_daily_data("NIFTY_TOTAL_MARKET")
-    raw_df, _ = fetch_universe_data_v2(
-        syms, timeframe="15m", df_1y=d_1y, df_intraday=d_intra, df_benchmark=d_bench
-    )
+    bundle = precomputed_bundle if precomputed_bundle is not None else _fetch_universe_bundle(syms)
+    d_1y = bundle["d_1y"]
+    raw_df = bundle["raw_df"].copy() if isinstance(bundle.get("raw_df"), pd.DataFrame) else pd.DataFrame()
     if raw_df.empty:
         return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
 
@@ -275,6 +287,78 @@ def run_eod_swing_scan(
     }
 
 
+def run_combined_scan(
+    scan_kind: str,
+    universe_symbols: Optional[List[str]] = None,
+    max_risk_inr: float = MAX_RISK_INR,
+    rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
+    send_alert: bool = True,
+    skip_holiday_check: bool = False,
+) -> Dict[str, Any]:
+    """
+    Runs Telegram F&O scan + Spot/Future .70/.75 email scan in a single data-fetch pass.
+    `scan_kind` must be 'intraday_ih_and_email' (10:16 AM IST) or 'eod_swing_and_email' (03:35 PM IST).
+    """
+    now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if not skip_holiday_check and not is_nse_trading_day(now_ist.date()):
+        return {
+            "status": "skipped_holiday",
+            "date": str(now_ist.date()),
+            "telegram": {"status": "skipped_holiday", "setups": []},
+            "email": {"status": "skipped_holiday", "matched_count": 0},
+        }
+
+    syms = universe_symbols if universe_symbols is not None else get_fo_universe()
+    bundle = _fetch_universe_bundle(syms)
+
+    if scan_kind == "intraday_ih_and_email":
+        tg_res = run_intraday_ih_scan(
+            universe_symbols=syms,
+            max_risk_inr=max_risk_inr,
+            rollover_days=rollover_days,
+            send_alert=send_alert,
+            skip_holiday_check=True,
+            precomputed_bundle=bundle,
+        )
+        sess_lbl = "Intraday Check"
+    elif scan_kind == "eod_swing_and_email":
+        tg_res = run_eod_swing_scan(
+            universe_symbols=syms,
+            max_risk_inr=max_risk_inr,
+            rollover_days=rollover_days,
+            send_alert=send_alert,
+            skip_holiday_check=True,
+            precomputed_bundle=bundle,
+        )
+        sess_lbl = "Closing Summary"
+    else:
+        raise ValueError(f"Unsupported combined scan_kind: {scan_kind}")
+
+    try:
+        email_res = spot_fut_email_alerts.run_spot_fut_70_75_email_scan(
+            session_label=sess_lbl,
+            precomputed_df=bundle.get("raw_df"),
+            send_email=send_alert,
+            skip_holiday_check=True,
+        )
+    except Exception as exc:
+        email_res = {
+            "status": "email_error",
+            "date": str(now_ist.date()),
+            "evaluated_count": 0,
+            "matched_count": 0,
+            "dispatched": False,
+            "error": str(exc),
+        }
+
+    return {
+        "status": "ok",
+        "date": str(now_ist.date()),
+        "telegram": tg_res,
+        "email": email_res,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="NSE F&O Dual-Trigger Telegram & Spot/Fut Email Alert Runner")
     parser.add_argument(
@@ -285,12 +369,38 @@ def main():
             "eod_swing_scan",
             "spot_fut_email_intraday",
             "spot_fut_email_closing",
+            "intraday_ih_and_email",
+            "eod_swing_and_email",
         ],
         help="Scheduled job to run.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Compute setups without posting to Telegram/Email.")
     parser.add_argument("--top30", action="store_true", help="Scan TOP_30_LIQUID instead of full F&O universe.")
     args = parser.parse_args()
+
+    if args.job in ("intraday_ih_and_email", "eod_swing_and_email"):
+        syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
+        combined = run_combined_scan(args.job, universe_symbols=syms, send_alert=not args.dry_run)
+        tg_res = combined.get("telegram", {})
+        em_res = combined.get("email", {})
+        print(
+            f"[{args.job}] status={combined.get('status')} date={combined.get('date')} "
+            f"tg_status={tg_res.get('status')} setups={len(tg_res.get('setups', []))} "
+            f"tg_dispatched={tg_res.get('dispatched', False)}"
+        )
+        for s in tg_res.get("setups", []):
+            print(f"  - {s['symbol']} ({s['direction']}) | Score {s['score']} | {s['contract_series']} | Lots {s['recommended_lots']}")
+        print(
+            f"  [email] status={em_res.get('status')} evaluated={em_res.get('evaluated_count', 0)} "
+            f"matched={em_res.get('matched_count', 0)} dispatched={em_res.get('dispatched', False)}"
+        )
+        if em_res.get("error"):
+            print(f"  [email_error] {em_res['error']}")
+        m_df = em_res.get("matches_df", pd.DataFrame())
+        if isinstance(m_df, pd.DataFrame) and not m_df.empty:
+            for _, r in m_df.iterrows():
+                print(f"  - {r['Symbol']} | {r['Matched_Fields']} | Spot={r['Spot_Close']} | Fut={r['Fut_Close']}")
+        return
 
     if args.job in ("spot_fut_email_intraday", "spot_fut_email_closing"):
         sess_lbl = "Closing Summary" if args.job == "spot_fut_email_closing" else "Intraday Check"

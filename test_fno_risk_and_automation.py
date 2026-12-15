@@ -25,6 +25,7 @@ from trade_journal_engine import (
     update_trade_status,
 )
 from live_automation_workflow import (
+    run_combined_scan,
     run_eod_swing_scan,
     run_intraday_ih_scan,
     send_telegram_alert,
@@ -214,6 +215,43 @@ class TestFnoRiskLayerAndAutomation(unittest.TestCase):
         empty_res = sv2.calculate_volume_and_derivatives_v2(pd.DataFrame(), curr_day_vol=0.0, ltp=100.0, prev_close=100.0)
         for req_key in ("oi_change_pct", "oi_2d_pct", "oi_3d_pct", "oi_5d_pct", "oi_t1_pct", "oi_t2_pct", "oi_t3_pct", "oi_t4_pct"):
             self.assertIn(req_key, empty_res)
+
+    def test_combined_scan_single_pass_fetch_and_resilience(self):
+        sample_raw = pd.DataFrame([{"Symbol": "RELIANCE", "LTP": 1300.70, "Chg%": 1.2}])
+        mock_bundle = {
+            "d_1y": pd.DataFrame(),
+            "d_intra": pd.DataFrame(),
+            "d_bench": pd.DataFrame(),
+            "raw_df": sample_raw,
+        }
+        with patch("live_automation_workflow.is_nse_trading_day", return_value=False):
+            hol = run_combined_scan("intraday_ih_and_email")
+            self.assertEqual(hol["status"], "skipped_holiday")
+
+        with patch("live_automation_workflow.is_nse_trading_day", return_value=True), \
+             patch("live_automation_workflow._fetch_universe_bundle", return_value=mock_bundle) as m_fetch, \
+             patch("live_automation_workflow.run_intraday_ih_scan", return_value={"status": "ok", "setups": [], "dispatched": False}) as m_ih, \
+             patch("live_automation_workflow.spot_fut_email_alerts.run_spot_fut_70_75_email_scan", return_value={"status": "ok", "matched_count": 1, "dispatched": True}) as m_em:
+            res = run_combined_scan("intraday_ih_and_email", universe_symbols=["RELIANCE"], send_alert=True)
+            self.assertEqual(res["status"], "ok")
+            m_fetch.assert_called_once_with(["RELIANCE"])
+            m_ih.assert_called_once()
+            self.assertIs(m_ih.call_args.kwargs["precomputed_bundle"], mock_bundle)
+            m_em.assert_called_once()
+            self.assertIs(m_em.call_args.kwargs["precomputed_df"], sample_raw)
+            self.assertEqual(m_em.call_args.kwargs["session_label"], "Intraday Check")
+
+        with patch("live_automation_workflow.is_nse_trading_day", return_value=True), \
+             patch("live_automation_workflow._fetch_universe_bundle", return_value=mock_bundle) as m_fetch2, \
+             patch("live_automation_workflow.run_eod_swing_scan", return_value={"status": "ok", "setups": [{"symbol": "RELIANCE"}], "dispatched": True}) as m_eod, \
+             patch("live_automation_workflow.spot_fut_email_alerts.run_spot_fut_70_75_email_scan", side_effect=RuntimeError("SMTP missing")):
+            res2 = run_combined_scan("eod_swing_and_email", universe_symbols=["RELIANCE"], send_alert=True)
+            self.assertEqual(res2["status"], "ok")
+            self.assertTrue(res2["telegram"]["dispatched"])
+            self.assertEqual(res2["email"]["status"], "email_error")
+            self.assertIn("SMTP missing", res2["email"]["error"])
+            m_fetch2.assert_called_once_with(["RELIANCE"])
+            m_eod.assert_called_once()
 
 
 if __name__ == "__main__":
