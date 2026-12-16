@@ -15,6 +15,7 @@ on:
           - eod_swing_and_email
           - spot_fut_email_intraday
           - spot_fut_email_closing
+          - telegram_two_scenario_70_75
           - intraday_ih_scan
           - eod_swing_scan
 

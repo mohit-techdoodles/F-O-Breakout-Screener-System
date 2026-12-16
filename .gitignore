@@ -19,4 +19,5 @@ __pycache__/
 .cache/
 *.parquet
 trade_journal.db
+telegram_watchlist_config.json
 

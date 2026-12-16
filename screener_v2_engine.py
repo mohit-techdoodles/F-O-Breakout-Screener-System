@@ -1076,17 +1076,47 @@ def fetch_universe_data_v2(
             l52 = vp["Day_Low"] * 0.90
 
         # Live and previous session prices
+        open_col = "Open" if "Open" in curr_candles.columns else curr_candles.columns[0]
         close_col = "Close" if "Close" in curr_candles.columns else curr_candles.columns[3]
         vol_col = "Volume" if "Volume" in curr_candles.columns else curr_candles.columns[4]
         high_col = "High" if "High" in curr_candles.columns else curr_candles.columns[1]
         low_col = "Low" if "Low" in curr_candles.columns else curr_candles.columns[2]
 
+        day_open = float(curr_candles[open_col].iloc[0])
         ltp = float(curr_candles[close_col].iloc[-1])
         day_high = float(curr_candles[high_col].max())
         day_low = float(curr_candles[low_col].min())
         day_vol = float(curr_candles[vol_col].sum())
         prev_close = float(prev_candles[close_col].iloc[-1])
         chg_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+        # Prefer official daily bar Open/High/Low when today's 1d bar is present (captures 09:15 opening auction)
+        ohl_open = round_nse_tick(day_open)
+        ohl_high = round_nse_tick(max(day_high, ltp))
+        ohl_low = round_nse_tick(min(day_low, ltp))
+        try:
+            if not sub_1y.empty and sub_1y.index[-1].date() == curr_date:
+                d1_open = round_nse_tick(float(sub_1y["Open"].iloc[-1]))
+                d1_high = round_nse_tick(float(sub_1y["High"].iloc[-1]))
+                d1_low = round_nse_tick(float(sub_1y["Low"].iloc[-1]))
+                if not np.isnan(d1_open) and d1_open > 0:
+                    ohl_open = d1_open
+                if not np.isnan(d1_high) and d1_high > 0:
+                    ohl_high = round_nse_tick(max(d1_high, ohl_high))
+                if not np.isnan(d1_low) and d1_low > 0:
+                    ohl_low = round_nse_tick(min(d1_low, ohl_low))
+        except Exception:
+            pass
+
+        is_open_eq_high = bool(
+            not np.isnan(ohl_open) and ohl_open > 0 and ohl_high > ohl_low and abs(ohl_open - ohl_high) <= 1e-6
+        )
+        is_open_eq_low = bool(
+            not np.isnan(ohl_open) and ohl_open > 0 and ohl_high > ohl_low and abs(ohl_open - ohl_low) <= 1e-6
+        )
+        open_hl_tag = (
+            "🔴 Open = High" if is_open_eq_high else ("🟢 Open = Low" if is_open_eq_low else "")
+        )
 
         # Store in-memory caches for instant zero-latency chart rendering
         intraday_cache[sym] = sub_intra
@@ -1210,6 +1240,12 @@ def fetch_universe_data_v2(
             "Symbol": sym,
             "LTP": pricing["spot_close"],
             "Chg%": round(chg_pct, 2),
+            "Day_Open": ohl_open,
+            "OHOL_High": ohl_high,
+            "OHOL_Low": ohl_low,
+            "Is_Open_Equal_High": is_open_eq_high,
+            "Is_Open_Equal_Low": is_open_eq_low,
+            "Open_High_Low_Tag": open_hl_tag,
             "Day_High": pricing["spot_high"],
             "Day_Low": pricing["spot_low"],
             "Day_Volume": int(day_vol),

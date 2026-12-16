@@ -30,6 +30,7 @@ from swing_optimization_filters import fetch_benchmark_daily_data
 from sector_rotation_engine import RotationConfig, apply_sector_gatekeeper, run_sector_rotation_pipeline
 import monday_r1_rejection_scanner
 import spot_fut_email_alerts
+import telegram_bot_watchlist
 from fno_derivatives_risk_layer import (
     MAX_RISK_INR,
     ROLLOVER_DAYS_THRESHOLD,
@@ -49,6 +50,19 @@ def send_telegram_alert(setups: List[Dict[str, Any]], header: str) -> bool:
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    bot_id = bot_token.split(":", 1)[0].strip() if ":" in bot_token else ""
+    if bot_id and chat_id == bot_id:
+        valid_auth = [
+            c for c in telegram_bot_watchlist.load_telegram_watchlist_config().get("authorized_chat_ids", [])
+            if c and c != bot_id
+        ]
+        if valid_auth:
+            chat_id = valid_auth[0]
+        else:
+            raise ValueError(
+                "TELEGRAM_CHAT_ID matches your bot's own ID (bots cannot message themselves). "
+                "Send /start to your bot or set TELEGRAM_CHAT_ID to your personal user chat ID."
+            )
     if not bot_token or not chat_id:
         raise EnvironmentError(
             "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
@@ -359,6 +373,34 @@ def run_combined_scan(
     }
 
 
+def run_telegram_two_scenario_job(
+    universe_symbols: Optional[List[str]] = None,
+    send_alert: bool = True,
+    skip_holiday_check: bool = False,
+    precomputed_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """
+    Flushes any queued Telegram watchlist edits (`/add`, `/remove`, inline toggles),
+    then runs Scenario 1 (Telegram Watchlist .70/.75) and Scenario 2 (Intraday F&O
+    Spot/Future High/Low .70/.75) in a single pass.
+    """
+    if send_alert and os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+        try:
+            telegram_bot_watchlist.process_pending_telegram_updates(timeout=0)
+        except Exception:
+            pass
+
+    return telegram_bot_watchlist.run_telegram_two_scenario_scan(
+        universe_symbols=universe_symbols,
+        precomputed_df=precomputed_df,
+        send_alert=send_alert,
+        skip_holiday_check=skip_holiday_check,
+        include_scenario1=True,
+        include_scenario2=True,
+        include_empty_notices=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="NSE F&O Dual-Trigger Telegram & Spot/Fut Email Alert Runner")
     parser.add_argument(
@@ -371,12 +413,39 @@ def main():
             "spot_fut_email_closing",
             "intraday_ih_and_email",
             "eod_swing_and_email",
+            "telegram_two_scenario_70_75",
+            "option_a_worker",
         ],
         help="Scheduled job to run.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Compute setups without posting to Telegram/Email.")
     parser.add_argument("--top30", action="store_true", help="Scan TOP_30_LIQUID instead of full F&O universe.")
     args = parser.parse_args()
+
+    if args.job == "option_a_worker":
+        telegram_bot_watchlist.run_telegram_polling_loop(
+            auto_schedule=True,
+            continuous_70_75=True,
+            monitor_interval_seconds=180,
+            with_email=bool(os.environ.get("SMTP_EMAIL") and os.environ.get("SMTP_APP_PASSWORD")),
+        )
+        return
+
+    if args.job == "telegram_two_scenario_70_75":
+        syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
+        res = run_telegram_two_scenario_job(
+            universe_symbols=syms,
+            send_alert=not args.dry_run,
+            skip_holiday_check=args.dry_run,
+        )
+        print(
+            f"[telegram_two_scenario_70_75] status={res.get('status')} date={res.get('date')} "
+            f"watchlist={res.get('watchlist_count', 0)} s1_matches={res.get('scenario1_count', 0)} "
+            f"s2_matches={res.get('scenario2_count', 0)} dispatched={res.get('dispatched', False)}"
+        )
+        for idx, msg in enumerate(res.get("messages", []), start=1):
+            print(f"\n--- Telegram Msg {idx} ({len(msg)} chars) ---\n{msg}")
+        return
 
     if args.job in ("intraday_ih_and_email", "eod_swing_and_email"):
         syms = TOP_30_LIQUID if args.top30 else get_fo_universe()

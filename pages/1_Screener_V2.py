@@ -31,6 +31,7 @@ import fno_derivatives_risk_layer
 import trade_journal_engine
 import bb_kc_squeeze_momentum_engine
 import spot_fut_email_alerts
+import telegram_bot_watchlist
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -48,6 +49,7 @@ importlib.reload(fno_derivatives_risk_layer)
 importlib.reload(trade_journal_engine)
 importlib.reload(bb_kc_squeeze_momentum_engine)
 importlib.reload(spot_fut_email_alerts)
+importlib.reload(telegram_bot_watchlist)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -1640,6 +1642,145 @@ with tab2:
                         )
                 except Exception as email_err:
                     st.error(f"⚠️ Could not send email: {email_err}")
+
+    with st.expander("📱 Telegram Two-Scenario Bot (.70 / .75 Watchlist & Intraday Spot/Future High-Low)", expanded=False):
+        st.caption(
+            "**Scenario 1 (Watchlist):** Stocks selected directly in Telegram (`@fbreakot_bot` via `/add`, `/start` buttons, or below) "
+            "checked for exact `.70 / .75` across Spot & Future High / Low / Close.  \n"
+            "**Scenario 2 (Intraday F&O H/L):** All scanned F&O stocks hitting exact `.70 / .75` on Intraday Spot High/Low or Future High/Low."
+        )
+
+        tg_cfg = telegram_bot_watchlist.load_telegram_watchlist_config()
+        tg_all_opts = sorted(set(get_fo_universe()) | set(tg_cfg.get("watchlist_symbols", [])))
+        if "tg_watch_syms_v2" not in st.session_state:
+            st.session_state["tg_watch_syms_v2"] = [
+                s for s in tg_cfg.get("watchlist_symbols", []) if s in tg_all_opts
+            ]
+
+        tg_btn_c1, tg_btn_c2, tg_btn_c3 = st.columns([1.2, 1.3, 1.5])
+        with tg_btn_c1:
+            if st.button("🔄 Sync from Telegram Bot", key="btn_tg_sync_updates"):
+                try:
+                    n_upd = telegram_bot_watchlist.process_pending_telegram_updates(timeout=0)
+                    refreshed_wl = telegram_bot_watchlist.get_watchlist_for_chat()
+                    st.session_state["tg_watch_syms_v2"] = [s for s in refreshed_wl if s in tg_all_opts]
+                    st.success(f"✅ Synced {n_upd} Telegram update(s). Watchlist has {len(refreshed_wl)} stock(s).")
+                except Exception as sync_err:
+                    st.warning(f"ℹ️ Sync skipped: {sync_err}")
+        with tg_btn_c2:
+            if st.button("📋 Copy Email Watchlist -> TG", key="btn_tg_copy_email"):
+                copied = telegram_bot_watchlist.load_email_watchlist_into_telegram()
+                st.session_state["tg_watch_syms_v2"] = [s for s in copied if s in tg_all_opts]
+                st.success(f"✅ Copied {len(copied)} stock(s) into Telegram Watchlist.")
+        with tg_btn_c3:
+            st.caption(
+                f"Authorized Telegram chats: **{len(tg_cfg.get('authorized_chat_ids', []))}** | "
+                f"Updated: `{tg_cfg.get('updated_at_ist') or 'Not yet saved'}`"
+            )
+
+        selected_tg_syms = st.multiselect(
+            "Scenario 1 — Telegram Watchlist Stocks (also editable in Telegram via /start or /add)",
+            options=tg_all_opts,
+            key="tg_watch_syms_v2",
+        )
+
+        tg_scenarios = telegram_bot_watchlist.extract_telegram_two_scenarios(
+            all_df, watchlist_symbols=selected_tg_syms
+        )
+        s1_tg_df = tg_scenarios["scenario1_watchlist_df"]
+        s2_tg_df = tg_scenarios["scenario2_intraday_df"]
+        ohol_tg = telegram_bot_watchlist.extract_open_high_low_matches(
+            all_df, watchlist_symbols=selected_tg_syms
+        )
+        ohol_low_df = ohol_tg["open_eq_low_df"]
+        ohol_high_df = ohol_tg["open_eq_high_df"]
+
+        tg_sc1_col, tg_sc2_col = st.columns(2)
+        with tg_sc1_col:
+            st.markdown(f"**📋 Scenario 1: Watchlist .70 / .75 ({len(s1_tg_df)} / {len(selected_tg_syms)})**")
+            if not s1_tg_df.empty:
+                st.dataframe(
+                    s1_tg_df[[
+                        "Symbol", "Chg%", "Matched_Fields",
+                        "Spot_High", "Spot_Low", "Spot_Close",
+                        "Fut_High", "Fut_Low", "Fut_Close"
+                    ]],
+                    width="stretch",
+                    height=220,
+                    hide_index=True,
+                )
+            else:
+                st.info("No Scenario 1 Watchlist `.70 / .75` hits right now.")
+
+        with tg_sc2_col:
+            st.markdown(f"**⚡ Scenario 2: Intraday F&O H/L .70 / .75 ({len(s2_tg_df)} / {len(all_df)})**")
+            if not s2_tg_df.empty:
+                st.dataframe(
+                    s2_tg_df[[
+                        "Symbol", "Chg%", "Matched_Fields",
+                        "Spot_High", "Spot_Low",
+                        "Fut_High", "Fut_Low", "One_Hour_Break_Status"
+                    ]],
+                    width="stretch",
+                    height=220,
+                    hide_index=True,
+                )
+            else:
+                st.info("No Scenario 2 Intraday H/L `.70 / .75` hits right now.")
+
+        ohol_c1, ohol_c2 = st.columns(2)
+        with ohol_c1:
+            st.markdown(f"**🟢 Open = Low (Bullish: {len(ohol_low_df)} / {len(all_df)})**")
+            if not ohol_low_df.empty:
+                st.dataframe(
+                    ohol_low_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                    width="stretch",
+                    height=200,
+                    hide_index=True,
+                )
+            else:
+                st.info("No Open = Low stocks right now.")
+        with ohol_c2:
+            st.markdown(f"**🔴 Open = High (Bearish: {len(ohol_high_df)} / {len(all_df)})**")
+            if not ohol_high_df.empty:
+                st.dataframe(
+                    ohol_high_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                    width="stretch",
+                    height=200,
+                    hide_index=True,
+                )
+            else:
+                st.info("No Open = High stocks right now.")
+
+        tg_act1, tg_act2 = st.columns(2)
+        with tg_act1:
+            if st.button("💾 Save Telegram Watchlist", width="stretch", key="btn_save_tg_wl"):
+                saved_tg = telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
+                st.success(f"✅ Saved {len(saved_tg['watchlist_symbols'])} stock(s) to Telegram Watchlist.")
+        with tg_act2:
+            if st.button("📤 Send .70/.75 & Open=H/L to Telegram Now", width="stretch", key="btn_send_tg_both"):
+                try:
+                    telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
+                    tg_send_res = telegram_bot_watchlist.run_telegram_two_scenario_scan(
+                        precomputed_df=all_df,
+                        send_alert=True,
+                        skip_holiday_check=True,
+                        include_scenario1=True,
+                        include_scenario2=True,
+                        include_open_hl=True,
+                        include_empty_notices=True,
+                    )
+                    if tg_send_res.get("dispatched"):
+                        st.success(
+                            f"✅ Sent S1 ({tg_send_res['scenario1_count']}), "
+                            f"S2 ({tg_send_res['scenario2_count']}), "
+                            f"Open=Low ({tg_send_res.get('open_eq_low_count', 0)}), "
+                            f"Open=High ({tg_send_res.get('open_eq_high_count', 0)}) to Telegram!"
+                        )
+                    else:
+                        st.warning("⚠️ No Telegram target chat configured (`TELEGRAM_CHAT_ID` unset and no authorized chat yet). Send `/start` to your bot first.")
+                except Exception as tg_err:
+                    st.error(f"⚠️ Could not send Telegram alert: {tg_err}")
 
 
 # =====================================================================
