@@ -418,6 +418,37 @@ class TestTelegramBotWatchlist(unittest.TestCase):
                 sent_payload = calls[-1][1]
                 self.assertIn("RELIANCE, SBIN", sent_payload["text"])
 
+    def test_cdsl_in_universe_dynamic_nse_and_ih_eod_broadcast(self):
+        from fo_stocks import get_fo_universe
+        from sector_rotation_engine import STOCK_SECTOR_MAP
+
+        self.assertIn("CDSL", get_fo_universe())
+        self.assertEqual(STOCK_SECTOR_MAP.get("CDSL"), "NIFTY_FIN_SERVICE")
+
+        with patch("telegram_bot_watchlist._verify_live_nse_symbol", side_effect=lambda s: s == "SWIGGY"):
+            v, inv = tbw.parse_stock_symbols_input("CDSL SWIGGY NOTREAL99", allow_dynamic_nse=True)
+            self.assertEqual(v, ["CDSL", "SWIGGY"])
+            self.assertEqual(inv, ["NOTREAL99"])
+
+        setup = [{
+            "symbol": "CDSL", "direction": "BULLISH", "score": 88.0,
+            "entry": 1500.0, "sl": 1480.0, "t1": 1525.0, "t2": 1550.0,
+            "contract_series": "CURRENT_MONTH", "ivp": 35.0,
+            "ivp_tag": "NEUTRAL_STANDARD", "recommended_lots": 1, "risk_per_lot_inr": 6000.0,
+        }]
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok123", "TELEGRAM_CHAT_ID": "111"}), \
+             patch("live_automation_workflow.telegram_bot_watchlist.load_telegram_watchlist_config", return_value={"authorized_chat_ids": ["111", "222"]}), \
+             patch("live_automation_workflow.requests.post") as mock_post:
+            mock_resp = MagicMock()
+            mock_resp.ok = True
+            mock_post.return_value = mock_resp
+
+            ok = law.send_telegram_alert(setup, header="10:16 AM IST — Test", broadcast_authorized=True)
+            self.assertTrue(ok)
+            self.assertEqual(mock_post.call_count, 2)
+            sent_cids = [c.kwargs["json"]["chat_id"] for c in mock_post.call_args_list]
+            self.assertEqual(sent_cids, ["111", "222"])
+
 
 if __name__ == "__main__":
     unittest.main()

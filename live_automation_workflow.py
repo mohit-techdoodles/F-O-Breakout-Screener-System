@@ -39,34 +39,58 @@ from fno_derivatives_risk_layer import (
 )
 
 
-def send_telegram_alert(setups: List[Dict[str, Any]], header: str) -> bool:
+def send_telegram_alert(
+    setups: List[Dict[str, Any]],
+    header: str,
+    broadcast_authorized: bool = False,
+) -> bool:
     """
     Spec Section 2.2 Telegram Push Dispatcher.
     Reads `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` strictly from environment variables.
+    When `broadcast_authorized=True`, also sends to every user chat registered via `/start`.
     Returns True if dispatched, False if setups empty or credentials absent.
     """
     if not setups:
         return False
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token:
+        raise EnvironmentError("TELEGRAM_BOT_TOKEN environment variable must be set.")
+
     bot_id = bot_token.split(":", 1)[0].strip() if ":" in bot_token else ""
-    if bot_id and chat_id == bot_id:
-        valid_auth = [
-            c for c in telegram_bot_watchlist.load_telegram_watchlist_config().get("authorized_chat_ids", [])
-            if c and c != bot_id
-        ]
-        if valid_auth:
-            chat_id = valid_auth[0]
-        else:
-            raise ValueError(
-                "TELEGRAM_CHAT_ID matches your bot's own ID (bots cannot message themselves). "
-                "Send /start to your bot or set TELEGRAM_CHAT_ID to your personal user chat ID."
+    env_cid = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+    if broadcast_authorized:
+        cfg = telegram_bot_watchlist.load_telegram_watchlist_config()
+        targets = telegram_bot_watchlist._resolve_target_chat_ids(cfg, bot_token=bot_token)
+        if not targets:
+            if env_cid and env_cid == bot_id:
+                raise ValueError(
+                    "TELEGRAM_CHAT_ID matches your bot's own ID (bots cannot message themselves). "
+                    "Send /start to your bot or set TELEGRAM_CHAT_ID to your personal user chat ID."
+                )
+            raise EnvironmentError(
+                "TELEGRAM_CHAT_ID or at least one /start-registered Telegram chat is required."
             )
-    if not bot_token or not chat_id:
-        raise EnvironmentError(
-            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
-        )
+    else:
+        chat_id = env_cid
+        if bot_id and chat_id == bot_id:
+            valid_auth = [
+                c for c in telegram_bot_watchlist.load_telegram_watchlist_config().get("authorized_chat_ids", [])
+                if c and c != bot_id
+            ]
+            if valid_auth:
+                chat_id = valid_auth[0]
+            else:
+                raise ValueError(
+                    "TELEGRAM_CHAT_ID matches your bot's own ID (bots cannot message themselves). "
+                    "Send /start to your bot or set TELEGRAM_CHAT_ID to your personal user chat ID."
+                )
+        if not chat_id:
+            raise EnvironmentError(
+                "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
+            )
+        targets = [chat_id]
 
     lines = [f"<b>{html.escape(header)}</b>", ""]
     for idx, s in enumerate(setups, start=1):
@@ -81,21 +105,27 @@ def send_telegram_alert(setups: List[Dict[str, Any]], header: str) -> bool:
             f"   Lots: {s['recommended_lots']} (Risk/Lot: ₹{s['risk_per_lot_inr']})"
         )
 
-    payload = {
-        "chat_id": chat_id,
-        "text": "\n".join(lines),
-        "parse_mode": "HTML",
-    }
-    resp = requests.post(
-        f"https://api.telegram.org/bot{bot_token}/sendMessage",
-        json=payload,
-        timeout=15,
-    )
-    if not resp.ok:
-        # Log Telegram API JSON error description (contains no secret tokens) before raising
-        print(f"Telegram API error ({resp.status_code}): {resp.text}")
-    resp.raise_for_status()
-    return True
+    msg_text = "\n".join(lines)
+    sent_any = False
+    for target_cid in targets:
+        payload = {
+            "chat_id": target_cid,
+            "text": msg_text,
+            "parse_mode": "HTML",
+        }
+        resp = requests.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            err_txt = f"Telegram API error ({resp.status_code}) for chat_id={target_cid}: {resp.text}"
+            print(err_txt)
+            if not broadcast_authorized:
+                resp.raise_for_status()
+            continue
+        sent_any = True
+    return sent_any
 
 
 def _dataframe_to_alert_payloads(df_top: pd.DataFrame, setup_override: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -227,6 +257,7 @@ def run_intraday_ih_scan(
         dispatched = send_telegram_alert(
             setups,
             header=f"10:16 AM IST — Intraday IH & R1 Top {len(setups)} Setups ({now_ist.strftime('%d %b %Y')})",
+            broadcast_authorized=True,
         )
 
     return {
@@ -290,6 +321,7 @@ def run_eod_swing_scan(
         dispatched = send_telegram_alert(
             setups,
             header=f"03:35 PM IST — EOD Swing Top {len(setups)} Setups ({now_ist.strftime('%d %b %Y')})",
+            broadcast_authorized=True,
         )
 
     return {

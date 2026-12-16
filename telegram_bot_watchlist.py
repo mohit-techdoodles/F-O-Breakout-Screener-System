@@ -319,9 +319,31 @@ def _set_watchlist_for_chat(
     return save_telegram_watchlist_config(cfg, config_path=config_path)
 
 
-def parse_stock_symbols_input(raw_text: str) -> Tuple[List[str], List[str]]:
+_DYNAMIC_NSE_VALID_CACHE: Dict[str, bool] = {}
+_NON_TICKER_STOPWORDS = {"HI", "HELLO", "HEY", "OK", "YES", "NO", "THANKS", "THANK", "PLEASE", "BYE", "START", "HELP", "SCAN", "MENU"}
+
+
+def _verify_live_nse_symbol(sym: str) -> bool:
+    """Validates any NSE equity/F&O ticker not in static `VERIFIED_FO_STOCKS` via Yahoo Finance `.NS`."""
+    clean = sym.strip().upper()
+    if not clean or clean in _NON_TICKER_STOPWORDS or not re.match(r"^[A-Z0-9&-]{2,15}$", clean):
+        return False
+    if clean in _DYNAMIC_NSE_VALID_CACHE:
+        return _DYNAMIC_NSE_VALID_CACHE[clean]
+    try:
+        import yfinance as yf
+        hist = yf.Ticker(f"{clean}.NS").history(period="5d")
+        is_valid = isinstance(hist, pd.DataFrame) and not hist.empty
+    except Exception:
+        is_valid = False
+    _DYNAMIC_NSE_VALID_CACHE[clean] = is_valid
+    return is_valid
+
+
+def parse_stock_symbols_input(raw_text: str, allow_dynamic_nse: bool = False) -> Tuple[List[str], List[str]]:
     """
     Parses user-provided ticker tokens (comma/space/newline separated) against `get_fo_universe()`.
+    When `allow_dynamic_nse=True`, also validates any other NSE `.NS` symbol live via yfinance.
     Returns `(valid_symbols, invalid_tokens)`.
     """
     universe = set(get_fo_universe())
@@ -334,7 +356,7 @@ def parse_stock_symbols_input(raw_text: str) -> Tuple[List[str], List[str]]:
         if tok.startswith("/") or tok.startswith("@"):
             continue
         sym = tok[:-3] if tok.endswith(".NS") else tok
-        if sym in universe:
+        if sym in universe or (allow_dynamic_nse and _verify_live_nse_symbol(sym)):
             if sym not in seen_v:
                 seen_v.add(sym)
                 valid.append(sym)
@@ -1008,7 +1030,12 @@ def run_continuous_two_scenario_tick(
     if precomputed_df is not None and not precomputed_df.empty:
         raw_df = precomputed_df.copy()
     else:
-        raw_df = fetch_universe_df_for_telegram(universe_symbols=universe_symbols)
+        combined_syms = (
+            sorted(set(get_fo_universe()) | set(watchlist_syms))
+            if universe_symbols is None
+            else universe_symbols
+        )
+        raw_df = fetch_universe_df_for_telegram(universe_symbols=combined_syms)
 
     if raw_df is None or raw_df.empty:
         return {"status": "no_data", "date": today_str, "new_s1_count": 0, "new_s2_count": 0, "new_ohol_count": 0, "dispatched": False}
@@ -1158,7 +1185,12 @@ def run_telegram_two_scenario_scan(
             if not extra_df.empty:
                 raw_df = pd.concat([raw_df, extra_df], ignore_index=True)
     else:
-        raw_df = fetch_universe_df_for_telegram(universe_symbols=universe_symbols)
+        combined_syms = (
+            sorted(set(get_fo_universe()) | set(watchlist_syms))
+            if universe_symbols is None
+            else universe_symbols
+        )
+        raw_df = fetch_universe_df_for_telegram(universe_symbols=combined_syms)
 
     res = extract_telegram_two_scenarios(raw_df, watchlist_symbols=watchlist_syms)
     ohol_res = extract_open_high_low_matches(raw_df, watchlist_symbols=watchlist_syms) if include_open_hl else {
@@ -1728,7 +1760,7 @@ def handle_telegram_update(
             )
             return {"handled": True, "action": "add_prompt"}
 
-        valid, invalid = parse_stock_symbols_input(raw_arg)
+        valid, invalid = parse_stock_symbols_input(raw_arg, allow_dynamic_nse=True)
         cfg = load_telegram_watchlist_config(config_path=config_path)
         cfg["pending_input_mode"].pop(chat_id, None)
         save_telegram_watchlist_config(cfg, config_path=config_path)
@@ -1809,8 +1841,8 @@ def handle_telegram_update(
             _do_cmd_scan()
         return {"handled": True, "action": f"cmd:{low}"}
 
-    # Convenience: if user sends raw ticker symbol(s) directly (e.g. "RELIANCE SBIN")
-    valid_raw, invalid_raw = parse_stock_symbols_input(text)
+    # Convenience: if user sends raw ticker symbol(s) directly (e.g. "RELIANCE SBIN CDSL")
+    valid_raw, invalid_raw = parse_stock_symbols_input(text, allow_dynamic_nse=True)
     if valid_raw and not invalid_raw:
         res = add_watchlist_symbols(valid_raw, chat_id=chat_id, config_path=config_path)
         msg_txt = (
