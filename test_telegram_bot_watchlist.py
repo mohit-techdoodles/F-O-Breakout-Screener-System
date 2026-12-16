@@ -375,6 +375,49 @@ class TestTelegramBotWatchlist(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_view_watchlist_callback_survives_expired_ack_and_edit_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "tg_wl.json"
+            tbw.add_watchlist_symbols(["RELIANCE", "SBIN"], chat_id="321", config_path=cfg_path)
+
+            calls = []
+
+            def fake_post(url, json=None, timeout=None):
+                calls.append((url.rsplit("/", 1)[-1], json))
+                resp = MagicMock()
+                if url.endswith("/answerCallbackQuery"):
+                    resp.ok = False
+                    resp.status_code = 400
+                    resp.text = '{"ok":false,"description":"Bad Request: query is too old"}'
+                elif url.endswith("/editMessageText"):
+                    resp.ok = False
+                    resp.status_code = 400
+                    resp.text = '{"ok":false,"description":"Bad Request: message can\'t be edited"}'
+                else:
+                    resp.ok = True
+                    resp.status_code = 200
+                    resp.json.return_value = {"ok": True, "result": True}
+                return resp
+
+            with patch("telegram_bot_watchlist.requests.post", side_effect=fake_post):
+                out = tbw.handle_telegram_update(
+                    {
+                        "update_id": 77,
+                        "callback_query": {
+                            "id": "expired_cb",
+                            "data": "menu:watchlist",
+                            "message": {"message_id": 12, "chat": {"id": 321}},
+                        },
+                    },
+                    bot_token="tok",
+                    config_path=cfg_path,
+                )
+                self.assertEqual(out["action"], "menu:watchlist")
+                methods = [m for m, _ in calls]
+                self.assertEqual(methods, ["answerCallbackQuery", "editMessageText", "sendMessage"])
+                sent_payload = calls[-1][1]
+                self.assertIn("RELIANCE, SBIN", sent_payload["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

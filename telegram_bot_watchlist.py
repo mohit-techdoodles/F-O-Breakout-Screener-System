@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -103,7 +104,8 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
     if not target.exists():
         return defaults
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        with _CONFIG_LOCK:
+            raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return defaults
         chat_wl_raw = raw.get("chat_watchlists", {})
@@ -143,6 +145,8 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
 
 _GIST_FILENAME: str = "telegram_watchlist_config.json"
 _LAST_GIST_STATE_SIG: Optional[str] = None
+_CONFIG_LOCK = threading.RLock()
+_SCAN_LOCK = threading.Lock()
 
 
 def _gist_credentials() -> Tuple[str, str]:
@@ -278,10 +282,11 @@ def save_telegram_watchlist_config(
         "last_update_id": int(cfg.get("last_update_id", 0) or 0),
         "updated_at_ist": now_ist,
     }
-    target.write_text(json.dumps(clean_payload, indent=2), encoding="utf-8")
-    should_sync = (config_path is None) if sync_gist is None else bool(sync_gist)
-    if should_sync:
-        push_config_to_gist(clean_payload)
+    with _CONFIG_LOCK:
+        target.write_text(json.dumps(clean_payload, indent=2), encoding="utf-8")
+        should_sync = (config_path is None) if sync_gist is None else bool(sync_gist)
+        if should_sync:
+            push_config_to_gist(clean_payload)
     return clean_payload
 
 
@@ -1458,20 +1463,32 @@ def handle_telegram_update(
         watchlist = get_watchlist_for_chat(chat_id=chat_id, config_path=config_path)
 
         def _ack(text: str = ""):
-            _tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": text}, bot_token=tok)
+            try:
+                _tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": text}, bot_token=tok, timeout=10)
+            except Exception as ack_exc:
+                print(f"[telegram_bot] answerCallbackQuery skipped ({data}): {ack_exc}")
 
         def _edit(text: str, markup: Dict[str, Any]):
-            _tg_api_call(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                    "reply_markup": markup,
-                },
-                bot_token=tok,
-            )
+            try:
+                _tg_api_call(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "reply_markup": markup,
+                    },
+                    bot_token=tok,
+                )
+            except Exception as edit_exc:
+                err_s = str(edit_exc).lower()
+                if "message is not modified" in err_s:
+                    return
+                print(f"[telegram_bot] editMessageText fallback ({data}): {edit_exc}")
+                send_telegram_raw_messages([text], chat_id=chat_id, bot_token=tok, reply_markup=markup)
+
+        print(f"[telegram_bot] callback data={data} chat_id={chat_id}")
 
         if data == "noop":
             _ack()
@@ -1603,17 +1620,31 @@ def handle_telegram_update(
                 chat_id=chat_id,
                 bot_token=tok,
             )
-            runner(
-                chat_id=chat_id,
-                send_alert=True,
-                skip_holiday_check=True,
-                include_scenario1=inc_s1,
-                include_scenario2=inc_s2,
-                include_open_hl=inc_oh,
-                include_empty_notices=True,
-                config_path=config_path,
-                bot_token=tok,
-            )
+
+            def _do_cb_scan():
+                try:
+                    runner(
+                        chat_id=chat_id,
+                        send_alert=True,
+                        skip_holiday_check=True,
+                        include_scenario1=inc_s1,
+                        include_scenario2=inc_s2,
+                        include_open_hl=inc_oh,
+                        include_empty_notices=True,
+                        config_path=config_path,
+                        bot_token=tok,
+                    )
+                except Exception as cb_scan_exc:
+                    print(f"[telegram_bot] scan callback error: {cb_scan_exc}")
+                    try:
+                        send_telegram_raw_messages([f"⚠️ Scan error: {html.escape(str(cb_scan_exc))}"], chat_id=chat_id, bot_token=tok)
+                    except Exception:
+                        pass
+
+            if scan_runner is None:
+                threading.Thread(target=_do_cb_scan, daemon=True).start()
+            else:
+                _do_cb_scan()
             return {"handled": True, "action": f"scan:{kind}"}
 
         _ack()
@@ -1751,17 +1782,31 @@ def handle_telegram_update(
             chat_id=chat_id,
             bot_token=tok,
         )
-        runner(
-            chat_id=chat_id,
-            send_alert=True,
-            skip_holiday_check=True,
-            include_scenario1=inc_s1,
-            include_scenario2=inc_s2,
-            include_open_hl=inc_oh,
-            include_empty_notices=True,
-            config_path=config_path,
-            bot_token=tok,
-        )
+
+        def _do_cmd_scan():
+            try:
+                runner(
+                    chat_id=chat_id,
+                    send_alert=True,
+                    skip_holiday_check=True,
+                    include_scenario1=inc_s1,
+                    include_scenario2=inc_s2,
+                    include_open_hl=inc_oh,
+                    include_empty_notices=True,
+                    config_path=config_path,
+                    bot_token=tok,
+                )
+            except Exception as cmd_scan_exc:
+                print(f"[telegram_bot] command scan error: {cmd_scan_exc}")
+                try:
+                    send_telegram_raw_messages([f"⚠️ Scan error: {html.escape(str(cmd_scan_exc))}"], chat_id=chat_id, bot_token=tok)
+                except Exception:
+                    pass
+
+        if scan_runner is None:
+            threading.Thread(target=_do_cmd_scan, daemon=True).start()
+        else:
+            _do_cmd_scan()
         return {"handled": True, "action": f"cmd:{low}"}
 
     # Convenience: if user sends raw ticker symbol(s) directly (e.g. "RELIANCE SBIN")
@@ -1924,6 +1969,14 @@ def run_telegram_polling_loop(
     import spot_fut_email_alerts as sfea
 
     tok = _resolve_bot_token()
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    try:
+        _tg_api_call("deleteWebhook", {"drop_pending_updates": False}, bot_token=tok, timeout=10)
+    except Exception:
+        pass
     if config_path is None:
         pull_config_from_gist(config_path=config_path)
     if enable_health_server:
@@ -1933,6 +1986,79 @@ def run_telegram_polling_loop(
         f"monitor_interval={monitor_interval_seconds}s, with_email={with_email}, "
         f"health_server={enable_health_server})..."
     )
+
+    def _run_background_scans(now_dt: datetime.datetime):
+        if not _SCAN_LOCK.acquire(blocking=False):
+            return
+        try:
+            today_str = str(now_dt.date())
+            cfg = load_telegram_watchlist_config(config_path=config_path)
+            fired_slots = set(cfg.get("fired_exact_slots", []))
+
+            def _mark_slot_fired(slot_id: str):
+                latest = load_telegram_watchlist_config(config_path=config_path)
+                lst = latest.setdefault("fired_exact_slots", [])
+                if slot_id not in lst:
+                    lst.append(slot_id)
+                    save_telegram_watchlist_config(latest, config_path=config_path)
+
+            # 1. Exact 10:16 AM IST — Intraday IH & R1 Top X Setups
+            ih_slot = f"{today_str}_10:16_IH"
+            if auto_schedule and _match_exact_slot_window(now_dt, "10:16") and ih_slot not in fired_slots:
+                _mark_slot_fired(ih_slot)
+                print(f"[option_a_worker] Triggering exact 10:16 AM IST Intraday IH scan ({now_dt.strftime('%H:%M:%S')})...")
+                try:
+                    ih_res = law.run_intraday_ih_scan(send_alert=True, skip_holiday_check=True)
+                    print(f"[option_a_worker] 10:16 IH done: setups={ih_res.get('count')} dispatched={ih_res.get('dispatched')}")
+                except Exception as ih_exc:
+                    print(f"[option_a_worker] 10:16 IH error: {ih_exc}")
+
+            # 2. Exact 03:35 PM IST — EOD Swing Top X Setups
+            eod_slot = f"{today_str}_15:35_EOD"
+            if auto_schedule and _match_exact_slot_window(now_dt, "15:35") and eod_slot not in fired_slots:
+                _mark_slot_fired(eod_slot)
+                print(f"[option_a_worker] Triggering exact 03:35 PM IST EOD Swing scan ({now_dt.strftime('%H:%M:%S')})...")
+                try:
+                    eod_res = law.run_eod_swing_scan(send_alert=True, skip_holiday_check=True)
+                    print(f"[option_a_worker] 15:35 EOD done: setups={eod_res.get('count')} dispatched={eod_res.get('dispatched')}")
+                except Exception as eod_exc:
+                    print(f"[option_a_worker] 15:35 EOD error: {eod_exc}")
+
+            # 3. Optional scheduled Spot/Future .70/.75 Email alerts (10:16, 12:30, 14:00, 15:35)
+            if with_email:
+                for em_hm in schedule_times_ist:
+                    em_slot = f"{today_str}_{em_hm}_EMAIL"
+                    if _match_exact_slot_window(now_dt, em_hm) and em_slot not in fired_slots:
+                        _mark_slot_fired(em_slot)
+                        sess_lbl = "Closing Summary" if em_hm == "15:35" else "Intraday Check"
+                        try:
+                            em_res = sfea.run_spot_fut_70_75_email_scan(
+                                session_label=sess_lbl, send_email=True, skip_holiday_check=True
+                            )
+                            print(f"[option_a_worker] {em_hm} Email: matched={em_res.get('matched_count')} dispatched={em_res.get('dispatched')}")
+                        except Exception as em_exc:
+                            print(f"[option_a_worker] {em_hm} Email error: {em_exc}")
+
+            # 4. Continuous Both-Scenario .70/.75 & Open=H/L Monitor
+            if continuous_70_75 and _is_nse_market_hours_ist(now_dt):
+                try:
+                    tick_res = run_continuous_two_scenario_tick(
+                        send_alert=True,
+                        skip_holiday_check=True,
+                        include_open_hl=(now_dt.hour > 9 or (now_dt.hour == 9 and now_dt.minute >= 30)),
+                        config_path=config_path,
+                        bot_token=tok,
+                    )
+                    if tick_res.get("new_s1_count") or tick_res.get("new_s2_count") or tick_res.get("new_ohol_count"):
+                        print(
+                            f"[option_a_worker] Match Hit @ {tick_res.get('scan_time_ist')}: "
+                            f"S1_new={tick_res.get('new_s1_count')} S2_new={tick_res.get('new_s2_count')} "
+                            f"OHOL_new={tick_res.get('new_ohol_count')} dispatched={tick_res.get('dispatched')}"
+                        )
+                except Exception as mon_exc:
+                    print(f"[option_a_worker] .70/.75 Monitor warning: {mon_exc}")
+        finally:
+            _SCAN_LOCK.release()
 
     last_monitor_ts = 0.0
     while True:
@@ -1946,78 +2072,27 @@ def run_telegram_polling_loop(
             time.sleep(3)
 
         now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
-        today_str = str(now_ist.date())
         if not is_nse_trading_day(now_ist.date()):
             continue
 
         cfg = load_telegram_watchlist_config(config_path=config_path)
         fired_slots = set(cfg.get("fired_exact_slots", []))
-
-        def _mark_slot_fired(slot_id: str):
-            latest = load_telegram_watchlist_config(config_path=config_path)
-            lst = latest.setdefault("fired_exact_slots", [])
-            if slot_id not in lst:
-                lst.append(slot_id)
-                save_telegram_watchlist_config(latest, config_path=config_path)
-
-        # 1. Exact 10:16 AM IST — Intraday IH & R1 Top X Setups (warm execution -> zero GitHub delay)
-        ih_slot = f"{today_str}_10:16_IH"
-        if auto_schedule and _match_exact_slot_window(now_ist, "10:16") and ih_slot not in fired_slots:
-            _mark_slot_fired(ih_slot)
-            print(f"[option_a_worker] Triggering exact 10:16 AM IST Intraday IH scan ({now_ist.strftime('%H:%M:%S')})...")
-            try:
-                ih_res = law.run_intraday_ih_scan(send_alert=True, skip_holiday_check=True)
-                print(f"[option_a_worker] 10:16 IH done: setups={ih_res.get('count')} dispatched={ih_res.get('dispatched')}")
-            except Exception as ih_exc:
-                print(f"[option_a_worker] 10:16 IH error: {ih_exc}")
-
-        # 2. Exact 03:35 PM IST — EOD Swing Top X Setups
-        eod_slot = f"{today_str}_15:35_EOD"
-        if auto_schedule and _match_exact_slot_window(now_ist, "15:35") and eod_slot not in fired_slots:
-            _mark_slot_fired(eod_slot)
-            print(f"[option_a_worker] Triggering exact 03:35 PM IST EOD Swing scan ({now_ist.strftime('%H:%M:%S')})...")
-            try:
-                eod_res = law.run_eod_swing_scan(send_alert=True, skip_holiday_check=True)
-                print(f"[option_a_worker] 15:35 EOD done: setups={eod_res.get('count')} dispatched={eod_res.get('dispatched')}")
-            except Exception as eod_exc:
-                print(f"[option_a_worker] 15:35 EOD error: {eod_exc}")
-
-        # 3. Optional scheduled Spot/Future .70/.75 Email alerts (10:16, 12:30, 14:00, 15:35)
-        if with_email:
-            for em_hm in schedule_times_ist:
-                em_slot = f"{today_str}_{em_hm}_EMAIL"
-                if _match_exact_slot_window(now_ist, em_hm) and em_slot not in fired_slots:
-                    _mark_slot_fired(em_slot)
-                    sess_lbl = "Closing Summary" if em_hm == "15:35" else "Intraday Check"
-                    try:
-                        em_res = sfea.run_spot_fut_70_75_email_scan(
-                            session_label=sess_lbl, send_email=True, skip_holiday_check=True
-                        )
-                        print(f"[option_a_worker] {em_hm} Email: matched={em_res.get('matched_count')} dispatched={em_res.get('dispatched')}")
-                    except Exception as em_exc:
-                        print(f"[option_a_worker] {em_hm} Email error: {em_exc}")
-
-        # 4. Continuous Both-Scenario .70/.75 Monitor (fires once per match as soon as detected)
-        if continuous_70_75 and _is_nse_market_hours_ist(now_ist):
-            now_mono = time.monotonic()
-            if (now_mono - last_monitor_ts) >= max(30, int(monitor_interval_seconds)):
+        today_str = str(now_ist.date())
+        exact_due = (
+            (auto_schedule and _match_exact_slot_window(now_ist, "10:16") and f"{today_str}_10:16_IH" not in fired_slots)
+            or (auto_schedule and _match_exact_slot_window(now_ist, "15:35") and f"{today_str}_15:35_EOD" not in fired_slots)
+            or (with_email and any(_match_exact_slot_window(now_ist, h) and f"{today_str}_{h}_EMAIL" not in fired_slots for h in schedule_times_ist))
+        )
+        now_mono = time.monotonic()
+        mon_due = (
+            continuous_70_75
+            and _is_nse_market_hours_ist(now_ist)
+            and (now_mono - last_monitor_ts) >= max(30, int(monitor_interval_seconds))
+        )
+        if (exact_due or mon_due) and not _SCAN_LOCK.locked():
+            if mon_due:
                 last_monitor_ts = now_mono
-                try:
-                    tick_res = run_continuous_two_scenario_tick(
-                        send_alert=True,
-                        skip_holiday_check=True,
-                        include_open_hl=(now_ist.hour > 9 or (now_ist.hour == 9 and now_ist.minute >= 30)),
-                        config_path=config_path,
-                        bot_token=tok,
-                    )
-                    if tick_res.get("new_s1_count") or tick_res.get("new_s2_count") or tick_res.get("new_ohol_count"):
-                        print(
-                            f"[option_a_worker] Match Hit @ {tick_res.get('scan_time_ist')}: "
-                            f"S1_new={tick_res.get('new_s1_count')} S2_new={tick_res.get('new_s2_count')} "
-                            f"OHOL_new={tick_res.get('new_ohol_count')} dispatched={tick_res.get('dispatched')}"
-                        )
-                except Exception as mon_exc:
-                    print(f"[option_a_worker] .70/.75 Monitor warning: {mon_exc}")
+            threading.Thread(target=_run_background_scans, args=(now_ist,), daemon=True).start()
 
 
 def main():
