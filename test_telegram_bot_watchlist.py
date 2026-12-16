@@ -316,6 +316,65 @@ class TestTelegramBotWatchlist(unittest.TestCase):
                 self.assertFalse(mock_runner.call_args.kwargs["include_scenario1"])
                 self.assertFalse(mock_runner.call_args.kwargs["include_scenario2"])
 
+    def test_render_health_server_and_github_gist_persistence(self):
+        import json
+        import urllib.request
+
+        tbw._LAST_GIST_STATE_SIG = None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "tg_wl.json"
+            gist_payload = {
+                "watchlist_symbols": ["RELIANCE", "INFY"],
+                "chat_watchlists": {"777": ["RELIANCE", "INFY"]},
+                "authorized_chat_ids": ["777"],
+                "sent_matches_by_date": {},
+                "fired_exact_slots": [],
+                "last_update_id": 99,
+            }
+
+            with patch.dict(os.environ, {"TG_STATE_GIST_ID": "gist123", "GH_GIST_TOKEN": "ghp_fake"}):
+                with patch("telegram_bot_watchlist.requests.get") as m_get:
+                    get_resp = MagicMock()
+                    get_resp.ok = True
+                    get_resp.json.return_value = {
+                        "files": {
+                            "telegram_watchlist_config.json": {"content": json.dumps(gist_payload)}
+                        }
+                    }
+                    m_get.return_value = get_resp
+
+                    self.assertTrue(tbw.pull_config_from_gist(config_path=cfg_path))
+                    loaded = tbw.load_telegram_watchlist_config(config_path=cfg_path)
+                    self.assertEqual(loaded["watchlist_symbols"], ["RELIANCE", "INFY"])
+                    self.assertEqual(loaded["last_update_id"], 99)
+
+                with patch("telegram_bot_watchlist.requests.patch") as m_patch:
+                    patch_resp = MagicMock()
+                    patch_resp.ok = True
+                    m_patch.return_value = patch_resp
+
+                    # Unchanged state skips redundant PATCH
+                    tbw.save_telegram_watchlist_config(loaded, config_path=cfg_path, sync_gist=True)
+                    m_patch.assert_not_called()
+
+                    # Adding a new symbol pushes immediately to Gist
+                    loaded["watchlist_symbols"].append("TCS")
+                    tbw.save_telegram_watchlist_config(loaded, config_path=cfg_path, sync_gist=True)
+                    m_patch.assert_called_once()
+
+            srv = tbw.start_render_health_server(port=0, config_path=cfg_path)
+            try:
+                bound_port = srv.server_address[1]
+                with urllib.request.urlopen(f"http://127.0.0.1:{bound_port}/health", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    body = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(body["status"], "ok")
+                    self.assertEqual(body["service"], "nse-fo-telegram-bot")
+                    self.assertEqual(body["watchlist_count"], 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

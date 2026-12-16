@@ -415,6 +415,7 @@ def main():
             "eod_swing_and_email",
             "telegram_two_scenario_70_75",
             "option_a_worker",
+            "render_free_worker",
         ],
         help="Scheduled job to run.",
     )
@@ -422,12 +423,13 @@ def main():
     parser.add_argument("--top30", action="store_true", help="Scan TOP_30_LIQUID instead of full F&O universe.")
     args = parser.parse_args()
 
-    if args.job == "option_a_worker":
+    if args.job in ("option_a_worker", "render_free_worker"):
         telegram_bot_watchlist.run_telegram_polling_loop(
             auto_schedule=True,
             continuous_70_75=True,
             monitor_interval_seconds=180,
             with_email=bool(os.environ.get("SMTP_EMAIL") and os.environ.get("SMTP_APP_PASSWORD")),
+            enable_health_server=(args.job == "render_free_worker" or bool(os.environ.get("PORT"))),
         )
         return
 

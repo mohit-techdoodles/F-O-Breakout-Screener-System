@@ -24,10 +24,12 @@ import argparse
 import datetime
 from difflib import get_close_matches
 import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -139,11 +141,113 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
         return defaults
 
 
+_GIST_FILENAME: str = "telegram_watchlist_config.json"
+_LAST_GIST_STATE_SIG: Optional[str] = None
+
+
+def _gist_credentials() -> Tuple[str, str]:
+    gist_id = os.environ.get("TG_STATE_GIST_ID", "").strip()
+    token = (os.environ.get("GH_GIST_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    return gist_id, token
+
+
+def _state_signature(payload: Dict[str, Any]) -> str:
+    core = {
+        "watchlist_symbols": payload.get("watchlist_symbols", []),
+        "chat_watchlists": payload.get("chat_watchlists", {}),
+        "authorized_chat_ids": payload.get("authorized_chat_ids", []),
+        "sent_matches_by_date": payload.get("sent_matches_by_date", {}),
+        "fired_exact_slots": payload.get("fired_exact_slots", []),
+        "last_update_id": payload.get("last_update_id", 0),
+    }
+    return json.dumps(core, sort_keys=True)
+
+
+def pull_config_from_gist(config_path: Optional[Path] = None) -> bool:
+    """
+    Loads persisted Telegram watchlist & daily dedupe state from a private GitHub Gist
+    (used on ephemeral hosts like Render Free so state survives container restarts/sleeps).
+    """
+    global _LAST_GIST_STATE_SIG
+    gist_id, tok = _gist_credentials()
+    if not gist_id or not tok:
+        return False
+
+    target = Path(config_path) if config_path is not None else DEFAULT_TG_CONFIG_PATH
+    try:
+        resp = requests.get(
+            f"https://api.github.com/gists/{gist_id}",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "nse-fo-telegram-bot",
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[gist_sync] Pull warning ({resp.status_code}): {resp.text[:200]}")
+            return False
+        files = resp.json().get("files", {}) if isinstance(resp.json(), dict) else {}
+        f_obj = files.get(_GIST_FILENAME)
+        if not f_obj or not isinstance(f_obj.get("content"), str):
+            return False
+        parsed = json.loads(f_obj["content"])
+        if not isinstance(parsed, dict):
+            return False
+        target.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+        _LAST_GIST_STATE_SIG = _state_signature(parsed)
+        print(
+            f"[gist_sync] Restored state from Gist: watchlist={len(parsed.get('watchlist_symbols', []))}, "
+            f"chats={len(parsed.get('authorized_chat_ids', []))}"
+        )
+        return True
+    except Exception as exc:
+        print(f"[gist_sync] Pull error: {exc}")
+        return False
+
+
+def push_config_to_gist(payload: Dict[str, Any], force: bool = False) -> bool:
+    """Persists Telegram watchlist & daily dedupe state to GitHub Gist when changed."""
+    global _LAST_GIST_STATE_SIG
+    gist_id, tok = _gist_credentials()
+    if not gist_id or not tok:
+        return False
+
+    sig = _state_signature(payload)
+    if not force and sig == _LAST_GIST_STATE_SIG:
+        return True
+
+    try:
+        resp = requests.patch(
+            f"https://api.github.com/gists/{gist_id}",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "nse-fo-telegram-bot",
+            },
+            json={
+                "files": {
+                    _GIST_FILENAME: {"content": json.dumps(payload, indent=2)}
+                }
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[gist_sync] Push warning ({resp.status_code}): {resp.text[:200]}")
+            return False
+        _LAST_GIST_STATE_SIG = sig
+        return True
+    except Exception as exc:
+        print(f"[gist_sync] Push error: {exc}")
+        return False
+
+
 def save_telegram_watchlist_config(
     cfg: Dict[str, Any],
     config_path: Optional[Path] = None,
+    sync_gist: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Persists Telegram watchlist state cleanly to JSON (auto-pruning stale daily dedupe keys)."""
+    """Persists Telegram watchlist state cleanly to JSON (and GitHub Gist when configured)."""
     target = Path(config_path) if config_path is not None else DEFAULT_TG_CONFIG_PATH
     now_dt = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
     now_ist = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
@@ -175,6 +279,9 @@ def save_telegram_watchlist_config(
         "updated_at_ist": now_ist,
     }
     target.write_text(json.dumps(clean_payload, indent=2), encoding="utf-8")
+    should_sync = (config_path is None) if sync_gist is None else bool(sync_gist)
+    if should_sync:
+        push_config_to_gist(clean_payload)
     return clean_payload
 
 
@@ -1745,23 +1852,71 @@ def _match_exact_slot_window(now_ist: datetime.datetime, target_hm: str, grace_m
     return target_mins <= cur_mins <= (target_mins + grace_minutes)
 
 
+def start_render_health_server(
+    port: Optional[int] = None,
+    config_path: Optional[Path] = None,
+) -> ThreadingHTTPServer:
+    """
+    Starts a lightweight HTTP `/health` server bound to `0.0.0.0:$PORT` so Render Free
+    Web Services pass port health checks and stay awake via `cron-job.org` pings.
+    """
+    bind_port = int(port if port is not None else os.environ.get("PORT", "10000"))
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def _write_health(self, include_body: bool = True):
+            cfg = load_telegram_watchlist_config(config_path=config_path)
+            now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S IST")
+            payload = {
+                "status": "ok",
+                "service": "nse-fo-telegram-bot",
+                "time_ist": now_ist,
+                "watchlist_count": len(cfg.get("watchlist_symbols", [])),
+                "authorized_chats": len(cfg.get("authorized_chat_ids", [])),
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if include_body:
+                self.wfile.write(raw)
+
+        def do_GET(self):
+            self._write_health(include_body=True)
+
+        def do_HEAD(self):
+            self._write_health(include_body=False)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", bind_port), _HealthHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    print(f"[render_health] HTTP health endpoint listening on 0.0.0.0:{bind_port} (/health)")
+    return server
+
+
 def run_telegram_polling_loop(
     auto_schedule: bool = False,
     continuous_70_75: bool = False,
     monitor_interval_seconds: int = 180,
     with_email: bool = False,
+    enable_health_server: bool = False,
+    web_port: Optional[int] = None,
     schedule_times_ist: Tuple[str, ...] = ("10:16", "12:30", "14:00", "15:35"),
     poll_timeout: int = 5,
     config_path: Optional[Path] = None,
 ) -> None:
     """
-    Option A Always-On Worker:
-      1. Interactive Telegram bot (`getUpdates` short-poll): instant replies to `/start`,
-         stock button toggles, `/add`, `/remove`, `/scan`.
-      2. Continuous `.70/.75` Monitor (`continuous_70_75=True`): scans every `monitor_interval_seconds`
-         during NSE market hours (09:15-15:36 IST) and fires ONCE per newly matched `.70/.75` hit
-         across BOTH Scenario 1 (Watchlist Spot/Future H/L/C) and Scenario 2 (Intraday F&O Spot/Future H/L).
-      3. Exact-Time Warm Breakout Alerts (`auto_schedule=True`): fires `10:16 AM IST` (Intraday IH & R1)
+    Option A Always-On Worker (supports Render Free Web Service + GitHub Gist persistence):
+      1. Optional HTTP `/health` endpoint (`enable_health_server=True`) bound to `0.0.0.0:$PORT`.
+      2. Restores watchlist & dedupe state from GitHub Gist (`TG_STATE_GIST_ID` + `GH_GIST_TOKEN`) on boot.
+      3. Interactive Telegram bot (`getUpdates` short-poll): instant replies to `/start`,
+         stock button toggles, `/add`, `/remove`, `/scan`, `/ohol`.
+      4. Continuous `.70/.75` & `Open=High/Low` Monitor (`continuous_70_75=True`): scans every
+         `monitor_interval_seconds` during NSE market hours (09:15-15:36 IST) and fires ONCE per match.
+      5. Exact-Time Warm Breakout Alerts (`auto_schedule=True`): fires `10:16 AM IST` (Intraday IH & R1)
          and `03:35 PM IST` (EOD Swing) directly from the warm worker with zero GitHub VM boot delay.
          When `with_email=True`, also runs Spot/Future .70/.75 email scans at 10:16, 12:30, 14:00, 15:35 IST.
     """
@@ -1769,9 +1924,14 @@ def run_telegram_polling_loop(
     import spot_fut_email_alerts as sfea
 
     tok = _resolve_bot_token()
+    if config_path is None:
+        pull_config_from_gist(config_path=config_path)
+    if enable_health_server:
+        start_render_health_server(port=web_port, config_path=config_path)
     print(
         f"[option_a_worker] Started (auto_schedule={auto_schedule}, continuous_70_75={continuous_70_75}, "
-        f"monitor_interval={monitor_interval_seconds}s, with_email={with_email})..."
+        f"monitor_interval={monitor_interval_seconds}s, with_email={with_email}, "
+        f"health_server={enable_health_server})..."
     )
 
     last_monitor_ts = 0.0
@@ -1864,6 +2024,7 @@ def main():
     parser = argparse.ArgumentParser(description="Telegram Watchlist Selector & Option A Two-Scenario .70/.75 Bot")
     parser.add_argument("--poll", action="store_true", help="Run interactive Telegram long-polling loop.")
     parser.add_argument("--option-a", action="store_true", help="Run full Option A worker (interactive + continuous .70/.75 + exact 10:16/15:35 IH/EOD).")
+    parser.add_argument("--render-web", action="store_true", help="Run Option A worker with HTTP /health server bound to $PORT for Render Free Web Service.")
     parser.add_argument("--auto-schedule", action="store_true", help="With --poll, trigger exact 10:16 IH & 15:35 EOD scans.")
     parser.add_argument("--continuous-70-75", action="store_true", help="With --poll, monitor both .70/.75 scenarios continuously during market hours.")
     parser.add_argument("--monitor-interval", type=int, default=180, help="Seconds between .70/.75 checks (default: 180s = 3 mins).")
@@ -1873,12 +2034,13 @@ def main():
     parser.add_argument("--top30", action="store_true", help="With --scan, scan TOP_30_LIQUID instead of full F&O universe.")
     args = parser.parse_args()
 
-    if args.option_a or args.poll:
+    if args.render_web or args.option_a or args.poll:
         run_telegram_polling_loop(
-            auto_schedule=args.option_a or args.auto_schedule,
-            continuous_70_75=args.option_a or args.continuous_70_75,
+            auto_schedule=args.render_web or args.option_a or args.auto_schedule,
+            continuous_70_75=args.render_web or args.option_a or args.continuous_70_75,
             monitor_interval_seconds=args.monitor_interval,
             with_email=args.with_email,
+            enable_health_server=args.render_web or bool(os.environ.get("PORT")),
         )
         return
 
