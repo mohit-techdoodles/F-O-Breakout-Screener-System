@@ -24,6 +24,8 @@ import swing_optimization_filters
 importlib.reload(swing_optimization_filters)
 import bb_kc_squeeze_momentum_engine
 importlib.reload(bb_kc_squeeze_momentum_engine)
+import darvas_box_engine
+importlib.reload(darvas_box_engine)
 from fo_stocks import get_yf_symbol, sanitize_symbol
 from volume_profile import calculate_volume_profile
 
@@ -1002,6 +1004,10 @@ def fetch_universe_data_v2(
 
     bb_kc_min_squeeze_bars = int(kwargs.get("bb_kc_min_squeeze_bars", 3))
     bb_kc_require_kc_close = bool(kwargs.get("bb_kc_require_kc_close", True))
+    darvas_confirm_bars = int(kwargs.get("darvas_confirm_bars", darvas_box_engine.DEFAULT_CONFIRM_BARS))
+    darvas_vol_mult = float(kwargs.get("darvas_vol_mult", darvas_box_engine.DEFAULT_VOL_MULT))
+    darvas_max_box_daily = float(kwargs.get("darvas_max_box_height_pct", darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_DAILY))
+    darvas_max_box_1h = float(kwargs.get("darvas_max_box_height_1h", darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H))
 
     records = []
     intraday_cache = {}
@@ -1236,6 +1242,38 @@ def fetch_universe_data_v2(
                 "bb_kc_state_summary": "⚪ NEUTRAL (0d)",
             }
 
+        # Section 7: Darvas Box Breakout & Consolidation State Machine (Daily / 1H / 15m)
+        try:
+            darvas = darvas_box_engine.evaluate_darvas_multi_timeframe(
+                df_intra=sub_intra,
+                df_daily=sub_1y,
+                ltp=ltp,
+                h52=h52,
+                pd_vah=vp.get("PD_VAH"),
+                curr_w_vah=weekly_mz.get("curr_w_vah"),
+                bb_kc_dot_d=bb_kc.get("bb_kc_dot_d", "GREY"),
+                confirm_bars=darvas_confirm_bars,
+                vol_mult=darvas_vol_mult,
+                max_box_height_daily=darvas_max_box_daily,
+                max_box_height_1h=darvas_max_box_1h,
+            )
+        except Exception:
+            darvas = {
+                "darvas_top_d": np.nan, "darvas_bottom_d": np.nan, "darvas_state_d": "FORMING",
+                "darvas_height_pct_d": np.nan, "darvas_dist_top_pct_d": np.nan,
+                "darvas_tight_ok_d": False, "darvas_coiling_d": False,
+                "darvas_sl_d": np.nan, "darvas_t1_d": np.nan, "darvas_t2_d": np.nan,
+                "darvas_vol_ratio_d": 0.0,
+                "darvas_top_1h": np.nan, "darvas_bottom_1h": np.nan, "darvas_state_1h": "FORMING",
+                "darvas_height_pct_1h": np.nan, "darvas_dist_top_pct_1h": np.nan,
+                "darvas_tight_ok_1h": False, "darvas_coiling_1h": False,
+                "darvas_state_15m": "FORMING", "darvas_top_15m": np.nan, "darvas_bottom_15m": np.nan,
+                "darvas_any_breakout": False, "darvas_any_breakdown": False, "darvas_any_coiling": False,
+                "darvas_conf_bbkc": False, "darvas_conf_52w": False, "darvas_conf_mz": False,
+                "darvas_confluence_tags": "None", "darvas_confluence_count": 0,
+                "darvas_state_summary": "FORMING",
+            }
+
         records.append({
             "Symbol": sym,
             "LTP": pricing["spot_close"],
@@ -1461,6 +1499,37 @@ def fetch_universe_data_v2(
             "BB_KC_Confluence_Boost": bb_kc["bb_kc_confluence_boost"],
             "BB_KC_Confluence_Anchors": bb_kc["bb_kc_confluence_anchors"],
             "BB_KC_State_Summary": bb_kc["bb_kc_state_summary"],
+            # Section 7: Darvas Box Breakout & Consolidation Module
+            "Darvas_Top_D": darvas["darvas_top_d"],
+            "Darvas_Bottom_D": darvas["darvas_bottom_d"],
+            "Darvas_State_D": darvas["darvas_state_d"],
+            "Darvas_Height%_D": darvas["darvas_height_pct_d"],
+            "Darvas_Dist_Top%_D": darvas["darvas_dist_top_pct_d"],
+            "Darvas_Tight_OK_D": darvas["darvas_tight_ok_d"],
+            "Darvas_Coiling_D": darvas["darvas_coiling_d"],
+            "Darvas_SL_D": darvas["darvas_sl_d"],
+            "Darvas_T1_D": darvas["darvas_t1_d"],
+            "Darvas_T2_D": darvas["darvas_t2_d"],
+            "Darvas_Vol_Ratio_D": darvas["darvas_vol_ratio_d"],
+            "Darvas_Top_1H": darvas["darvas_top_1h"],
+            "Darvas_Bottom_1H": darvas["darvas_bottom_1h"],
+            "Darvas_State_1H": darvas["darvas_state_1h"],
+            "Darvas_Height%_1H": darvas["darvas_height_pct_1h"],
+            "Darvas_Dist_Top%_1H": darvas["darvas_dist_top_pct_1h"],
+            "Darvas_Tight_OK_1H": darvas["darvas_tight_ok_1h"],
+            "Darvas_Coiling_1H": darvas["darvas_coiling_1h"],
+            "Darvas_State_15m": darvas["darvas_state_15m"],
+            "Darvas_Top_15m": darvas["darvas_top_15m"],
+            "Darvas_Bottom_15m": darvas["darvas_bottom_15m"],
+            "Darvas_Any_Breakout": darvas["darvas_any_breakout"],
+            "Darvas_Any_Breakdown": darvas["darvas_any_breakdown"],
+            "Darvas_Any_Coiling": darvas["darvas_any_coiling"],
+            "Darvas_Conf_BBKC": darvas["darvas_conf_bbkc"],
+            "Darvas_Conf_52W": darvas["darvas_conf_52w"],
+            "Darvas_Conf_MZ": darvas["darvas_conf_mz"],
+            "Darvas_Confluence_Tags": darvas["darvas_confluence_tags"],
+            "Darvas_Confluence_Count": darvas["darvas_confluence_count"],
+            "Darvas_State_Summary": darvas["darvas_state_summary"],
         })
 
     if not records:
@@ -1820,6 +1889,14 @@ def apply_screener_v2_filters(
     if swing_high_conviction_filter != "All":
         common_mask = common_mask & (cond_swing_bull | cond_swing_bear)
 
+    darvas_filter = str(kwargs.get("darvas_filter", "All"))
+    if darvas_filter == "BREAKOUT" and "Darvas_Any_Breakout" in filtered:
+        common_mask = common_mask & (filtered["Darvas_Any_Breakout"] == True)
+    elif darvas_filter == "BREAKDOWN" and "Darvas_Any_Breakdown" in filtered:
+        common_mask = common_mask & (filtered["Darvas_Any_Breakdown"] == True)
+    elif darvas_filter == "COILING_NEAR_TOP" and "Darvas_Any_Coiling" in filtered:
+        common_mask = common_mask & (filtered["Darvas_Any_Coiling"] == True)
+
     all_filtered = filtered[common_mask].sort_values(by="Symbol").reset_index(drop=True)
     bullish_df = filtered[filtered["Bullish_Breakout"]].sort_values(by="Dist_52W_High%", ascending=False).reset_index(drop=True)
     bearish_df = filtered[filtered["Bearish_Breakdown"]].sort_values(by="Dist_52W_Low%", ascending=True).reset_index(drop=True)
@@ -1860,6 +1937,9 @@ def apply_screener_v2_filters(
         "bb_kc_squeeze_on_count": int((df["BB_KC_Dot_D"] == "BLACK").sum()) if "BB_KC_Dot_D" in df else 0,
         "bb_kc_fire_count": int(df["BB_KC_Fire_Any"].sum()) if "BB_KC_Fire_Any" in df else 0,
         "bb_kc_confluence_count": int(df["BB_KC_Confluence_Boost"].sum()) if "BB_KC_Confluence_Boost" in df else 0,
+        "darvas_breakout_count": int(df["Darvas_Any_Breakout"].sum()) if "Darvas_Any_Breakout" in df else 0,
+        "darvas_breakdown_count": int(df["Darvas_Any_Breakdown"].sum()) if "Darvas_Any_Breakdown" in df else 0,
+        "darvas_coiling_count": int(df["Darvas_Any_Coiling"].sum()) if "Darvas_Any_Coiling" in df else 0,
     }
 
     return all_filtered, bullish_df, bearish_df, meta_stats

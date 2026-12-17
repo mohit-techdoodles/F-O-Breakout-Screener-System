@@ -1,0 +1,553 @@
+"""
+Module: darvas_box_engine.py
+Developer Specification: Darvas Box Breakout & Consolidation Module (Screener V2)
+
+Implements:
+  - Strict zero-lookahead Darvas Box state machine (`SEEK_TOP` -> `SEEK_BOT` -> `LOCKED`)
+    requiring `confirm_bars` consecutive non-breaching candles before locking `Box_Top`
+    and `Box_Bottom` (never backfilled onto prior candles).
+  - Volume-validated breakouts/breakdowns (`Volume >= vol_mult * SMA(Volume, 20)`):
+    `FORMING`, `INSIDE_BOX`, `BREAKOUT`, `BREAKOUT_LOW_VOL`, `BREAKDOWN`, `BREAKDOWN_LOW_VOL`.
+  - Box Tightness (`darvas_height_pct`), Coiling proximity (`dist_to_top_pct <= 1.5%`),
+    structural Stop-Loss (`darvas_bottom` / `darvas_top`), and Box-anchored Fibonacci
+    extensions (`1.272` and `1.618`).
+  - Multi-Timeframe (Daily, 1H, 15m) + Section 4 Screener V2 Confluence Matrix
+    (BB/KC First Fire GREY, 52W High <= 5%, Money Zone PD_VAH / Weekly VAH ±0.5%,
+    Fibonacci Targets, Sector Rotation Quadrant alignment).
+  - Plotly horizontal-vertical shaded box overlay (`add_darvas_overlay`) with `line_shape="hv"`.
+  - Zero look-ahead `t+1 Open` historical backtest helper.
+"""
+
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+
+DEFAULT_CONFIRM_BARS: int = 3
+DEFAULT_VOL_MULT: float = 1.5
+DEFAULT_MAX_BOX_HEIGHT_DAILY: float = 8.0
+DEFAULT_MAX_BOX_HEIGHT_1H: float = 2.5
+DEFAULT_COILING_DIST_PCT: float = 1.5
+
+
+def _standardize_ohlcv(df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Normalizes MultiIndex/case-variant OHLCV columns into Open/High/Low/Close/Volume."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        lvl0 = [str(x).strip().capitalize() for x in out.columns.get_level_values(0)]
+        lvl1 = [str(x).strip().capitalize() for x in out.columns.get_level_values(-1)]
+        if any(c in ("Open", "High", "Low", "Close") for c in lvl0):
+            out.columns = out.columns.get_level_values(0)
+        elif any(c in ("Open", "High", "Low", "Close") for c in lvl1):
+            out.columns = out.columns.get_level_values(-1)
+        else:
+            out.columns = out.columns.get_level_values(0)
+
+    rename_map = {}
+    for col in out.columns:
+        cl = str(col).strip().lower()
+        if cl == "open":
+            rename_map[col] = "Open"
+        elif cl == "high":
+            rename_map[col] = "High"
+        elif cl == "low":
+            rename_map[col] = "Low"
+        elif cl == "close":
+            rename_map[col] = "Close"
+        elif cl == "volume":
+            rename_map[col] = "Volume"
+    if rename_map:
+        out = out.rename(columns=rename_map)
+
+    if not all(c in out.columns for c in ("Open", "High", "Low", "Close")):
+        return pd.DataFrame()
+    for col in ("Open", "High", "Low", "Close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    if "Volume" in out.columns:
+        out["Volume"] = pd.to_numeric(out["Volume"], errors="coerce").fillna(0.0)
+    else:
+        out["Volume"] = 0.0
+    return out.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+
+
+def _resample_to_1h(df_intra: Optional[pd.DataFrame]) -> pd.DataFrame:
+    clean = _standardize_ohlcv(df_intra)
+    if clean.empty or not isinstance(clean.index, pd.DatetimeIndex):
+        return pd.DataFrame()
+    return (
+        clean.resample("60min")
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+        .dropna(subset=["Close"])
+    )
+
+
+def compute_darvas_box(
+    df: Optional[pd.DataFrame],
+    confirm_bars: int = DEFAULT_CONFIRM_BARS,
+    vol_mult: float = DEFAULT_VOL_MULT,
+    max_box_height_pct: Optional[float] = DEFAULT_MAX_BOX_HEIGHT_DAILY,
+) -> pd.DataFrame:
+    """
+    Computes non-repainting Darvas Box levels (`darvas_top`, `darvas_bottom`),
+    volume-validated states (`darvas_state`), tightness (`darvas_height_pct`),
+    coiling proximity (`dist_to_top_pct`), structural Stop-Loss, and Box Fib targets.
+    """
+    out = _standardize_ohlcv(df)
+    if out.empty:
+        return pd.DataFrame()
+
+    cb = max(2, min(5, int(confirm_bars)))
+    vm = max(0.5, float(vol_mult))
+    n = len(out)
+
+    box_top = np.full(n, np.nan, dtype=float)
+    box_bottom = np.full(n, np.nan, dtype=float)
+    box_state = ["FORMING"] * n
+    height_pct_arr = np.full(n, np.nan, dtype=float)
+    dist_top_arr = np.full(n, np.nan, dtype=float)
+    tight_ok_arr = np.zeros(n, dtype=bool)
+    coiling_arr = np.zeros(n, dtype=bool)
+    sl_arr = np.full(n, np.nan, dtype=float)
+    t1_arr = np.full(n, np.nan, dtype=float)
+    t2_arr = np.full(n, np.nan, dtype=float)
+
+    highs = out["High"].values.astype(float)
+    lows = out["Low"].values.astype(float)
+    closes = out["Close"].values.astype(float)
+    vols = out["Volume"].values.astype(float)
+    vol_sma = pd.Series(vols, index=out.index).rolling(20, min_periods=1).mean().values
+
+    curr_top = np.nan
+    curr_bot = np.nan
+    top_cand = highs[0]
+    top_count = 0
+    bot_cand = np.nan
+    bot_count = 0
+    state = "SEEK_TOP"
+
+    for i in range(1, n):
+        h = highs[i]
+        l = lows[i]
+        c = closes[i]
+        v = vols[i]
+        v_avg = vol_sma[i]
+
+        if state == "SEEK_TOP":
+            if h > top_cand:
+                top_cand = h
+                top_count = 0
+            else:
+                top_count += 1
+                if top_count >= cb:
+                    curr_top = top_cand
+                    bot_cand = l
+                    bot_count = 0
+                    state = "SEEK_BOT"
+
+        elif state == "SEEK_BOT":
+            if h > curr_top:
+                top_cand = h
+                top_count = 0
+                curr_top = np.nan
+                curr_bot = np.nan
+                bot_cand = np.nan
+                bot_count = 0
+                state = "SEEK_TOP"
+            elif l < bot_cand:
+                bot_cand = l
+                bot_count = 0
+            else:
+                bot_count += 1
+                if bot_count >= cb:
+                    curr_bot = bot_cand
+                    state = "LOCKED"
+
+        if state == "LOCKED":
+            # Assign only once bottom locks (never backfilled onto earlier bars -> non-repainting)
+            box_top[i] = curr_top
+            box_bottom[i] = curr_bot
+            h_pct = ((curr_top - curr_bot) / curr_bot * 100.0) if curr_bot > 0 else np.nan
+            height_pct_arr[i] = round(h_pct, 2) if pd.notna(h_pct) else np.nan
+            d_top = ((curr_top - c) / c * 100.0) if c > 0 else np.nan
+            dist_top_arr[i] = round(d_top, 2) if pd.notna(d_top) else np.nan
+            is_tight = True if max_box_height_pct is None else (pd.notna(h_pct) and h_pct <= float(max_box_height_pct))
+            tight_ok_arr[i] = bool(is_tight)
+
+            vol_ok = bool(pd.notna(v_avg) and v_avg > 0 and v >= vm * v_avg)
+            rng = max(0.0, curr_top - curr_bot)
+            if c > curr_top:
+                box_state[i] = "BREAKOUT" if vol_ok else "BREAKOUT_LOW_VOL"
+                sl_arr[i] = curr_bot
+                t1_arr[i] = round(curr_bot + 1.272 * rng, 2)
+                t2_arr[i] = round(curr_bot + 1.618 * rng, 2)
+                top_cand = h
+                top_count = 0
+                curr_top = np.nan
+                curr_bot = np.nan
+                bot_cand = np.nan
+                bot_count = 0
+                state = "SEEK_TOP"
+            elif c < curr_bot:
+                box_state[i] = "BREAKDOWN" if vol_ok else "BREAKDOWN_LOW_VOL"
+                sl_arr[i] = curr_top
+                t1_arr[i] = round(curr_top - 1.272 * rng, 2)
+                t2_arr[i] = round(curr_top - 1.618 * rng, 2)
+                top_cand = h
+                top_count = 0
+                curr_top = np.nan
+                curr_bot = np.nan
+                bot_cand = np.nan
+                bot_count = 0
+                state = "SEEK_TOP"
+            else:
+                box_state[i] = "INSIDE_BOX"
+                sl_arr[i] = curr_bot
+                t1_arr[i] = round(curr_bot + 1.272 * rng, 2)
+                t2_arr[i] = round(curr_bot + 1.618 * rng, 2)
+                coiling_arr[i] = bool(pd.notna(d_top) and 0.0 <= d_top <= DEFAULT_COILING_DIST_PCT)
+
+    out["darvas_top"] = np.round(box_top, 2)
+    out["darvas_bottom"] = np.round(box_bottom, 2)
+    out["darvas_state"] = box_state
+    out["darvas_height_pct"] = height_pct_arr
+    out["dist_to_top_pct"] = dist_top_arr
+    out["darvas_tight_ok"] = tight_ok_arr
+    out["darvas_coiling"] = coiling_arr
+    out["darvas_sl"] = np.round(sl_arr, 2)
+    out["darvas_t1_1272"] = t1_arr
+    out["darvas_t2_1618"] = t2_arr
+    vol_ratio = np.divide(vols, vol_sma, out=np.zeros_like(vols, dtype=float), where=np.isfinite(vol_sma) & (vol_sma > 0))
+    out["darvas_vol_ratio"] = np.round(vol_ratio, 2)
+    return out
+
+
+def extract_latest_darvas_snapshot(df_darvas: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    """Extracts clean latest-bar snapshot scalars from a `compute_darvas_box` DataFrame."""
+    if df_darvas is None or df_darvas.empty:
+        return {
+            "darvas_top": np.nan,
+            "darvas_bottom": np.nan,
+            "darvas_state": "FORMING",
+            "darvas_height_pct": np.nan,
+            "dist_to_top_pct": np.nan,
+            "darvas_tight_ok": False,
+            "darvas_coiling": False,
+            "darvas_sl": np.nan,
+            "darvas_t1_1272": np.nan,
+            "darvas_t2_1618": np.nan,
+            "darvas_vol_ratio": 0.0,
+        }
+    last = df_darvas.iloc[-1]
+    return {
+        "darvas_top": round(float(last["darvas_top"]), 2) if pd.notna(last.get("darvas_top")) else np.nan,
+        "darvas_bottom": round(float(last["darvas_bottom"]), 2) if pd.notna(last.get("darvas_bottom")) else np.nan,
+        "darvas_state": str(last.get("darvas_state", "FORMING")),
+        "darvas_height_pct": round(float(last["darvas_height_pct"]), 2) if pd.notna(last.get("darvas_height_pct")) else np.nan,
+        "dist_to_top_pct": round(float(last["dist_to_top_pct"]), 2) if pd.notna(last.get("dist_to_top_pct")) else np.nan,
+        "darvas_tight_ok": bool(last.get("darvas_tight_ok", False)),
+        "darvas_coiling": bool(last.get("darvas_coiling", False)),
+        "darvas_sl": round(float(last["darvas_sl"]), 2) if pd.notna(last.get("darvas_sl")) else np.nan,
+        "darvas_t1_1272": round(float(last["darvas_t1_1272"]), 2) if pd.notna(last.get("darvas_t1_1272")) else np.nan,
+        "darvas_t2_1618": round(float(last["darvas_t2_1618"]), 2) if pd.notna(last.get("darvas_t2_1618")) else np.nan,
+        "darvas_vol_ratio": round(float(last.get("darvas_vol_ratio", 0.0)), 2),
+    }
+
+
+def evaluate_darvas_multi_timeframe(
+    df_intra: Optional[pd.DataFrame],
+    df_daily: Optional[pd.DataFrame],
+    ltp: Optional[float] = None,
+    h52: Optional[float] = None,
+    pd_vah: Optional[float] = None,
+    curr_w_vah: Optional[float] = None,
+    bb_kc_dot_d: str = "GREY",
+    confirm_bars: int = DEFAULT_CONFIRM_BARS,
+    vol_mult: float = DEFAULT_VOL_MULT,
+    max_box_height_daily: Optional[float] = DEFAULT_MAX_BOX_HEIGHT_DAILY,
+    max_box_height_1h: Optional[float] = DEFAULT_MAX_BOX_HEIGHT_1H,
+) -> Dict[str, Any]:
+    """
+    Runs Darvas Box across Daily (1D), 1-Hour (1H), and 15-Minute (15m) timeframes
+    and evaluates Section 4 Screener V2 Confluence Matrix rules.
+    """
+    df_1h = _resample_to_1h(df_intra)
+
+    d_daily = compute_darvas_box(
+        df_daily, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_daily
+    )
+    d_1h = compute_darvas_box(
+        df_1h, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h
+    )
+    d_15m = compute_darvas_box(
+        df_intra, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h
+    )
+
+    sn_d = extract_latest_darvas_snapshot(d_daily)
+    sn_1h = extract_latest_darvas_snapshot(d_1h)
+    sn_15m = extract_latest_darvas_snapshot(d_15m)
+
+    px = ltp
+    if (px is None or np.isnan(px)) and df_daily is not None and not df_daily.empty:
+        px = float(df_daily["Close"].iloc[-1])
+
+    any_breakout = any(sn["darvas_state"] == "BREAKOUT" for sn in (sn_d, sn_1h, sn_15m))
+    any_breakdown = any(sn["darvas_state"] == "BREAKDOWN" for sn in (sn_d, sn_1h, sn_15m))
+    any_coiling = any(sn["darvas_coiling"] for sn in (sn_d, sn_1h, sn_15m))
+
+    # Choose primary active box (prefer Daily active/broken, else 1H, else 15m)
+    active_snap = sn_d if pd.notna(sn_d["darvas_top"]) else (
+        sn_1h if pd.notna(sn_1h["darvas_top"]) else sn_15m
+    )
+
+    # Section 4 Confluence Matrix Rules
+    conf_tags: List[str] = []
+
+    # 1. BB/KC Squeeze First Fire (GREY dot) + Darvas BREAKOUT
+    conf_bbkc = bool(str(bb_kc_dot_d).upper() == "GREY" and any_breakout)
+    if conf_bbkc:
+        conf_tags.append("BB/KC Fire (GREY)")
+
+    # 2. Within 5% of 52W High ("Blue Sky") + BREAKOUT
+    conf_52w = False
+    if any_breakout and px is not None and not np.isnan(px) and h52 is not None and pd.notna(h52) and float(h52) > 0:
+        if px >= float(h52) * 0.95:
+            conf_52w = True
+            conf_tags.append("52W High <=5%")
+
+    # 3. Money Zone: darvas_top within +-0.5% of Prev_Day_VAH or Prev/Curr_Week_VAH
+    conf_mz = False
+    top_px = active_snap["darvas_top"]
+    if pd.notna(top_px) and top_px > 0:
+        for lbl, vah_val in (("PD_VAH", pd_vah), ("Week_VAH", curr_w_vah)):
+            if vah_val is not None and pd.notna(vah_val) and float(vah_val) > 0:
+                if abs(float(top_px) - float(vah_val)) / float(vah_val) <= 0.005:
+                    conf_mz = True
+                    conf_tags.append(f"MZ {lbl} ±0.5%")
+                    break
+
+    summary_parts: List[str] = []
+    for lbl, sn in (("D", sn_d), ("1H", sn_1h), ("15m", sn_15m)):
+        st_val = sn["darvas_state"]
+        if st_val in ("BREAKOUT", "BREAKDOWN", "BREAKOUT_LOW_VOL", "BREAKDOWN_LOW_VOL"):
+            summary_parts.append(f"{lbl}:{st_val}")
+        elif sn["darvas_coiling"]:
+            summary_parts.append(f"{lbl}:COIL({sn['dist_to_top_pct']:.1f}%)")
+        elif st_val == "INSIDE_BOX":
+            summary_parts.append(f"{lbl}:BOX")
+    summary_str = " | ".join(summary_parts) if summary_parts else "FORMING"
+
+    return {
+        "darvas_top_d": sn_d["darvas_top"],
+        "darvas_bottom_d": sn_d["darvas_bottom"],
+        "darvas_state_d": sn_d["darvas_state"],
+        "darvas_height_pct_d": sn_d["darvas_height_pct"],
+        "darvas_dist_top_pct_d": sn_d["dist_to_top_pct"],
+        "darvas_tight_ok_d": sn_d["darvas_tight_ok"],
+        "darvas_coiling_d": sn_d["darvas_coiling"],
+        "darvas_sl_d": sn_d["darvas_sl"],
+        "darvas_t1_d": sn_d["darvas_t1_1272"],
+        "darvas_t2_d": sn_d["darvas_t2_1618"],
+        "darvas_vol_ratio_d": sn_d["darvas_vol_ratio"],
+        "darvas_top_1h": sn_1h["darvas_top"],
+        "darvas_bottom_1h": sn_1h["darvas_bottom"],
+        "darvas_state_1h": sn_1h["darvas_state"],
+        "darvas_height_pct_1h": sn_1h["darvas_height_pct"],
+        "darvas_dist_top_pct_1h": sn_1h["dist_to_top_pct"],
+        "darvas_tight_ok_1h": sn_1h["darvas_tight_ok"],
+        "darvas_coiling_1h": sn_1h["darvas_coiling"],
+        "darvas_state_15m": sn_15m["darvas_state"],
+        "darvas_top_15m": sn_15m["darvas_top"],
+        "darvas_bottom_15m": sn_15m["darvas_bottom"],
+        "darvas_any_breakout": any_breakout,
+        "darvas_any_breakdown": any_breakdown,
+        "darvas_any_coiling": any_coiling,
+        "darvas_conf_bbkc": conf_bbkc,
+        "darvas_conf_52w": conf_52w,
+        "darvas_conf_mz": conf_mz,
+        "darvas_confluence_tags": " + ".join(conf_tags) if conf_tags else "None",
+        "darvas_confluence_count": len(conf_tags),
+        "darvas_state_summary": summary_str,
+    }
+
+
+def annotate_darvas_sector_confluence(df_universe: pd.DataFrame) -> pd.DataFrame:
+    """
+    Applies Section 4 Sector Rotation Confluence rule once `Sector_Quadrant` is attached:
+      - Longs (BREAKOUT) aligned in Leading / Improving sectors
+      - Shorts (BREAKDOWN) aligned in Weakening / Lagging sectors
+    """
+    if df_universe is None or df_universe.empty:
+        return df_universe
+
+    out = df_universe.copy()
+    if "Sector_Quadrant" not in out.columns or "Darvas_State_D" not in out.columns:
+        out["Darvas_Sector_Aligned"] = False
+        return out
+
+    bull_sec = out["Sector_Quadrant"].astype(str).isin(["Leading", "Improving"])
+    bear_sec = out["Sector_Quadrant"].astype(str).isin(["Weakening", "Lagging"])
+    has_brk = out.get("Darvas_Any_Breakout", False) == True
+    has_bdn = out.get("Darvas_Any_Breakdown", False) == True
+    out["Darvas_Sector_Aligned"] = (has_brk & bull_sec) | (has_bdn & bear_sec)
+    return out
+
+
+def add_darvas_overlay(
+    fig: go.Figure,
+    df: pd.DataFrame,
+    row: Optional[int] = 1,
+    col: Optional[int] = 1,
+) -> go.Figure:
+    """
+    Spec Section 5.1 Plotly Candlestick Overlay:
+    Renders non-repainting Darvas Box boundaries using `line_shape="hv"` step lines
+    with a subtle shaded consolidation band between `darvas_top` and `darvas_bottom`.
+    """
+    if df is None or df.empty or "darvas_top" not in df.columns or "darvas_bottom" not in df.columns:
+        return fig
+
+    trace_kw: Dict[str, Any] = {}
+    if row is not None and col is not None:
+        trace_kw = {"row": row, "col": col}
+
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=df["darvas_top"],
+            name="Darvas Top",
+            mode="lines",
+            line=dict(color="#16a34a", width=1.6, dash="dash"),
+            line_shape="hv",
+            connectgaps=False,
+        ),
+        **trace_kw,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=df["darvas_bottom"],
+            name="Darvas Bottom",
+            mode="lines",
+            line=dict(color="#dc2626", width=1.6, dash="dash"),
+            line_shape="hv",
+            fill="tonexty",
+            fillcolor="rgba(148, 163, 184, 0.12)",
+            connectgaps=False,
+        ),
+        **trace_kw,
+    )
+    return fig
+
+
+def backtest_darvas_box_zero_lookahead(
+    df: Optional[pd.DataFrame],
+    confirm_bars: int = DEFAULT_CONFIRM_BARS,
+    vol_mult: float = DEFAULT_VOL_MULT,
+    max_box_height_pct: Optional[float] = DEFAULT_MAX_BOX_HEIGHT_DAILY,
+    horizon_bars: int = 15,
+) -> Dict[str, Any]:
+    """
+    Spec Page 5 Backtesting & Execution Safeguard:
+    Evaluates `BREAKOUT` / `BREAKDOWN` strictly on bar `t` Close, enters on bar `t+1` Open,
+    and exits on structural Stop-Loss (`darvas_bottom` / `darvas_top`), `1.618` target,
+    or `horizon_bars` close.
+    """
+    db = compute_darvas_box(
+        df, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_pct
+    )
+    empty_metrics = {
+        "total_trades": 0,
+        "win_rate_pct": 0.0,
+        "avg_return_pct": 0.0,
+        "total_return_pct": 0.0,
+        "max_drawdown_pct": 0.0,
+    }
+    if db.empty or len(db) < 10:
+        return {**empty_metrics, "metrics": empty_metrics, "trades_df": pd.DataFrame()}
+
+    opens = db["Open"].values.astype(float)
+    highs = db["High"].values.astype(float)
+    lows = db["Low"].values.astype(float)
+    closes = db["Close"].values.astype(float)
+    states = db["darvas_state"].tolist()
+    sls = db["darvas_sl"].values.astype(float)
+    t2s = db["darvas_t2_1618"].values.astype(float)
+    tight_flags = db["darvas_tight_ok"].values.astype(bool)
+    dates = db.index
+
+    n = len(db)
+    trades: List[float] = []
+    rows: List[Dict[str, Any]] = []
+    i = 0
+
+    while i < n - 2:
+        st_i = states[i]
+        is_long = st_i == "BREAKOUT"
+        is_short = st_i == "BREAKDOWN"
+        if (not is_long and not is_short) or not tight_flags[i]:
+            i += 1
+            continue
+
+        entry_idx = i + 1
+        entry_px = opens[entry_idx]
+        if np.isnan(entry_px) or entry_px <= 0:
+            i += 1
+            continue
+
+        sl_px = sls[i]
+        t2_px = t2s[i]
+        exit_idx = min(n - 1, entry_idx + max(1, int(horizon_bars)))
+        exit_px = closes[exit_idx]
+        exit_reason = "Horizon"
+
+        for k in range(entry_idx, exit_idx + 1):
+            if is_long:
+                if pd.notna(sl_px) and lows[k] <= sl_px:
+                    exit_idx, exit_px, exit_reason = k, sl_px, "StopLoss"
+                    break
+                if pd.notna(t2_px) and highs[k] >= t2_px:
+                    exit_idx, exit_px, exit_reason = k, t2_px, "Target_1.618"
+                    break
+            else:
+                if pd.notna(sl_px) and highs[k] >= sl_px:
+                    exit_idx, exit_px, exit_reason = k, sl_px, "StopLoss"
+                    break
+                if pd.notna(t2_px) and lows[k] <= t2_px:
+                    exit_idx, exit_px, exit_reason = k, t2_px, "Target_1.618"
+                    break
+
+        ret_pct = ((exit_px - entry_px) / entry_px * 100.0) if is_long else ((entry_px - exit_px) / entry_px * 100.0)
+        trades.append(ret_pct)
+        rows.append({
+            "Direction": "LONG" if is_long else "SHORT",
+            "Signal_Date": str(dates[i])[:16],
+            "Entry_Date": str(dates[entry_idx])[:16],
+            "Entry_Open": round(entry_px, 2),
+            "SL": round(float(sl_px), 2) if pd.notna(sl_px) else np.nan,
+            "Target_1.618": round(float(t2_px), 2) if pd.notna(t2_px) else np.nan,
+            "Exit_Date": str(dates[exit_idx])[:16],
+            "Exit_Price": round(float(exit_px), 2),
+            "Exit_Reason": exit_reason,
+            "Return%": round(ret_pct, 2),
+        })
+        i = exit_idx + 1
+
+    if not trades:
+        return {**empty_metrics, "metrics": empty_metrics, "trades_df": pd.DataFrame()}
+
+    arr = np.array(trades, dtype=float)
+    wins = int((arr > 0).sum())
+    equity = np.cumprod(1.0 + arr / 100.0)
+    peak = np.maximum.accumulate(equity)
+    dd = (equity - peak) / peak * 100.0
+    metrics = {
+        "total_trades": len(trades),
+        "win_rate_pct": round(wins / len(trades) * 100.0, 1),
+        "avg_return_pct": round(float(arr.mean()), 2),
+        "total_return_pct": round(float((equity[-1] - 1.0) * 100.0), 2),
+        "max_drawdown_pct": round(float(abs(dd.min())), 2) if len(dd) else 0.0,
+    }
+    return {**metrics, "metrics": metrics, "trades_df": pd.DataFrame(rows)}

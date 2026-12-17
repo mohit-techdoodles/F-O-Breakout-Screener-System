@@ -32,6 +32,7 @@ import trade_journal_engine
 import bb_kc_squeeze_momentum_engine
 import spot_fut_email_alerts
 import telegram_bot_watchlist
+import darvas_box_engine
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -50,6 +51,7 @@ importlib.reload(trade_journal_engine)
 importlib.reload(bb_kc_squeeze_momentum_engine)
 importlib.reload(spot_fut_email_alerts)
 importlib.reload(telegram_bot_watchlist)
+importlib.reload(darvas_box_engine)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -533,6 +535,39 @@ bb_kc_require_kc = st.sidebar.checkbox(
     help="Spec Section 5.2: Head-fake rejection gate; requires Close beyond KC Upper/Lower on squeeze release."
 )
 
+st.sidebar.markdown("---")
+st.sidebar.markdown("### 📦 Darvas Box Module")
+darvas_confirm_bars = int(st.sidebar.number_input(
+    "Confirm Bars (2–5)",
+    min_value=2,
+    max_value=5,
+    value=3,
+    step=1,
+    help="Spec Section 2: Consecutive non-breaching candles before locking Box Top / Box Bottom."
+))
+darvas_vol_mult = float(st.sidebar.number_input(
+    "Breakout Volume Multiple",
+    min_value=0.5,
+    max_value=5.0,
+    value=1.5,
+    step=0.1,
+    help="Spec Section 2: Minimum Volume / SMA(Volume, 20) ratio for BREAKOUT/BREAKDOWN."
+))
+darvas_max_box_pct = float(st.sidebar.number_input(
+    "Max Daily Box Height %",
+    min_value=1.0,
+    max_value=25.0,
+    value=8.0,
+    step=0.5,
+    help="Spec Section 1.1: Tightness ceiling for Daily consolidation boxes (default 8.0%)."
+))
+darvas_signal_mode = st.sidebar.selectbox(
+    "Darvas Box Filter",
+    options=["All", "BREAKOUT", "BREAKDOWN", "COILING_NEAR_TOP"],
+    index=0,
+    help="Spec Section 2: Filter main universe by Darvas Breakout, Breakdown, or Coiling <= 1.5%."
+)
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_nse_ban_list_cached():
     return fno_derivatives_risk_layer.fetch_nse_ban_list()
@@ -563,7 +598,7 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True):
+def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True, d_cb=3, d_vm=1.5, d_max_h=8.0):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
@@ -576,6 +611,9 @@ def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True):
         benchmark_name=b_key,
         bb_kc_min_squeeze_bars=min_sq_bars,
         bb_kc_require_kc_close=req_kc,
+        darvas_confirm_bars=d_cb,
+        darvas_vol_mult=d_vm,
+        darvas_max_box_height_pct=d_max_h,
     )
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -994,6 +1032,9 @@ with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (
         bench_key,
         min_sq_bars=bb_kc_min_bars,
         req_kc=bb_kc_require_kc,
+        d_cb=darvas_confirm_bars,
+        d_vm=darvas_vol_mult,
+        d_max_h=darvas_max_box_pct,
     )
     if "intraday_cache" in base_meta:
         st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
@@ -1020,7 +1061,8 @@ all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
     coiled_spring_filter="Coiled Spring (NR7 or BB Squeeze)" if require_coiled_spring else "All",
     oi_2d_filter=oi_2d_filter,
     swing_high_conviction_filter="High-Conviction Swing Only" if require_high_conviction else "All",
-    range_pos_filter=range_pos_choice
+    range_pos_filter=range_pos_choice,
+    darvas_filter=darvas_signal_mode,
 )
 all_df = ensure_decimal_columns(all_df)
 
@@ -1032,6 +1074,7 @@ if not rot_summary_df.empty:
     all_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(all_df, rot_summary_df, symbol_col="Symbol")
     bull_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(bull_df, rot_summary_df, symbol_col="Symbol")
     bear_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(bear_df, rot_summary_df, symbol_col="Symbol")
+    all_df = darvas_box_engine.annotate_darvas_sector_confluence(all_df)
 
     if sector_gate_mode != "Off (Show All Stocks)":
         all_df = sector_rotation_engine.apply_sector_gatekeeper(all_df, sector_gate_mode)
@@ -3028,9 +3071,10 @@ with tab_swing:
         """, unsafe_allow_html=True)
 
     # Sub-views inside Swing Tab
-    sw_sub1, sw_sub_bbkc, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
+    sw_sub1, sw_sub_bbkc, sw_sub_darvas, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
         "⭐ High-Conviction Swing Candidates",
         "💥 BB/KC Squeeze & Momentum",
+        "📦 Darvas Box Breakouts",
         "⚡ Volatility Compression: Coiled Spring (NR7 + BB Squeeze)",
         "🏛️ Sector RS vs Nifty 750 (Mansfield & Rotation)",
         "📋 Full Universe Swing Optimization Monitor"
@@ -3154,6 +3198,113 @@ with tab_swing:
                     st.info("Daily 1Y cache unavailable for this symbol.")
         else:
             st.warning("BB/KC Squeeze & Momentum columns are not yet populated. Click Refresh Data.")
+
+    with sw_sub_darvas:
+        st.markdown("##### 📦 Darvas Box Breakout & Consolidation Scanner (Zero Look-Ahead)")
+        st.caption(
+            f"Sequential state machine (`SEEK_TOP` ➔ `SEEK_BOT` ➔ `LOCKED`, `confirm_bars={darvas_confirm_bars}`, "
+            f"`Volume ≥ {darvas_vol_mult:.1f}×SMA20`, Tightness ceiling `≤ {darvas_max_box_pct:.1f}%` Daily / `≤ 2.5%` 1H) "
+            "with Section 4 Confluence Matrix (BB/KC First Fire, 52W High, Money Zone VAH, Fib 1.272/1.618, Sector Rotation)."
+        )
+
+        if not all_df.empty and "Darvas_State_D" in all_df.columns:
+            db_brk_cnt = int((all_df["Darvas_Any_Breakout"] == True).sum())
+            db_bdn_cnt = int((all_df["Darvas_Any_Breakdown"] == True).sum())
+            db_coil_cnt = int((all_df["Darvas_Any_Coiling"] == True).sum())
+            db_conf_cnt = int(((all_df["Darvas_Confluence_Count"] > 0) | (all_df.get("Darvas_Sector_Aligned", False) == True)).sum())
+
+            dc1, dc2, dc3, dc4 = st.columns(4)
+            dc1.metric("🚀 Volume Breakouts (D/1H/15m)", db_brk_cnt)
+            dc2.metric("🔻 Volume Breakdowns (D/1H/15m)", db_bdn_cnt)
+            dc3.metric("🌀 Coiling Near Top (≤1.5%)", db_coil_cnt)
+            dc4.metric("⭐ Confluence Aligned", db_conf_cnt)
+
+            darvas_view_filter = st.radio(
+                "Filter Darvas Box Universe",
+                options=[
+                    "All Universe",
+                    "🚀 BREAKOUT (D/1H/15m)",
+                    "🔻 BREAKDOWN (D/1H/15m)",
+                    "🌀 COILING_NEAR_TOP (≤1.5%)",
+                    "🎯 Tight Daily Box Only",
+                    "⭐ Multi-Module Confluence Only",
+                ],
+                horizontal=True,
+                key="darvas_view_filter_radio",
+            )
+
+            db_df = all_df.copy()
+            if darvas_view_filter.startswith("🚀"):
+                db_df = db_df[db_df["Darvas_Any_Breakout"] == True]
+            elif darvas_view_filter.startswith("🔻"):
+                db_df = db_df[db_df["Darvas_Any_Breakdown"] == True]
+            elif darvas_view_filter.startswith("🌀"):
+                db_df = db_df[db_df["Darvas_Any_Coiling"] == True]
+            elif darvas_view_filter.startswith("🎯"):
+                db_df = db_df[db_df["Darvas_Tight_OK_D"] == True]
+            elif darvas_view_filter.startswith("⭐"):
+                db_df = db_df[(db_df["Darvas_Confluence_Count"] > 0) | (db_df.get("Darvas_Sector_Aligned", False) == True)]
+
+            if not db_df.empty:
+                db_df = db_df.sort_values(
+                    by=["Darvas_Any_Breakout", "Darvas_Any_Breakdown", "Darvas_Confluence_Count", "Darvas_Any_Coiling"],
+                    ascending=[False, False, False, False],
+                ).reset_index(drop=True)
+                darvas_cols = [
+                    "Symbol", "LTP", "Chg%", "Darvas_State_Summary",
+                    "Darvas_Top_D", "Darvas_Bottom_D", "Darvas_State_D",
+                    "Darvas_Height%_D", "Darvas_Dist_Top%_D", "Darvas_Tight_OK_D",
+                    "Darvas_SL_D", "Darvas_T1_D", "Darvas_T2_D", "Darvas_Vol_Ratio_D",
+                    "Darvas_Top_1H", "Darvas_Bottom_1H", "Darvas_State_1H",
+                    "Darvas_State_15m", "Darvas_Confluence_Tags", "Darvas_Sector_Aligned",
+                ]
+                avail_db_cols = [c for c in darvas_cols if c in db_df.columns]
+                h_db = min(520, max(260, 55 + len(db_df) * 35))
+                st.dataframe(db_df[avail_db_cols], width="stretch", height=h_db, hide_index=True)
+
+                csv_db = db_df[avail_db_cols].to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "📥 Export Darvas Box CSV",
+                    data=csv_db,
+                    file_name=f"darvas_box_screener_{datetime.date.today()}.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("ℹ️ No symbols match the selected Darvas Box filter right now.")
+
+            with st.expander("🧪 Zero Look-Ahead Darvas Box Backtest (`t+1 Open` Execution)", expanded=False):
+                dbt_c1, dbt_c2 = st.columns([2, 1])
+                with dbt_c1:
+                    dbt_sym = st.selectbox(
+                        "Select Symbol for 1Y Daily Darvas Backtest",
+                        options=all_df["Symbol"].tolist(),
+                        index=0,
+                        key="darvas_bt_symbol_select",
+                    )
+                with dbt_c2:
+                    st.caption("Triggers on `t` Close (`BREAKOUT`/`BREAKDOWN`), enters strictly at `t+1 Open`.")
+                df_dbt_daily = st.session_state.get("daily_cache_v2", {}).get(dbt_sym)
+                if df_dbt_daily is not None and not df_dbt_daily.empty:
+                    dbt_res = darvas_box_engine.backtest_darvas_box_zero_lookahead(
+                        df_dbt_daily,
+                        confirm_bars=darvas_confirm_bars,
+                        vol_mult=darvas_vol_mult,
+                        max_box_height_pct=darvas_max_box_pct,
+                    )
+                    m_dbt = dbt_res["metrics"]
+                    dm1, dm2, dm3, dm4 = st.columns(4)
+                    dm1.metric("Total Trades", m_dbt["total_trades"])
+                    dm2.metric("Win Rate", f"{m_dbt['win_rate_pct']}%")
+                    dm3.metric("Total Return", f"{m_dbt['total_return_pct']}%")
+                    dm4.metric("Max Drawdown", f"{m_dbt['max_drawdown_pct']}%")
+                    if not dbt_res["trades_df"].empty:
+                        st.dataframe(dbt_res["trades_df"], width="stretch", height=240, hide_index=True)
+                    else:
+                        st.info(f"No historical Darvas triggers detected on `{dbt_sym}` with current parameters.")
+                else:
+                    st.info("Daily 1Y cache unavailable for this symbol.")
+        else:
+            st.warning("Darvas Box columns are not yet populated. Click Refresh Data.")
 
     with sw_sub2:
         st.markdown("##### ⚡ The 'Coiled Spring' Monitor: NR7 Range Contraction & 120-Day BB Squeeze")
@@ -3503,7 +3654,7 @@ with tab_risk:
 # =====================================================================
 with tab4:
     st.markdown("#### 5. Multi-Timeframe Interactive Technical Chart, BB/KC Squeeze & Fibonacci Overlay")
-    ch_c1, ch_c2, ch_c3 = st.columns([2, 1.5, 1.5])
+    ch_c1, ch_c2, ch_c3, ch_c4 = st.columns([1.8, 1.5, 1.2, 1.2])
     with ch_c1:
         chart_sym = st.selectbox("Select Symbol for Deep Dive", options=selected_symbols, index=0)
     with ch_c2:
@@ -3518,6 +3669,12 @@ with tab4:
             "💥 Overlay BB/KC Squeeze & Momentum",
             value=True,
             key="tab4_show_bbkc",
+        )
+    with ch_c4:
+        show_darvas_overlay = st.checkbox(
+            "📦 Overlay Darvas Box",
+            value=True,
+            key="tab4_show_darvas",
         )
 
     try:
@@ -3542,6 +3699,16 @@ with tab4:
                     min_squeeze_bars=bb_kc_min_bars,
                     require_kc_close=bb_kc_require_kc,
                 ) if show_bbkc_overlay else df_daily_raw.copy()
+                if show_darvas_overlay:
+                    darvas_full_d = darvas_box_engine.compute_darvas_box(
+                        df_daily_raw,
+                        confirm_bars=darvas_confirm_bars,
+                        vol_mult=darvas_vol_mult,
+                        max_box_height_pct=darvas_max_box_pct,
+                    )
+                    for d_col in ("darvas_top", "darvas_bottom", "darvas_state"):
+                        if d_col in darvas_full_d.columns:
+                            bbkc_full[d_col] = darvas_full_d[d_col]
                 c_plot = bbkc_full.tail(90).copy()
                 is_intraday_plot = False
             else:
@@ -3569,6 +3736,15 @@ with tab4:
                     c_plot = c_today.join(bbkc_intra[bbkc_cols], how="left")
                 else:
                     c_plot = c_today.copy()
+                if show_darvas_overlay and not c_today.empty:
+                    darvas_intra = darvas_box_engine.compute_darvas_box(
+                        df_chart_raw,
+                        confirm_bars=darvas_confirm_bars,
+                        vol_mult=darvas_vol_mult,
+                        max_box_height_pct=darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H,
+                    )
+                    if not darvas_intra.empty:
+                        c_plot = c_plot.join(darvas_intra[["darvas_top", "darvas_bottom", "darvas_state"]], how="left")
                 is_intraday_plot = True
             else:
                 c_plot = pd.DataFrame()
@@ -3618,6 +3794,10 @@ with tab4:
                     x=c_plot.index, y=c_plot["KC_Lower"], name="KC Lower (1.5×ATR)",
                     line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
                 ), row=1, col=1)
+
+            # Darvas Box Shaded Step-Line Overlay (Section 5.1)
+            if show_darvas_overlay and "darvas_top" in c_plot.columns:
+                darvas_box_engine.add_darvas_overlay(fig, c_plot, row=1, col=1)
 
             # Daily Anchored VWAP & MTF Lines (Intraday mode)
             if is_intraday_plot and "VWAP" in c_plot.columns:
