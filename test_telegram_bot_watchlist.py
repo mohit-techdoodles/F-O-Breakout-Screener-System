@@ -449,6 +449,35 @@ class TestTelegramBotWatchlist(unittest.TestCase):
             sent_cids = [c.kwargs["json"]["chat_id"] for c in mock_post.call_args_list]
             self.assertEqual(sent_cids, ["111", "222"])
 
+    def test_continuous_tick_without_precomputed_df_resolves_custom_watchlist(self):
+        tick_df = pd.DataFrame([{
+            "Symbol": "CDSL", "LTP": 1385.70, "Spot_Close": 1385.70,
+            "Spot_High": 1390.10, "Spot_Low": 1380.10, "Fut_Close": 1389.20,
+            "Fut_High": 1393.60, "Fut_Low": 1383.60, "Chg%": 1.2,
+            "Opt_A_Bull": True, "One_Hour_Break_Status": "1H Bull Break",
+        }])
+        swiggy_df = tick_df.copy()
+        swiggy_df.loc[0, "Symbol"] = "SWIGGY"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "tg_wl.json"
+            tbw.add_watchlist_symbols(["CDSL", "SWIGGY"], chat_id="321", config_path=cfg_path)
+            with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "321"}), \
+                 patch("telegram_bot_watchlist.fetch_universe_df_for_telegram", side_effect=[tick_df, swiggy_df]) as m_fetch, \
+                 patch("telegram_bot_watchlist.send_telegram_raw_messages", return_value=True) as m_send:
+                out = tbw.run_continuous_two_scenario_tick(
+                    universe_symbols=None,
+                    precomputed_df=None,
+                    send_alert=True,
+                    skip_holiday_check=True,
+                    include_open_hl=False,
+                    config_path=cfg_path,
+                )
+                self.assertEqual(out["status"], "ok")
+                self.assertTrue(out["dispatched"])
+                self.assertEqual(out["new_s1_count"], 2)
+                self.assertIn("SWIGGY", m_fetch.call_args_list[0].kwargs["universe_symbols"])
+                m_send.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

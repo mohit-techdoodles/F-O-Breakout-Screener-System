@@ -1027,11 +1027,15 @@ def run_continuous_two_scenario_tick(
     if not targets:
         return {"status": "no_target_chat", "date": today_str, "new_s1_count": 0, "new_s2_count": 0, "new_ohol_count": 0, "dispatched": False}
 
+    all_watch_syms = set(cfg.get("watchlist_symbols", []))
+    for cid in targets:
+        all_watch_syms.update(get_watchlist_for_chat(chat_id=cid, config_path=config_path))
+
     if precomputed_df is not None and not precomputed_df.empty:
         raw_df = precomputed_df.copy()
     else:
         combined_syms = (
-            sorted(set(get_fo_universe()) | set(watchlist_syms))
+            sorted(set(get_fo_universe()) | all_watch_syms)
             if universe_symbols is None
             else universe_symbols
         )
@@ -1041,9 +1045,6 @@ def run_continuous_two_scenario_tick(
         return {"status": "no_data", "date": today_str, "new_s1_count": 0, "new_s2_count": 0, "new_ohol_count": 0, "dispatched": False}
 
     # Ensure any custom watchlist symbol absent from raw_df (e.g., --top30 testing) is also present
-    all_watch_syms = set(cfg.get("watchlist_symbols", []))
-    for cid in targets:
-        all_watch_syms.update(get_watchlist_for_chat(chat_id=cid, config_path=config_path))
     existing_syms = set(raw_df["Symbol"].astype(str).str.strip().str.upper().tolist())
     missing_watch = sorted(s for s in all_watch_syms if s not in existing_syms)
     if missing_watch and precomputed_df is None:
