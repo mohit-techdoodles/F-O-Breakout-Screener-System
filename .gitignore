@@ -19,5 +19,6 @@ __pycache__/
 .cache/
 *.parquet
 trade_journal.db
+alert_cooldown.db
 telegram_watchlist_config.json
 

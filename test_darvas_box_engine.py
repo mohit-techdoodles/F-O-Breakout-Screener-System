@@ -180,6 +180,121 @@ class TestDarvasBoxEngine(unittest.TestCase):
         self.assertEqual(meta["darvas_breakout_count"], 1)
         self.assertEqual(meta["darvas_coiling_count"], 1)
 
+    def test_stacked_box_detector_up_down_and_overlap(self):
+        # Construct deterministic compute_darvas_box-shaped DataFrame to isolate stack state machine transitions
+        dates = pd.date_range("2026-01-01", periods=25, freq="B")
+        base = pd.DataFrame({
+            "Open": 100.0, "High": 105.0, "Low": 95.0, "Close": 100.0, "Volume": 1000.0,
+            "darvas_top": np.nan, "darvas_bottom": np.nan, "darvas_state": "FORMING",
+        }, index=dates)
+
+        # Box 1 locks at i=2: [95, 105]
+        base.loc[dates[2:4], ["darvas_top", "darvas_bottom", "darvas_state"]] = [105.0, 95.0, "INSIDE_BOX"]
+        # Box 2 locks at i=5: New_Box_Bottom (105.0) >= Prev_Box_Top (105.0) -> STACKED_UP; carried on BREAKOUT at i=6
+        base.loc[dates[5], ["darvas_top", "darvas_bottom", "darvas_state"]] = [115.0, 105.0, "INSIDE_BOX"]
+        base.loc[dates[6], ["darvas_top", "darvas_bottom", "darvas_state"]] = [115.0, 105.0, "BREAKOUT"]
+        # Box 3 locks at i=9: [108, 120] intersects Box 2 [105, 115] -> OVERLAP
+        base.loc[dates[9], ["darvas_top", "darvas_bottom", "darvas_state"]] = [120.0, 108.0, "INSIDE_BOX"]
+        # Box 4 locks at i=12: New_Box_Top (108.0) <= Prev_Box_Bottom (108.0) -> STACKED_DOWN
+        base.loc[dates[12], ["darvas_top", "darvas_bottom", "darvas_state"]] = [108.0, 98.0, "INSIDE_BOX"]
+
+        up = dbe.enrich_darvas_upgrades(base)
+        self.assertEqual(up["darvas_stack_state"].iloc[2], "NONE")
+        self.assertEqual(up["darvas_stack_state"].iloc[5], "STACKED_UP")
+        self.assertEqual(up["darvas_stack_state"].iloc[6], "STACKED_UP")
+        self.assertEqual(up["darvas_stack_state"].iloc[9], "OVERLAP")
+        self.assertEqual(up["darvas_stack_state"].iloc[12], "STACKED_DOWN")
+
+    def test_retest_hold_long_and_short(self):
+        dates = pd.date_range("2026-01-01", periods=25, freq="B")
+        df = pd.DataFrame({
+            "Open": 100.0, "High": 105.0, "Low": 98.0, "Close": 101.0, "Volume": 1000.0,
+            "darvas_top": 110.0, "darvas_bottom": 100.0, "darvas_state": "INSIDE_BOX",
+        }, index=dates)
+
+        # Bar 20: Bullish BREAKOUT above broken_top=110.0
+        df.loc[dates[20], ["Open", "High", "Low", "Close", "darvas_state"]] = [109.0, 114.0, 108.5, 113.0, "BREAKOUT"]
+        # Bar 22 (within retest_window=3): Low=110.2 (<= 110*1.005=110.55), Open=112.5, Close=112.8, High=113.0
+        # Lower wick = (112.5 - 110.2) / (113.0 - 110.2) = 2.3 / 2.8 = 0.82 >= 0.40 -> RETEST_HOLD_LONG
+        df.loc[dates[22], ["Open", "High", "Low", "Close", "darvas_state"]] = [112.5, 113.0, 110.2, 112.8, "FORMING"]
+
+        out_long = dbe.enrich_darvas_upgrades(df)
+        self.assertEqual(out_long["darvas_upgrade_signal"].iloc[22], "RETEST_HOLD_LONG")
+        self.assertAlmostEqual(float(out_long["darvas_upgrade_sl"].iloc[22]), 110.2, places=2)
+
+        # Bearish BREAKDOWN at Bar 23 below broken_bottom=100.0
+        df.loc[dates[23], ["Open", "High", "Low", "Close", "darvas_state"]] = [100.5, 101.0, 96.0, 97.0, "BREAKDOWN"]
+        # Bar 24: High=99.8 (>= 100*0.995=99.5), Open=97.6, Close=97.4, Low=97.0 -> upper wick = (99.8-97.6)/2.8 = 0.79 >= 0.40
+        df.loc[dates[24], ["Open", "High", "Low", "Close", "darvas_state"]] = [97.6, 99.8, 97.0, 97.4, "FORMING"]
+
+        out_both = dbe.enrich_darvas_upgrades(df)
+        self.assertEqual(out_both["darvas_upgrade_signal"].iloc[24], "RETEST_HOLD_SHORT")
+        self.assertAlmostEqual(float(out_both["darvas_upgrade_sl"].iloc[24]), 99.8, places=2)
+
+        # Verify Plotly overlay attaches upgrade markers
+        fig = go.Figure()
+        dbe.add_darvas_overlay(fig, out_both, row=None, col=None)
+        trace_names = [t.name for t in fig.data]
+        self.assertIn("Retest Hold Long", trace_names)
+        self.assertIn("Retest Hold Short", trace_names)
+
+    def test_darvas_trap_short_and_long(self):
+        dates = pd.date_range("2026-01-01", periods=25, freq="B")
+        df = pd.DataFrame({
+            "Open": 100.0, "High": 104.0, "Low": 98.0, "Close": 100.0, "Volume": 1000.0,
+            "darvas_top": 110.0, "darvas_bottom": 100.0, "darvas_state": "INSIDE_BOX",
+        }, index=dates)
+
+        # Bar 20: BREAKOUT above 110.0
+        df.loc[dates[20], ["Open", "High", "Low", "Close", "Volume", "darvas_state"]] = [109.0, 113.0, 108.5, 112.0, 1800.0, "BREAKOUT"]
+        # Bar 21 (within trap_window=2): closes back inside box (Close 108.5 < 110.0) on Volume >= 1.2 * SMA20 (~1000)
+        df.loc[dates[21], ["Open", "High", "Low", "Close", "Volume", "darvas_state"]] = [111.5, 112.4, 108.0, 108.5, 2200.0, "FORMING"]
+
+        out_trap_s = dbe.enrich_darvas_upgrades(df)
+        self.assertEqual(out_trap_s["darvas_upgrade_signal"].iloc[21], "DARVAS_TRAP_SHORT")
+        self.assertAlmostEqual(float(out_trap_s["darvas_upgrade_sl"].iloc[21]), 112.4, places=2)
+        self.assertAlmostEqual(float(out_trap_s["darvas_upgrade_target"].iloc[21]), 100.0, places=2)
+
+        # Bar 23: BREAKDOWN below 100.0; Bar 24: reverses back > 100.0 on elevated volume -> DARVAS_TRAP_LONG
+        df.loc[dates[23], ["Open", "High", "Low", "Close", "Volume", "darvas_state"]] = [100.5, 101.0, 96.0, 97.5, 1900.0, "BREAKDOWN"]
+        df.loc[dates[24], ["Open", "High", "Low", "Close", "Volume", "darvas_state"]] = [98.0, 102.5, 97.2, 102.0, 2400.0, "FORMING"]
+
+        out_trap_b = dbe.enrich_darvas_upgrades(df)
+        self.assertEqual(out_trap_b["darvas_upgrade_signal"].iloc[24], "DARVAS_TRAP_LONG")
+        self.assertAlmostEqual(float(out_trap_b["darvas_upgrade_sl"].iloc[24]), 97.2, places=2)
+        self.assertAlmostEqual(float(out_trap_b["darvas_upgrade_target"].iloc[24]), 110.0, places=2)
+
+        # Verify Screener V2 RETEST_HOLD & DARVAS_TRAP filter modes
+        univ = pd.DataFrame([
+            {
+                "Symbol": "TRAP_SYM", "LTP": 108.5, "52W_High": 115.0, "52W_Low": 80.0,
+                "Dist_52W_High%": -5.6, "Dist_52W_Low%": 35.6, "PD_VAH": 112.0, "PD_VAL": 102.0,
+                "MTF_Bullish": False, "MTF_Bearish": True, "Opt_A_Bull": False, "Opt_A_Bear": False,
+                "Opt_B_Bull": False, "Opt_B_Bear": False, "Opt_C_Bull": False, "Opt_C_Bear": False,
+                "Is_RVOL_Valid": True, "Is_High_Delivery": True, "OI_Buildup": "Short Buildup",
+                "PCR": 1.0, "Has_Forward_Setup": False, "Setup_Narrow_CPR": False,
+                "Setup_Vol_Squeeze": False, "Setup_Cam_Align": False,
+                "Darvas_Any_Retest": False, "Darvas_Any_Trap": True, "Darvas_Stack_State_D": "NONE",
+            },
+            {
+                "Symbol": "RET_SYM", "LTP": 112.8, "52W_High": 115.0, "52W_Low": 80.0,
+                "Dist_52W_High%": -1.9, "Dist_52W_Low%": 41.0, "PD_VAH": 110.0, "PD_VAL": 100.0,
+                "MTF_Bullish": True, "MTF_Bearish": False, "Opt_A_Bull": True, "Opt_A_Bear": False,
+                "Opt_B_Bull": False, "Opt_B_Bear": False, "Opt_C_Bull": False, "Opt_C_Bear": False,
+                "Is_RVOL_Valid": True, "Is_High_Delivery": True, "OI_Buildup": "Long Buildup",
+                "PCR": 1.0, "Has_Forward_Setup": False, "Setup_Narrow_CPR": False,
+                "Setup_Vol_Squeeze": False, "Setup_Cam_Align": False,
+                "Darvas_Any_Retest": True, "Darvas_Any_Trap": False, "Darvas_Stack_State_D": "STACKED_UP",
+            },
+        ])
+        ret_df, _, _, m_ret = sv2.apply_screener_v2_filters(univ, bypass_52w_proximity=True, darvas_filter="RETEST_HOLD")
+        trap_df, _, _, _ = sv2.apply_screener_v2_filters(univ, bypass_52w_proximity=True, darvas_filter="DARVAS_TRAP")
+        self.assertEqual(ret_df["Symbol"].tolist(), ["RET_SYM"])
+        self.assertEqual(trap_df["Symbol"].tolist(), ["TRAP_SYM"])
+        self.assertEqual(m_ret["darvas_retest_count"], 1)
+        self.assertEqual(m_ret["darvas_trap_count"], 1)
+        self.assertEqual(m_ret["darvas_stacked_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

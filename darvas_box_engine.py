@@ -224,13 +224,157 @@ def compute_darvas_box(
     return out
 
 
+def enrich_darvas_upgrades(
+    df: Optional[pd.DataFrame],
+    retest_window: int = 3,
+    trap_window: int = 2,
+    retest_tol: float = 0.005,
+    wick_ratio_min: float = 0.40,
+    trap_vol_mult: float = 1.2,
+) -> pd.DataFrame:
+    """
+    Spec Part I (`darvas_structural_upgrades`):
+    Runs directly on top of `compute_darvas_box()` output to compute:
+      - 1.1 Stacked Box ("Staircase") Detector (`STACKED_UP`, `STACKED_DOWN`, `OVERLAP`, `NONE`)
+      - 1.2 Breakout-Retest Scanner (`RETEST_HOLD_LONG`, `RETEST_HOLD_SHORT`)
+      - 1.3 Failed Breakout ("Darvas Trap") Counter-Signal (`DARVAS_TRAP_SHORT`, `DARVAS_TRAP_LONG`)
+    Also emits `darvas_upgrade_target` and `darvas_upgrade_sl` for secondary entries/reversions.
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+    if "darvas_state" not in df.columns:
+        out = compute_darvas_box(df)
+    else:
+        out = df.copy()
+    if out.empty:
+        return out
+
+    n = len(out)
+    opens = out["Open"].values.astype(float)
+    highs = out["High"].values.astype(float)
+    lows = out["Low"].values.astype(float)
+    closes = out["Close"].values.astype(float)
+    vols = out["Volume"].values.astype(float) if "Volume" in out.columns else np.zeros(n, dtype=float)
+    vol_sma = pd.Series(vols, index=out.index).rolling(20, min_periods=1).mean().values
+
+    states = out["darvas_state"].astype(str).tolist()
+    tops = out["darvas_top"].values.astype(float)
+    bots = out["darvas_bottom"].values.astype(float)
+
+    stack_state = ["NONE"] * n
+    upgrade_signal = ["NONE"] * n
+    upgrade_sl = np.full(n, np.nan, dtype=float)
+    upgrade_target = np.full(n, np.nan, dtype=float)
+
+    prev_top, prev_bot = np.nan, np.nan
+    curr_box_stack = "NONE"
+    last_break_dir: Optional[str] = None
+    last_break_idx = -999
+    broken_top, broken_bot = np.nan, np.nan
+
+    for i in range(1, n):
+        st = states[i]
+        prev_st = states[i - 1]
+        c_top = tops[i]
+        c_bot = bots[i]
+
+        # 1.1 Stacked Box ("Staircase") check when a new box locks
+        if st != "FORMING" and prev_st == "FORMING":
+            if pd.notna(prev_top) and pd.notna(prev_bot) and pd.notna(c_top) and pd.notna(c_bot):
+                if c_bot >= prev_top:
+                    curr_box_stack = "STACKED_UP"
+                elif c_top <= prev_bot:
+                    curr_box_stack = "STACKED_DOWN"
+                else:
+                    curr_box_stack = "OVERLAP"
+            else:
+                curr_box_stack = "NONE"
+            prev_top, prev_bot = c_top, c_bot
+            # Fresh locked box supersedes stale break windows cleanly
+            last_break_dir = None
+
+        if st != "FORMING":
+            stack_state[i] = curr_box_stack
+        else:
+            curr_box_stack = "NONE"
+
+        # 1.4 Record fresh breakout/breakdown anchor (Spec Section 1.4)
+        if st in ("BREAKOUT", "BREAKOUT_LOW_VOL"):
+            last_break_dir, last_break_idx = "LONG", i
+            broken_top, broken_bot = c_top, c_bot
+            continue
+        elif st in ("BREAKDOWN", "BREAKDOWN_LOW_VOL"):
+            last_break_dir, last_break_idx = "SHORT", i
+            broken_top, broken_bot = c_top, c_bot
+            continue
+
+        if last_break_dir is None or pd.isna(broken_top) or pd.isna(broken_bot):
+            continue
+
+        bars_since = i - last_break_idx
+        o_i, h_i, l_i, c_i = opens[i], highs[i], lows[i], closes[i]
+        rng = h_i - l_i
+        v_i, v_avg = vols[i], vol_sma[i]
+        trap_vol_ok = bool(pd.notna(v_avg) and v_avg > 0 and v_i >= trap_vol_mult * v_avg)
+
+        # 1.3 Darvas Trap Counter-Signal (within `trap_window` bars)
+        if 1 <= bars_since <= trap_window and trap_vol_ok:
+            if last_break_dir == "LONG" and c_i < broken_top:
+                upgrade_signal[i] = "DARVAS_TRAP_SHORT"
+                upgrade_target[i] = round(float(broken_bot), 2)
+                upgrade_sl[i] = round(float(h_i), 2)
+                last_break_dir = None
+                continue
+            elif last_break_dir == "SHORT" and c_i > broken_bottom_val(broken_bot):
+                upgrade_signal[i] = "DARVAS_TRAP_LONG"
+                upgrade_target[i] = round(float(broken_top), 2)
+                upgrade_sl[i] = round(float(l_i), 2)
+                last_break_dir = None
+                continue
+
+        # 1.2 Breakout-Retest Scanner (within `retest_window` bars)
+        if 1 <= bars_since <= retest_window and rng > 0:
+            if last_break_dir == "LONG":
+                tested = l_i <= broken_top * (1.0 + retest_tol)
+                closed_above = c_i > broken_top
+                lower_wick_ratio = (min(o_i, c_i) - l_i) / rng
+                if tested and closed_above and lower_wick_ratio >= wick_ratio_min:
+                    upgrade_signal[i] = "RETEST_HOLD_LONG"
+                    upgrade_sl[i] = round(float(l_i), 2)
+                    box_rng = max(0.0, broken_top - broken_bot)
+                    upgrade_target[i] = round(float(broken_bot + 1.618 * box_rng), 2)
+            elif last_break_dir == "SHORT":
+                tested = h_i >= broken_bot * (1.0 - retest_tol)
+                closed_below = c_i < broken_bot
+                upper_wick_ratio = (h_i - max(o_i, c_i)) / rng
+                if tested and closed_below and upper_wick_ratio >= wick_ratio_min:
+                    upgrade_signal[i] = "RETEST_HOLD_SHORT"
+                    upgrade_sl[i] = round(float(h_i), 2)
+                    box_rng = max(0.0, broken_top - broken_bot)
+                    upgrade_target[i] = round(float(broken_top - 1.618 * box_rng), 2)
+
+    out["darvas_stack_state"] = stack_state
+    out["darvas_upgrade_signal"] = upgrade_signal
+    out["darvas_upgrade_sl"] = upgrade_sl
+    out["darvas_upgrade_target"] = upgrade_target
+    return out
+
+
+def broken_bottom_val(val: float) -> float:
+    return float(val)
+
+
 def extract_latest_darvas_snapshot(df_darvas: Optional[pd.DataFrame]) -> Dict[str, Any]:
-    """Extracts clean latest-bar snapshot scalars from a `compute_darvas_box` DataFrame."""
+    """Extracts clean latest-bar snapshot scalars from an enriched Darvas Box DataFrame."""
     if df_darvas is None or df_darvas.empty:
         return {
             "darvas_top": np.nan,
             "darvas_bottom": np.nan,
             "darvas_state": "FORMING",
+            "darvas_stack_state": "NONE",
+            "darvas_upgrade_signal": "NONE",
+            "darvas_upgrade_sl": np.nan,
+            "darvas_upgrade_target": np.nan,
             "darvas_height_pct": np.nan,
             "dist_to_top_pct": np.nan,
             "darvas_tight_ok": False,
@@ -245,6 +389,10 @@ def extract_latest_darvas_snapshot(df_darvas: Optional[pd.DataFrame]) -> Dict[st
         "darvas_top": round(float(last["darvas_top"]), 2) if pd.notna(last.get("darvas_top")) else np.nan,
         "darvas_bottom": round(float(last["darvas_bottom"]), 2) if pd.notna(last.get("darvas_bottom")) else np.nan,
         "darvas_state": str(last.get("darvas_state", "FORMING")),
+        "darvas_stack_state": str(last.get("darvas_stack_state", "NONE")),
+        "darvas_upgrade_signal": str(last.get("darvas_upgrade_signal", "NONE")),
+        "darvas_upgrade_sl": round(float(last["darvas_upgrade_sl"]), 2) if pd.notna(last.get("darvas_upgrade_sl")) else np.nan,
+        "darvas_upgrade_target": round(float(last["darvas_upgrade_target"]), 2) if pd.notna(last.get("darvas_upgrade_target")) else np.nan,
         "darvas_height_pct": round(float(last["darvas_height_pct"]), 2) if pd.notna(last.get("darvas_height_pct")) else np.nan,
         "dist_to_top_pct": round(float(last["dist_to_top_pct"]), 2) if pd.notna(last.get("dist_to_top_pct")) else np.nan,
         "darvas_tight_ok": bool(last.get("darvas_tight_ok", False)),
@@ -270,19 +418,19 @@ def evaluate_darvas_multi_timeframe(
     max_box_height_1h: Optional[float] = DEFAULT_MAX_BOX_HEIGHT_1H,
 ) -> Dict[str, Any]:
     """
-    Runs Darvas Box across Daily (1D), 1-Hour (1H), and 15-Minute (15m) timeframes
-    and evaluates Section 4 Screener V2 Confluence Matrix rules.
+    Runs Darvas Box + Structural Upgrades across Daily (1D), 1-Hour (1H), and 15-Minute (15m)
+    timeframes and evaluates Section 4 Screener V2 Confluence Matrix rules.
     """
     df_1h = _resample_to_1h(df_intra)
 
-    d_daily = compute_darvas_box(
-        df_daily, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_daily
+    d_daily = enrich_darvas_upgrades(
+        compute_darvas_box(df_daily, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_daily)
     )
-    d_1h = compute_darvas_box(
-        df_1h, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h
+    d_1h = enrich_darvas_upgrades(
+        compute_darvas_box(df_1h, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h)
     )
-    d_15m = compute_darvas_box(
-        df_intra, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h
+    d_15m = enrich_darvas_upgrades(
+        compute_darvas_box(df_intra, confirm_bars=confirm_bars, vol_mult=vol_mult, max_box_height_pct=max_box_height_1h)
     )
 
     sn_d = extract_latest_darvas_snapshot(d_daily)
@@ -296,6 +444,8 @@ def evaluate_darvas_multi_timeframe(
     any_breakout = any(sn["darvas_state"] == "BREAKOUT" for sn in (sn_d, sn_1h, sn_15m))
     any_breakdown = any(sn["darvas_state"] == "BREAKDOWN" for sn in (sn_d, sn_1h, sn_15m))
     any_coiling = any(sn["darvas_coiling"] for sn in (sn_d, sn_1h, sn_15m))
+    any_retest = any(str(sn["darvas_upgrade_signal"]).startswith("RETEST_HOLD_") for sn in (sn_d, sn_1h, sn_15m))
+    any_trap = any(str(sn["darvas_upgrade_signal"]).startswith("DARVAS_TRAP_") for sn in (sn_d, sn_1h, sn_15m))
 
     # Choose primary active box (prefer Daily active/broken, else 1H, else 15m)
     active_snap = sn_d if pd.notna(sn_d["darvas_top"]) else (
@@ -331,18 +481,28 @@ def evaluate_darvas_multi_timeframe(
     summary_parts: List[str] = []
     for lbl, sn in (("D", sn_d), ("1H", sn_1h), ("15m", sn_15m)):
         st_val = sn["darvas_state"]
-        if st_val in ("BREAKOUT", "BREAKDOWN", "BREAKOUT_LOW_VOL", "BREAKDOWN_LOW_VOL"):
-            summary_parts.append(f"{lbl}:{st_val}")
+        upg_val = sn["darvas_upgrade_signal"]
+        stk_val = sn["darvas_stack_state"]
+        if upg_val != "NONE":
+            summary_parts.append(f"{lbl}:{upg_val}")
+        elif st_val in ("BREAKOUT", "BREAKDOWN", "BREAKOUT_LOW_VOL", "BREAKDOWN_LOW_VOL"):
+            tag_s = f"{st_val}({stk_val})" if stk_val in ("STACKED_UP", "STACKED_DOWN") else st_val
+            summary_parts.append(f"{lbl}:{tag_s}")
         elif sn["darvas_coiling"]:
             summary_parts.append(f"{lbl}:COIL({sn['dist_to_top_pct']:.1f}%)")
         elif st_val == "INSIDE_BOX":
-            summary_parts.append(f"{lbl}:BOX")
+            tag_s = f"BOX({stk_val})" if stk_val != "NONE" else "BOX"
+            summary_parts.append(f"{lbl}:{tag_s}")
     summary_str = " | ".join(summary_parts) if summary_parts else "FORMING"
 
     return {
         "darvas_top_d": sn_d["darvas_top"],
         "darvas_bottom_d": sn_d["darvas_bottom"],
         "darvas_state_d": sn_d["darvas_state"],
+        "darvas_stack_state_d": sn_d["darvas_stack_state"],
+        "darvas_upgrade_signal_d": sn_d["darvas_upgrade_signal"],
+        "darvas_upgrade_sl_d": sn_d["darvas_upgrade_sl"],
+        "darvas_upgrade_target_d": sn_d["darvas_upgrade_target"],
         "darvas_height_pct_d": sn_d["darvas_height_pct"],
         "darvas_dist_top_pct_d": sn_d["dist_to_top_pct"],
         "darvas_tight_ok_d": sn_d["darvas_tight_ok"],
@@ -354,16 +514,22 @@ def evaluate_darvas_multi_timeframe(
         "darvas_top_1h": sn_1h["darvas_top"],
         "darvas_bottom_1h": sn_1h["darvas_bottom"],
         "darvas_state_1h": sn_1h["darvas_state"],
+        "darvas_stack_state_1h": sn_1h["darvas_stack_state"],
+        "darvas_upgrade_signal_1h": sn_1h["darvas_upgrade_signal"],
         "darvas_height_pct_1h": sn_1h["darvas_height_pct"],
         "darvas_dist_top_pct_1h": sn_1h["dist_to_top_pct"],
         "darvas_tight_ok_1h": sn_1h["darvas_tight_ok"],
         "darvas_coiling_1h": sn_1h["darvas_coiling"],
         "darvas_state_15m": sn_15m["darvas_state"],
+        "darvas_stack_state_15m": sn_15m["darvas_stack_state"],
+        "darvas_upgrade_signal_15m": sn_15m["darvas_upgrade_signal"],
         "darvas_top_15m": sn_15m["darvas_top"],
         "darvas_bottom_15m": sn_15m["darvas_bottom"],
         "darvas_any_breakout": any_breakout,
         "darvas_any_breakdown": any_breakdown,
         "darvas_any_coiling": any_coiling,
+        "darvas_any_retest": any_retest,
+        "darvas_any_trap": any_trap,
         "darvas_conf_bbkc": conf_bbkc,
         "darvas_conf_52w": conf_52w,
         "darvas_conf_mz": conf_mz,
@@ -376,8 +542,8 @@ def evaluate_darvas_multi_timeframe(
 def annotate_darvas_sector_confluence(df_universe: pd.DataFrame) -> pd.DataFrame:
     """
     Applies Section 4 Sector Rotation Confluence rule once `Sector_Quadrant` is attached:
-      - Longs (BREAKOUT) aligned in Leading / Improving sectors
-      - Shorts (BREAKDOWN) aligned in Weakening / Lagging sectors
+      - Longs (BREAKOUT / RETEST_HOLD_LONG / DARVAS_TRAP_LONG) aligned in Leading / Improving sectors
+      - Shorts (BREAKDOWN / RETEST_HOLD_SHORT / DARVAS_TRAP_SHORT) aligned in Weakening / Lagging sectors
     """
     if df_universe is None or df_universe.empty:
         return df_universe
@@ -389,8 +555,10 @@ def annotate_darvas_sector_confluence(df_universe: pd.DataFrame) -> pd.DataFrame
 
     bull_sec = out["Sector_Quadrant"].astype(str).isin(["Leading", "Improving"])
     bear_sec = out["Sector_Quadrant"].astype(str).isin(["Weakening", "Lagging"])
-    has_brk = out.get("Darvas_Any_Breakout", False) == True
-    has_bdn = out.get("Darvas_Any_Breakdown", False) == True
+    upg_d = out.get("Darvas_Upgrade_Signal_D", pd.Series("NONE", index=out.index)).astype(str)
+    upg_1h = out.get("Darvas_Upgrade_Signal_1H", pd.Series("NONE", index=out.index)).astype(str)
+    has_brk = (out.get("Darvas_Any_Breakout", False) == True) | upg_d.isin(["RETEST_HOLD_LONG", "DARVAS_TRAP_LONG"]) | upg_1h.isin(["RETEST_HOLD_LONG", "DARVAS_TRAP_LONG"])
+    has_bdn = (out.get("Darvas_Any_Breakdown", False) == True) | upg_d.isin(["RETEST_HOLD_SHORT", "DARVAS_TRAP_SHORT"]) | upg_1h.isin(["RETEST_HOLD_SHORT", "DARVAS_TRAP_SHORT"])
     out["Darvas_Sector_Aligned"] = (has_brk & bull_sec) | (has_bdn & bear_sec)
     return out
 
@@ -439,6 +607,28 @@ def add_darvas_overlay(
         ),
         **trace_kw,
     )
+
+    if "darvas_upgrade_signal" in df.columns:
+        marker_specs = (
+            ("RETEST_HOLD_LONG", "Low", 0.994, "triangle-up", "#00E676", "Retest Hold Long"),
+            ("RETEST_HOLD_SHORT", "High", 1.006, "triangle-down", "#FF5252", "Retest Hold Short"),
+            ("DARVAS_TRAP_LONG", "Low", 0.992, "diamond", "#00E5FF", "Darvas Trap Long"),
+            ("DARVAS_TRAP_SHORT", "High", 1.008, "diamond", "#FFA726", "Darvas Trap Short"),
+        )
+        for sig_name, price_col, mult, sym_shape, col_hex, label in marker_specs:
+            mask = df["darvas_upgrade_signal"].astype(str) == sig_name
+            if mask.any() and price_col in df.columns:
+                sub = df.loc[mask]
+                fig.add_trace(
+                    go.Scatter(
+                        x=sub.index,
+                        y=sub[price_col] * mult,
+                        name=label,
+                        mode="markers",
+                        marker=dict(symbol=sym_shape, size=10, color=col_hex, line=dict(width=1, color="#FFFFFF")),
+                    ),
+                    **trace_kw,
+                )
     return fig
 
 

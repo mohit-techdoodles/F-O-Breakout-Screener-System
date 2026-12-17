@@ -33,6 +33,7 @@ import bb_kc_squeeze_momentum_engine
 import spot_fut_email_alerts
 import telegram_bot_watchlist
 import darvas_box_engine
+import master_confluence_dedup
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -52,6 +53,7 @@ importlib.reload(bb_kc_squeeze_momentum_engine)
 importlib.reload(spot_fut_email_alerts)
 importlib.reload(telegram_bot_watchlist)
 importlib.reload(darvas_box_engine)
+importlib.reload(master_confluence_dedup)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -563,9 +565,9 @@ darvas_max_box_pct = float(st.sidebar.number_input(
 ))
 darvas_signal_mode = st.sidebar.selectbox(
     "Darvas Box Filter",
-    options=["All", "BREAKOUT", "BREAKDOWN", "COILING_NEAR_TOP"],
+    options=["All", "BREAKOUT", "BREAKDOWN", "COILING_NEAR_TOP", "RETEST_HOLD", "DARVAS_TRAP"],
     index=0,
-    help="Spec Section 2: Filter main universe by Darvas Breakout, Breakdown, or Coiling <= 1.5%."
+    help="Spec Section 2 & Upgrades Part I: Filter by Darvas Breakout, Breakdown, Coiling, Retest Hold, or Darvas Trap."
 )
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1101,6 +1103,7 @@ all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     max_risk_inr=risk_max_inr,
     rollover_days=risk_rollover_days,
 )
+all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
 
 # ----------------- Top Metric Cards Row -----------------
 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -1227,6 +1230,22 @@ with sw_col4:
         <div class="metric-val" style="color: #AB47BC;">{stats.get('long_buildup_2d_count', 0)}</div>
     </div>
     """, unsafe_allow_html=True)
+
+# ----------------- Master Confluence Top 5 Leaderboard (Spec Part II) -----------------
+top5_master_df = master_confluence_dedup.get_top5_master_leaderboard(all_df, min_score=65.0, top_n=5)
+st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)")
+st.caption("0–100 Weighted Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10), capped to Top 5 setups >= 65.")
+if not top5_master_df.empty:
+    lb_cols = [
+        "Symbol", "LTP", "Chg%", "Master_Confluence_Score", "Master_Direction",
+        "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
+        "Darvas_Trap_SL_D", "Darvas_Trap_Target_D", "Master_Score_Breakdown",
+        "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
+    ]
+    avail_lb_cols = [c for c in lb_cols if c in top5_master_df.columns]
+    st.dataframe(top5_master_df[avail_lb_cols], width="stretch", height=225, hide_index=True)
+else:
+    st.info("ℹ️ No F&O symbols currently reach Master Confluence Score ≥ 65.")
 
 # ----------------- Main View Tabs -----------------
 tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
@@ -3211,13 +3230,18 @@ with tab_swing:
             db_brk_cnt = int((all_df["Darvas_Any_Breakout"] == True).sum())
             db_bdn_cnt = int((all_df["Darvas_Any_Breakdown"] == True).sum())
             db_coil_cnt = int((all_df["Darvas_Any_Coiling"] == True).sum())
+            db_retest_cnt = int((all_df.get("Darvas_Any_Retest", False) == True).sum())
+            db_trap_cnt = int((all_df.get("Darvas_Any_Trap", False) == True).sum())
+            db_stack_cnt = int(all_df.get("Darvas_Stack_State_D", pd.Series("NONE", index=all_df.index)).isin(["STACKED_UP", "STACKED_DOWN"]).sum())
             db_conf_cnt = int(((all_df["Darvas_Confluence_Count"] > 0) | (all_df.get("Darvas_Sector_Aligned", False) == True)).sum())
 
-            dc1, dc2, dc3, dc4 = st.columns(4)
-            dc1.metric("🚀 Volume Breakouts (D/1H/15m)", db_brk_cnt)
-            dc2.metric("🔻 Volume Breakdowns (D/1H/15m)", db_bdn_cnt)
-            dc3.metric("🌀 Coiling Near Top (≤1.5%)", db_coil_cnt)
-            dc4.metric("⭐ Confluence Aligned", db_conf_cnt)
+            dc1, dc2, dc3, dc4, dc5, dc6 = st.columns(6)
+            dc1.metric("🚀 Volume Breakouts", db_brk_cnt)
+            dc2.metric("🔻 Volume Breakdowns", db_bdn_cnt)
+            dc3.metric("🌀 Coiling (≤1.5%)", db_coil_cnt)
+            dc4.metric("🔁 Retest Holds", db_retest_cnt)
+            dc5.metric("⚡ Darvas Traps", db_trap_cnt)
+            dc6.metric("🪜 Stacked / ⭐ Conf", f"{db_stack_cnt} / {db_conf_cnt}")
 
             darvas_view_filter = st.radio(
                 "Filter Darvas Box Universe",
@@ -3226,6 +3250,9 @@ with tab_swing:
                     "🚀 BREAKOUT (D/1H/15m)",
                     "🔻 BREAKDOWN (D/1H/15m)",
                     "🌀 COILING_NEAR_TOP (≤1.5%)",
+                    "🔁 RETEST_HOLD (Long/Short)",
+                    "⚡ DARVAS_TRAP (Long/Short)",
+                    "🪜 STACKED Staircase Only",
                     "🎯 Tight Daily Box Only",
                     "⭐ Multi-Module Confluence Only",
                 ],
@@ -3240,23 +3267,36 @@ with tab_swing:
                 db_df = db_df[db_df["Darvas_Any_Breakdown"] == True]
             elif darvas_view_filter.startswith("🌀"):
                 db_df = db_df[db_df["Darvas_Any_Coiling"] == True]
+            elif darvas_view_filter.startswith("🔁"):
+                db_df = db_df[db_df.get("Darvas_Any_Retest", False) == True]
+            elif darvas_view_filter.startswith("⚡"):
+                db_df = db_df[db_df.get("Darvas_Any_Trap", False) == True]
+            elif darvas_view_filter.startswith("🪜"):
+                db_df = db_df[db_df.get("Darvas_Stack_State_D", "NONE").isin(["STACKED_UP", "STACKED_DOWN"])]
             elif darvas_view_filter.startswith("🎯"):
                 db_df = db_df[db_df["Darvas_Tight_OK_D"] == True]
             elif darvas_view_filter.startswith("⭐"):
                 db_df = db_df[(db_df["Darvas_Confluence_Count"] > 0) | (db_df.get("Darvas_Sector_Aligned", False) == True)]
 
             if not db_df.empty:
-                db_df = db_df.sort_values(
-                    by=["Darvas_Any_Breakout", "Darvas_Any_Breakdown", "Darvas_Confluence_Count", "Darvas_Any_Coiling"],
-                    ascending=[False, False, False, False],
-                ).reset_index(drop=True)
+                sort_db_cols = [
+                    c for c in [
+                        "Master_Confluence_Score", "Darvas_Any_Retest", "Darvas_Any_Trap",
+                        "Darvas_Any_Breakout", "Darvas_Any_Breakdown", "Darvas_Confluence_Count", "Darvas_Any_Coiling",
+                    ] if c in db_df.columns
+                ]
+                db_df = db_df.sort_values(by=sort_db_cols, ascending=[False] * len(sort_db_cols)).reset_index(drop=True)
                 darvas_cols = [
-                    "Symbol", "LTP", "Chg%", "Darvas_State_Summary",
+                    "Symbol", "LTP", "Chg%", "Master_Confluence_Score", "Darvas_State_Summary",
+                    "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
                     "Darvas_Top_D", "Darvas_Bottom_D", "Darvas_State_D",
                     "Darvas_Height%_D", "Darvas_Dist_Top%_D", "Darvas_Tight_OK_D",
+                    "Darvas_Trap_SL_D", "Darvas_Trap_Target_D",
                     "Darvas_SL_D", "Darvas_T1_D", "Darvas_T2_D", "Darvas_Vol_Ratio_D",
                     "Darvas_Top_1H", "Darvas_Bottom_1H", "Darvas_State_1H",
-                    "Darvas_State_15m", "Darvas_Confluence_Tags", "Darvas_Sector_Aligned",
+                    "Darvas_Stack_State_1H", "Darvas_Upgrade_Signal_1H",
+                    "Darvas_State_15m", "Darvas_Upgrade_Signal_15m",
+                    "Darvas_Confluence_Tags", "Darvas_Sector_Aligned",
                 ]
                 avail_db_cols = [c for c in darvas_cols if c in db_df.columns]
                 h_db = min(520, max(260, 55 + len(db_df) * 35))
@@ -3700,13 +3740,15 @@ with tab4:
                     require_kc_close=bb_kc_require_kc,
                 ) if show_bbkc_overlay else df_daily_raw.copy()
                 if show_darvas_overlay:
-                    darvas_full_d = darvas_box_engine.compute_darvas_box(
-                        df_daily_raw,
-                        confirm_bars=darvas_confirm_bars,
-                        vol_mult=darvas_vol_mult,
-                        max_box_height_pct=darvas_max_box_pct,
+                    darvas_full_d = darvas_box_engine.enrich_darvas_upgrades(
+                        darvas_box_engine.compute_darvas_box(
+                            df_daily_raw,
+                            confirm_bars=darvas_confirm_bars,
+                            vol_mult=darvas_vol_mult,
+                            max_box_height_pct=darvas_max_box_pct,
+                        )
                     )
-                    for d_col in ("darvas_top", "darvas_bottom", "darvas_state"):
+                    for d_col in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal"):
                         if d_col in darvas_full_d.columns:
                             bbkc_full[d_col] = darvas_full_d[d_col]
                 c_plot = bbkc_full.tail(90).copy()
@@ -3737,14 +3779,17 @@ with tab4:
                 else:
                     c_plot = c_today.copy()
                 if show_darvas_overlay and not c_today.empty:
-                    darvas_intra = darvas_box_engine.compute_darvas_box(
-                        df_chart_raw,
-                        confirm_bars=darvas_confirm_bars,
-                        vol_mult=darvas_vol_mult,
-                        max_box_height_pct=darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H,
+                    darvas_intra = darvas_box_engine.enrich_darvas_upgrades(
+                        darvas_box_engine.compute_darvas_box(
+                            df_chart_raw,
+                            confirm_bars=darvas_confirm_bars,
+                            vol_mult=darvas_vol_mult,
+                            max_box_height_pct=darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H,
+                        )
                     )
                     if not darvas_intra.empty:
-                        c_plot = c_plot.join(darvas_intra[["darvas_top", "darvas_bottom", "darvas_state"]], how="left")
+                        d_join_cols = [c for c in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal") if c in darvas_intra.columns]
+                        c_plot = c_plot.join(darvas_intra[d_join_cols], how="left")
                 is_intraday_plot = True
             else:
                 c_plot = pd.DataFrame()
@@ -3911,6 +3956,17 @@ with tab4:
                         <b>1H:</b> {s_row.get('BB_KC_State_1H', 'N/A')} &nbsp;|&nbsp;
                         <b>15m:</b> {s_row.get('BB_KC_State_15m', 'N/A')} &nbsp;|&nbsp;
                         <b>Confluence Anchors:</b> {s_row.get('BB_KC_Confluence_Anchors', 'None')}
+                    </div>
+                    """, unsafe_allow_html=True)
+                if "Darvas_State_D" in s_row:
+                    st.markdown(f"""
+                    <div style="background: rgba(22, 163, 74, 0.08); border: 1px solid #16a34a; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
+                        <span style="font-weight: 700; color: #4ade80;">📦 Darvas Structural & Master Confluence:</span> &nbsp;
+                        <b>Master Score:</b> {s_row.get('Master_Confluence_Score', 0)}/100 ({s_row.get('Master_Direction', 'NEUTRAL')}) &nbsp;|&nbsp;
+                        <b>Stack (D):</b> {s_row.get('Darvas_Stack_State_D', 'NONE')} &nbsp;|&nbsp;
+                        <b>Upgrade Signal:</b> {s_row.get('Darvas_Upgrade_Signal_D', 'NONE')} &nbsp;|&nbsp;
+                        <b>Upgrade SL/Tgt:</b> ₹{s_row.get('Darvas_Trap_SL_D')} / ₹{s_row.get('Darvas_Trap_Target_D')} &nbsp;|&nbsp;
+                        <b>Summary:</b> {s_row.get('Darvas_State_Summary', 'FORMING')}
                     </div>
                     """, unsafe_allow_html=True)
         else:

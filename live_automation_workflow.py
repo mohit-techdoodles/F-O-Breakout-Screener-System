@@ -37,6 +37,11 @@ from fno_derivatives_risk_layer import (
     enrich_screener_v2_with_risk_layer,
     is_nse_trading_day,
 )
+from master_confluence_dedup import (
+    DEFAULT_COOLDOWN_DB_PATH,
+    enrich_master_confluence_df,
+    should_dispatch_alert,
+)
 
 
 def send_telegram_alert(
@@ -140,6 +145,8 @@ def _dataframe_to_alert_payloads(df_top: pd.DataFrame, setup_override: Optional[
             "direction": str(r.get("Risk_Direction", "BULLISH")),
             "setup_type": setup_override or str(r.get("Primary_Setup_Type", "SCREENER_V2")),
             "score": round(float(r.get("Confluence_Score", 0.0)), 1),
+            "master_score": int(r.get("Master_Confluence_Score", 0) or 0),
+            "structural_state": str(r.get("Master_Structural_State", "NONE")),
             "entry": round(float(r.get("Plan_Entry", 0.0)), 2),
             "sl": round(float(r.get("Plan_SL", 0.0)), 2),
             "t1": round(float(r.get("Plan_T1", 0.0)), 2),
@@ -189,6 +196,47 @@ def _fetch_universe_bundle(syms: List[str]) -> Dict[str, Any]:
     }
 
 
+def _filter_cooldown_candidates(
+    df_candidates: pd.DataFrame,
+    cooldown_sec: int,
+    cooldown_db_path: str = DEFAULT_COOLDOWN_DB_PATH,
+    min_master_score: float = 65.0,
+    top_n: int = 5,
+    record_if_dispatched: bool = True,
+) -> pd.DataFrame:
+    """Rank candidates by Master_Confluence_Score DESC and enforce SQLite cooldown/upgrade rules."""
+    if df_candidates is None or df_candidates.empty:
+        return pd.DataFrame()
+    work = df_candidates.copy()
+    if "Master_Confluence_Score" not in work.columns:
+        work = enrich_master_confluence_df(work)
+    sort_cols = ["Master_Confluence_Score"]
+    if "Confluence_Score" in work.columns:
+        sort_cols.append("Confluence_Score")
+    work = work.sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+
+    kept_idx: List[Any] = []
+    for idx, row in work.iterrows():
+        sym = str(row.get("Symbol", "")).strip()
+        if not sym:
+            continue
+        state = str(row.get("Master_Structural_State", "NONE"))
+        m_score = float(row.get("Master_Confluence_Score", 0) or 0.0)
+        if should_dispatch_alert(
+            db_path=cooldown_db_path,
+            symbol=sym,
+            new_state=state,
+            new_score=m_score,
+            min_score=min_master_score,
+            cooldown_sec=cooldown_sec,
+            record_if_dispatched=record_if_dispatched,
+        ):
+            kept_idx.append(idx)
+            if len(kept_idx) >= int(top_n):
+                break
+    return work.loc[kept_idx].reset_index(drop=True) if kept_idx else work.iloc[0:0].copy()
+
+
 def run_intraday_ih_scan(
     universe_symbols: Optional[List[str]] = None,
     max_risk_inr: float = MAX_RISK_INR,
@@ -196,10 +244,14 @@ def run_intraday_ih_scan(
     send_alert: bool = True,
     skip_holiday_check: bool = False,
     precomputed_bundle: Optional[Dict[str, Any]] = None,
+    cooldown_db_path: str = DEFAULT_COOLDOWN_DB_PATH,
+    use_cooldown_gate: bool = True,
+    min_master_score: float = 65.0,
 ) -> Dict[str, Any]:
     """
     Job 1 (10:16 AM IST): Runs Initial Hour Breakout/Break-in and Monday 1st-Hour Red /
-    Weekly R1 Rejection filters, enriches with NSE F&O Risk Layer, and pushes Top 3 to Telegram.
+    Weekly R1 Rejection filters, enriches with NSE F&O Risk Layer & Master Confluence,
+    applies SQLite 4h (14400s) cooldown deduplication, and pushes Top 3 to Telegram.
     """
     now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
     if not skip_holiday_check and not is_nse_trading_day(now_ist.date()):
@@ -219,6 +271,7 @@ def run_intraday_ih_scan(
         max_risk_inr=max_risk_inr,
         rollover_days=rollover_days,
     )
+    enriched = enrich_master_confluence_df(enriched)
 
     # Filter Initial Hour active breakouts/breakins
     ih_mask = (
@@ -247,9 +300,22 @@ def run_intraday_ih_scan(
         enriched.loc[mon_mask, "Risk_Direction"] = "BEARISH"
         ih_mask = ih_mask | mon_mask
 
-    actionable = enriched[
+    candidates = enriched[
         ih_mask & (enriched["Actionable"] == True) & (enriched["Is_In_Ban"] == False)
-    ].sort_values(by="Confluence_Score", ascending=False).head(3)
+    ]
+    if use_cooldown_gate:
+        actionable = _filter_cooldown_candidates(
+            candidates,
+            cooldown_sec=14400,
+            cooldown_db_path=cooldown_db_path,
+            min_master_score=min_master_score,
+            top_n=3,
+            record_if_dispatched=send_alert,
+        )
+    else:
+        actionable = candidates.sort_values(
+            by=["Master_Confluence_Score", "Confluence_Score"], ascending=[False, False]
+        ).head(3)
 
     setups = _dataframe_to_alert_payloads(actionable)
     dispatched = False
@@ -276,6 +342,9 @@ def run_eod_swing_scan(
     send_alert: bool = True,
     skip_holiday_check: bool = False,
     precomputed_bundle: Optional[Dict[str, Any]] = None,
+    cooldown_db_path: str = DEFAULT_COOLDOWN_DB_PATH,
+    use_cooldown_gate: bool = True,
+    min_master_score: float = 65.0,
 ) -> Dict[str, Any]:
     """
     Job 2 (03:35 PM IST): Refreshes Sector Rotation, Weekly Swing filters, and 0-100 Confluence Scores.
@@ -310,10 +379,24 @@ def run_eod_swing_scan(
         max_risk_inr=max_risk_inr,
         rollover_days=rollover_days,
     )
+    enriched = enrich_master_confluence_df(enriched)
 
-    actionable = enriched[
+    candidates = enriched[
         (enriched["Actionable"] == True) & (enriched["Is_In_Ban"] == False) & (enriched["Confluence_Score"] >= 20.0)
-    ].sort_values(by="Confluence_Score", ascending=False).head(5)
+    ]
+    if use_cooldown_gate:
+        actionable = _filter_cooldown_candidates(
+            candidates,
+            cooldown_sec=86400,
+            cooldown_db_path=cooldown_db_path,
+            min_master_score=min_master_score,
+            top_n=5,
+            record_if_dispatched=send_alert,
+        )
+    else:
+        actionable = candidates.sort_values(
+            by=["Master_Confluence_Score", "Confluence_Score"], ascending=[False, False]
+        ).head(5)
 
     setups = _dataframe_to_alert_payloads(actionable)
     dispatched = False

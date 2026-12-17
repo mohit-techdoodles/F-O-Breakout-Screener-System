@@ -1272,6 +1272,11 @@ def fetch_universe_data_v2(
                 "darvas_conf_bbkc": False, "darvas_conf_52w": False, "darvas_conf_mz": False,
                 "darvas_confluence_tags": "None", "darvas_confluence_count": 0,
                 "darvas_state_summary": "FORMING",
+                "darvas_stack_state_d": "NONE", "darvas_upgrade_signal_d": "NONE",
+                "darvas_upgrade_sl_d": np.nan, "darvas_upgrade_target_d": np.nan,
+                "darvas_stack_state_1h": "NONE", "darvas_upgrade_signal_1h": "NONE",
+                "darvas_stack_state_15m": "NONE", "darvas_upgrade_signal_15m": "NONE",
+                "darvas_any_retest": False, "darvas_any_trap": False,
             }
 
         records.append({
@@ -1530,6 +1535,16 @@ def fetch_universe_data_v2(
             "Darvas_Confluence_Tags": darvas["darvas_confluence_tags"],
             "Darvas_Confluence_Count": darvas["darvas_confluence_count"],
             "Darvas_State_Summary": darvas["darvas_state_summary"],
+            "Darvas_Stack_State_D": darvas.get("darvas_stack_state_d", "NONE"),
+            "Darvas_Upgrade_Signal_D": darvas.get("darvas_upgrade_signal_d", "NONE"),
+            "Darvas_Trap_SL_D": darvas.get("darvas_upgrade_sl_d", np.nan),
+            "Darvas_Trap_Target_D": darvas.get("darvas_upgrade_target_d", np.nan),
+            "Darvas_Stack_State_1H": darvas.get("darvas_stack_state_1h", "NONE"),
+            "Darvas_Upgrade_Signal_1H": darvas.get("darvas_upgrade_signal_1h", "NONE"),
+            "Darvas_Stack_State_15m": darvas.get("darvas_stack_state_15m", "NONE"),
+            "Darvas_Upgrade_Signal_15m": darvas.get("darvas_upgrade_signal_15m", "NONE"),
+            "Darvas_Any_Retest": darvas.get("darvas_any_retest", False),
+            "Darvas_Any_Trap": darvas.get("darvas_any_trap", False),
         })
 
     if not records:
@@ -1896,6 +1911,10 @@ def apply_screener_v2_filters(
         common_mask = common_mask & (filtered["Darvas_Any_Breakdown"] == True)
     elif darvas_filter == "COILING_NEAR_TOP" and "Darvas_Any_Coiling" in filtered:
         common_mask = common_mask & (filtered["Darvas_Any_Coiling"] == True)
+    elif darvas_filter == "RETEST_HOLD" and "Darvas_Any_Retest" in filtered:
+        common_mask = common_mask & (filtered["Darvas_Any_Retest"] == True)
+    elif darvas_filter == "DARVAS_TRAP" and "Darvas_Any_Trap" in filtered:
+        common_mask = common_mask & (filtered["Darvas_Any_Trap"] == True)
 
     all_filtered = filtered[common_mask].sort_values(by="Symbol").reset_index(drop=True)
     bullish_df = filtered[filtered["Bullish_Breakout"]].sort_values(by="Dist_52W_High%", ascending=False).reset_index(drop=True)
@@ -1940,6 +1959,9 @@ def apply_screener_v2_filters(
         "darvas_breakout_count": int(df["Darvas_Any_Breakout"].sum()) if "Darvas_Any_Breakout" in df else 0,
         "darvas_breakdown_count": int(df["Darvas_Any_Breakdown"].sum()) if "Darvas_Any_Breakdown" in df else 0,
         "darvas_coiling_count": int(df["Darvas_Any_Coiling"].sum()) if "Darvas_Any_Coiling" in df else 0,
+        "darvas_retest_count": int(df["Darvas_Any_Retest"].sum()) if "Darvas_Any_Retest" in df else 0,
+        "darvas_trap_count": int(df["Darvas_Any_Trap"].sum()) if "Darvas_Any_Trap" in df else 0,
+        "darvas_stacked_count": int(df["Darvas_Stack_State_D"].isin(["STACKED_UP", "STACKED_DOWN"]).sum()) if "Darvas_Stack_State_D" in df else 0,
     }
 
     return all_filtered, bullish_df, bearish_df, meta_stats
