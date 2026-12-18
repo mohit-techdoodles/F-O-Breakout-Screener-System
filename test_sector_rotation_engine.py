@@ -47,6 +47,17 @@ class TestSectorRotationEngine(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(STOCK_SECTOR_MAP["SUNTV"], "NIFTY_MEDIA")
         self.assertEqual(STOCK_SECTOR_MAP["PVRINOX"], "NIFTY_MEDIA")
+        self.assertNotIn("BALRAMCHIN", VERIFIED_FO_STOCKS)
+        from fo_stocks import parse_nse_fo_equities_csv
+        sample_csv = (
+            "UNDERLYING,SYMBOL,DEC-26\n"
+            "NIFTY 50,NIFTY,65\n"
+            "NIFTY FPI 150,NIFTYFPI,1100\n"
+            "Derivatives on Individual Securities,Symbol,DEC-26\n"
+            "RELIANCE INDUSTRIES LTD,RELIANCE,250\n"
+            "TATA CONSULTANCY SERV LT,TCS,175\n"
+        )
+        self.assertEqual(parse_nse_fo_equities_csv(sample_csv), ["RELIANCE", "TCS"])
 
     def test_media_equal_weight_proxy(self):
         idx = pd.date_range("2026-01-01", periods=30, freq="B")
