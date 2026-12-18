@@ -31,23 +31,15 @@ def download_chunked(
     interval: str, 
     group_by: str = "ticker", 
     chunk_size: int = 60,
-    max_workers: int = 4
+    max_workers: int = 1
 ) -> pd.DataFrame:
     """
-    Downloads market data in parallel chunks to prevent Yahoo Finance HTTP 429
-    rate limits and socket thread pool exhaustion on large universes.
+    Downloads market data in chunks to prevent Yahoo Finance HTTP 429
+    rate limits and yfinance SQLite tz-cache thread locking (`database is locked`).
     """
     if not tickers:
         return pd.DataFrame()
 
-    if len(tickers) <= chunk_size:
-        try:
-            return yf.download(tickers, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
-        except Exception:
-            return pd.DataFrame()
-
-    chunks = [tickers[i:i + chunk_size] for i in range(0, len(tickers), chunk_size)]
-    
     def _fetch_single_chunk(c: List[str]) -> pd.DataFrame:
         try:
             df = yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
@@ -55,14 +47,21 @@ def download_chunked(
                 return df
         except Exception:
             pass
-        # Retry once on failure
+        # Retry sequentially (threads=False) to avoid SQLite `database is locked` contention
         try:
-            return yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=True)
+            return yf.download(c, period=period, interval=interval, group_by=group_by, progress=False, threads=False)
         except Exception:
             return pd.DataFrame()
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
-        results = list(executor.map(_fetch_single_chunk, chunks))
+    if len(tickers) <= chunk_size:
+        return _fetch_single_chunk(tickers)
+
+    chunks = [tickers[i:i + chunk_size] for i in range(0, len(tickers), chunk_size)]
+    if max_workers <= 1:
+        results = [_fetch_single_chunk(c) for c in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
+            results = list(executor.map(_fetch_single_chunk, chunks))
 
     valid_dfs = [df for df in results if df is not None and not df.empty]
     if not valid_dfs:

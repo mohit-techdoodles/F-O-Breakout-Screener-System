@@ -1,4 +1,5 @@
 import unittest
+import warnings
 import numpy as np
 import pandas as pd
 
@@ -233,6 +234,16 @@ class TestBBKCSqueezeMomentumEngine(unittest.TestCase):
         entry_pos = df.index.get_loc(pd.Timestamp(first_trade["Entry_Bar"]))
         self.assertEqual(entry_pos, sig_pos + 1, "Backtest must enter strictly at bar t+1 Open")
         self.assertAlmostEqual(float(first_trade["Entry_Open"]), float(df.iloc[entry_pos]["Open"]), places=2)
+
+    def test_no_bool_invert_deprecation_warning(self):
+        closes = [100.0 + (i % 5) * 0.2 for i in range(60)]
+        df = _make_ohlcv(closes)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            out = bbkc.compute_bb_kc_squeeze(df)
+        self.assertEqual(out["squeeze_on"].dtype, bool)
+        bitwise_warns = [w for w in caught if "Bitwise inversion" in str(w.message)]
+        self.assertEqual(len(bitwise_warns), 0)
 
 
 if __name__ == "__main__":

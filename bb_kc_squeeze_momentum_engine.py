@@ -129,7 +129,7 @@ def compute_bb_kc_squeeze(
     out["KC_Lower"] = out["KC_Mid"] - (kc_mult * atr)
 
     # 3. Squeeze ON / OFF & Consecutive Compressed Bar Count
-    sq_on = ((out["BB_Upper"] < out["KC_Upper"]) & (out["BB_Lower"] > out["KC_Lower"])).fillna(False)
+    sq_on = ((out["BB_Upper"] < out["KC_Upper"]) & (out["BB_Lower"] > out["KC_Lower"])).fillna(False).astype(bool)
     out["squeeze_on"] = sq_on
     grp = (~sq_on).cumsum()
     out["squeeze_bars"] = sq_on.groupby(grp).cumsum().astype(int)
@@ -189,10 +189,10 @@ def compute_bb_kc_squeeze(
         default="NEUTRAL",
     )
 
-    prev_long_warn = out["long_exit_warn"].shift(1).fillna(False)
-    prev_short_warn = out["short_exit_warn"].shift(1).fillna(False)
-    long_fade_transition = (~sq_on) & out["long_exit_warn"] & (~prev_long_warn)
-    short_fade_transition = (~sq_on) & out["short_exit_warn"] & (~prev_short_warn)
+    prev_long_warn = out["long_exit_warn"].astype(bool).shift(1, fill_value=False)
+    prev_short_warn = out["short_exit_warn"].astype(bool).shift(1, fill_value=False)
+    long_fade_transition = (~sq_on) & out["long_exit_warn"].astype(bool) & (~prev_long_warn)
+    short_fade_transition = (~sq_on) & out["short_exit_warn"].astype(bool) & (~prev_short_warn)
 
     out["alert_trigger"] = np.select(
         [
