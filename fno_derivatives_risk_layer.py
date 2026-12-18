@@ -379,12 +379,15 @@ def compute_confluence_score_and_plan(row: pd.Series) -> Dict[str, Any]:
     if bool(row.get("Sector_Bull_Pass", False) or row.get("Sector_Bear_Pass", False)):
         score += 7.0
         tags.append("SECTOR_GATE")
+    if bool(row.get("Stage3_Active", False)):
+        score += 10.0
+        tags.append(str(row.get("Stage3_Mode") or "STAGE3_50EMA_SHORT"))
 
     score = round(min(100.0, score), 1)
 
     # Infer Directional Bias cleanly
     bull_votes = int(mtf_bull) + int(opt_bull) + int(bool(row.get("Is_Golden_Pivot_Bullish", False))) + int(bool(row.get("Is_Long_Buildup_2D", False))) + int(bool(row.get("Is_RS_Outperforming", False)))
-    bear_votes = int(mtf_bear) + int(opt_bear) + int(bool(row.get("Is_Golden_Pivot_Bearish", False))) + int(bool(row.get("Is_Short_Buildup_2D", False))) + int(bool(row.get("Is_RS_Underperforming", False)))
+    bear_votes = int(mtf_bear) + int(opt_bear) + int(bool(row.get("Is_Golden_Pivot_Bearish", False))) + int(bool(row.get("Is_Short_Buildup_2D", False))) + int(bool(row.get("Is_RS_Underperforming", False))) + (2 if bool(row.get("Stage3_Active", False)) else 0)
     chg_pct = float(row.get("Chg%", 0.0)) if pd.notna(row.get("Chg%", 0.0)) else 0.0
 
     if bull_votes > bear_votes:
@@ -433,12 +436,22 @@ def compute_confluence_score_and_plan(row: pd.Series) -> Dict[str, Any]:
         t1 = max(s_low + 1.272 * swing_rng, ltp + 1.5 * risk)
         t2 = max(s_low + 1.618 * swing_rng, ltp + 2.5 * risk)
     else:
-        cand_sl = float(ib_h) if pd.notna(ib_h) and float(ib_h) > ltp else s_high
-        if cand_sl <= ltp or (cand_sl - ltp) / ltp > 0.06:
-            cand_sl = round(ltp * 1.015, 2)
-        risk = max(0.05, cand_sl - ltp)
-        t1 = min(s_high - 1.272 * swing_rng, ltp - 1.5 * risk)
-        t2 = min(s_high - 1.618 * swing_rng, ltp - 2.5 * risk)
+        s3_ep = row.get("Stage3_Entry", np.nan)
+        s3_sl = row.get("Stage3_SL", np.nan)
+        s3_t1 = row.get("Stage3_T1", np.nan)
+        s3_t2 = row.get("Stage3_T2", np.nan)
+        if bool(row.get("Stage3_Active", False)) and pd.notna(s3_sl) and float(s3_sl) > ltp:
+            cand_sl = float(s3_sl)
+            risk = max(0.05, cand_sl - ltp)
+            t1 = float(s3_t1) if pd.notna(s3_t1) and float(s3_t1) < ltp else (ltp - 2.0 * risk)
+            t2 = float(s3_t2) if pd.notna(s3_t2) and float(s3_t2) < t1 else (t1 - risk)
+        else:
+            cand_sl = float(ib_h) if pd.notna(ib_h) and float(ib_h) > ltp else s_high
+            if cand_sl <= ltp or (cand_sl - ltp) / ltp > 0.06:
+                cand_sl = round(ltp * 1.015, 2)
+            risk = max(0.05, cand_sl - ltp)
+            t1 = min(s_high - 1.272 * swing_rng, ltp - 1.5 * risk)
+            t2 = min(s_high - 1.618 * swing_rng, ltp - 2.5 * risk)
 
     return {
         "Confluence_Score": score,

@@ -26,6 +26,8 @@ import bb_kc_squeeze_momentum_engine
 importlib.reload(bb_kc_squeeze_momentum_engine)
 import darvas_box_engine
 importlib.reload(darvas_box_engine)
+import stage3_52w_high_50ema_short_engine
+importlib.reload(stage3_52w_high_50ema_short_engine)
 from fo_stocks import get_yf_symbol, sanitize_symbol
 from volume_profile import calculate_volume_profile
 
@@ -1008,6 +1010,13 @@ def fetch_universe_data_v2(
     darvas_vol_mult = float(kwargs.get("darvas_vol_mult", darvas_box_engine.DEFAULT_VOL_MULT))
     darvas_max_box_daily = float(kwargs.get("darvas_max_box_height_pct", darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_DAILY))
     darvas_max_box_1h = float(kwargs.get("darvas_max_box_height_1h", darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H))
+    stage3_recency_min = int(kwargs.get("stage3_recency_min", stage3_52w_high_50ema_short_engine.DEFAULT_RECENCY_MIN))
+    stage3_recency_max = int(kwargs.get("stage3_recency_max", stage3_52w_high_50ema_short_engine.DEFAULT_RECENCY_MAX))
+    stage3_min_above_50 = int(kwargs.get("stage3_min_above_50_days", stage3_52w_high_50ema_short_engine.DEFAULT_MIN_ABOVE_50_DAYS))
+    stage3_max_close_pos = float(kwargs.get("stage3_max_close_pos", stage3_52w_high_50ema_short_engine.DEFAULT_MAX_CLOSE_POS))
+    stage3_vol_mult = float(kwargs.get("stage3_vol_mult", stage3_52w_high_50ema_short_engine.DEFAULT_VOL_MULT))
+    stage3_max_slope = float(kwargs.get("stage3_max_ema50_slope_pct", stage3_52w_high_50ema_short_engine.DEFAULT_MAX_EMA50_SLOPE_PCT))
+    stage3_t1_mode = str(kwargs.get("stage3_t1_mode", "auto"))
 
     records = []
     intraday_cache = {}
@@ -1279,6 +1288,21 @@ def fetch_universe_data_v2(
                 "darvas_any_retest": False, "darvas_any_trap": False,
             }
 
+        # Section 8: Stage 3 52W High -> 50 EMA Breakdown Short & Retest Detector
+        try:
+            stage3 = stage3_52w_high_50ema_short_engine.evaluate_stage3_snapshot(
+                df_daily=sub_1y,
+                recency_min=stage3_recency_min,
+                recency_max=stage3_recency_max,
+                min_above_50_days=stage3_min_above_50,
+                max_close_pos=stage3_max_close_pos,
+                vol_mult=stage3_vol_mult,
+                max_ema50_slope_pct=stage3_max_slope,
+                t1_mode=stage3_t1_mode,
+            )
+        except Exception:
+            stage3 = stage3_52w_high_50ema_short_engine.evaluate_stage3_snapshot(pd.DataFrame())
+
         records.append({
             "Symbol": sym,
             "LTP": pricing["spot_close"],
@@ -1545,6 +1569,27 @@ def fetch_universe_data_v2(
             "Darvas_Upgrade_Signal_15m": darvas.get("darvas_upgrade_signal_15m", "NONE"),
             "Darvas_Any_Retest": darvas.get("darvas_any_retest", False),
             "Darvas_Any_Trap": darvas.get("darvas_any_trap", False),
+            # Section 8: Stage 3 52W High -> 50 EMA Breakdown Short
+            "Stage3_Active": stage3["stage3_active"],
+            "Stage3_Mode_A": stage3["stage3_mode_a"],
+            "Stage3_Mode_B": stage3["stage3_mode_b"],
+            "Stage3_Wait_Retest": stage3["stage3_wait_retest"],
+            "Stage3_Mode": stage3["stage3_mode"],
+            "Stage3_Skip_Reason": stage3["stage3_skip_reason"],
+            "Stage3_Entry": stage3["stage3_entry"],
+            "Stage3_SL": stage3["stage3_sl"],
+            "Stage3_T1": stage3["stage3_t1"],
+            "Stage3_T2": stage3["stage3_t2"],
+            "Stage3_EMA20": stage3["stage3_ema20"],
+            "Stage3_EMA50": stage3["stage3_ema50"],
+            "Stage3_EMA100": stage3["stage3_ema100"],
+            "Stage3_EMA200": stage3["stage3_ema200"],
+            "Stage3_Days_Since_52W": stage3["stage3_days_since_52w"],
+            "Stage3_Above50_Count": stage3["stage3_above50_count"],
+            "Stage3_Close_Pos": stage3["stage3_close_pos"],
+            "Stage3_Vol_Ratio": stage3["stage3_vol_ratio"],
+            "Stage3_EMA50_Slope%": stage3["stage3_ema50_slope_pct"],
+            "Stage3_Day_Drop%": stage3["stage3_day_drop_pct"],
         })
 
     if not records:
@@ -1916,6 +1961,14 @@ def apply_screener_v2_filters(
     elif darvas_filter == "DARVAS_TRAP" and "Darvas_Any_Trap" in filtered:
         common_mask = common_mask & (filtered["Darvas_Any_Trap"] == True)
 
+    stage3_filter = str(kwargs.get("stage3_filter", "All"))
+    if stage3_filter == "ACTIVE_SHORT" and "Stage3_Active" in filtered:
+        common_mask = common_mask & (filtered["Stage3_Active"] == True)
+    elif stage3_filter == "MODE_A" and "Stage3_Mode_A" in filtered:
+        common_mask = common_mask & (filtered["Stage3_Mode_A"] == True)
+    elif stage3_filter == "MODE_B" and "Stage3_Mode_B" in filtered:
+        common_mask = common_mask & (filtered["Stage3_Mode_B"] == True)
+
     all_filtered = filtered[common_mask].sort_values(by="Symbol").reset_index(drop=True)
     bullish_df = filtered[filtered["Bullish_Breakout"]].sort_values(by="Dist_52W_High%", ascending=False).reset_index(drop=True)
     bearish_df = filtered[filtered["Bearish_Breakdown"]].sort_values(by="Dist_52W_Low%", ascending=True).reset_index(drop=True)
@@ -1962,6 +2015,10 @@ def apply_screener_v2_filters(
         "darvas_retest_count": int(df["Darvas_Any_Retest"].sum()) if "Darvas_Any_Retest" in df else 0,
         "darvas_trap_count": int(df["Darvas_Any_Trap"].sum()) if "Darvas_Any_Trap" in df else 0,
         "darvas_stacked_count": int(df["Darvas_Stack_State_D"].isin(["STACKED_UP", "STACKED_DOWN"]).sum()) if "Darvas_Stack_State_D" in df else 0,
+        "stage3_active_count": int(df["Stage3_Active"].sum()) if "Stage3_Active" in df else 0,
+        "stage3_mode_a_count": int(df["Stage3_Mode_A"].sum()) if "Stage3_Mode_A" in df else 0,
+        "stage3_mode_b_count": int(df["Stage3_Mode_B"].sum()) if "Stage3_Mode_B" in df else 0,
+        "stage3_wait_retest_count": int(df["Stage3_Wait_Retest"].sum()) if "Stage3_Wait_Retest" in df else 0,
     }
 
     return all_filtered, bullish_df, bearish_df, meta_stats

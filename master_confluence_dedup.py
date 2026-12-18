@@ -109,6 +109,8 @@ def _infer_direction(row: Dict[str, Any]) -> str:
         return "LONG"
     if _as_bool(row.get("Is_Inside_Week_GP_Bear")):
         return "SHORT"
+    if _as_bool(row.get("Stage3_Active")) or _norm_str(row.get("Stage3_Mode")) in ("MODE_A_IMMEDIATE", "MODE_B_RETEST"):
+        return "SHORT"
 
     return "NEUTRAL"
 
@@ -143,7 +145,8 @@ def evaluate_master_confluence_row(row: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     structure_pts = 0
-    has_break = d_state in ("BREAKOUT", "BREAKDOWN") or d_state_1h in ("BREAKOUT", "BREAKDOWN")
+    stage3_active = _as_bool(row.get("Stage3_Active")) or _norm_str(row.get("Stage3_Mode")) in ("MODE_A_IMMEDIATE", "MODE_B_RETEST")
+    has_break = d_state in ("BREAKOUT", "BREAKDOWN") or d_state_1h in ("BREAKOUT", "BREAKDOWN") or stage3_active
     has_upgrade = upgrade_sig not in ("NONE", "", "FORMING", "INSIDE_BOX")
     if has_break or has_upgrade or inside_week_resolved:
         structure_pts += 20
@@ -238,6 +241,8 @@ def evaluate_master_confluence_row(row: Dict[str, Any]) -> Dict[str, Any]:
         if _as_bool(row.get("sector_aligned")):
             macro_pts += 15
     elif "Darvas_Sector_Aligned" in row and _as_bool(row.get("Darvas_Sector_Aligned")):
+        macro_pts += 15
+    elif "Stage3_Sector_Aligned" in row and _as_bool(row.get("Stage3_Sector_Aligned")):
         macro_pts += 15
     else:
         quad = _norm_str(row.get("Sector_Quadrant"), "").lower()

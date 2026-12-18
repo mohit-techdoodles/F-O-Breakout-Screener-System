@@ -34,6 +34,7 @@ import spot_fut_email_alerts
 import telegram_bot_watchlist
 import darvas_box_engine
 import master_confluence_dedup
+import stage3_52w_high_50ema_short_engine
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -54,6 +55,7 @@ importlib.reload(spot_fut_email_alerts)
 importlib.reload(telegram_bot_watchlist)
 importlib.reload(darvas_box_engine)
 importlib.reload(master_confluence_dedup)
+importlib.reload(stage3_52w_high_50ema_short_engine)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -618,6 +620,10 @@ def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True, d_cb=3, d_vm=1.5, d
         darvas_max_box_height_pct=d_max_h,
     )
 
+@st.cache_data(ttl=43200, show_spinner=False)
+def get_stage3_5y_data_cached(syms_tuple: tuple):
+    return stage3_52w_high_50ema_short_engine.fetch_or_load_5y_daily_parquet(list(syms_tuple))
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_classical_patterns_cached(syms_tuple: tuple, order_param: int) -> pd.DataFrame:
     return head_and_shoulders_scanner.scan_classical_patterns_1h(list(syms_tuple), order=order_param)
@@ -1102,6 +1108,14 @@ all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     trading_days_to_expiry=trading_days_exp,
     max_risk_inr=risk_max_inr,
     rollover_days=risk_rollover_days,
+)
+all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
+    all_df,
+    ban_list=nse_ban_set,
+    lot_sizes=nse_lot_map,
+    trading_days_to_expiry=trading_days_exp,
+    max_risk_inr=risk_max_inr,
+    rollover_days=max(8, int(risk_rollover_days)),
 )
 all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
 
@@ -3090,10 +3104,11 @@ with tab_swing:
         """, unsafe_allow_html=True)
 
     # Sub-views inside Swing Tab
-    sw_sub1, sw_sub_bbkc, sw_sub_darvas, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
+    sw_sub1, sw_sub_bbkc, sw_sub_darvas, sw_sub_stage3, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
         "⭐ High-Conviction Swing Candidates",
         "💥 BB/KC Squeeze & Momentum",
         "📦 Darvas Box Breakouts",
+        "📉 Stage 3: 52W High ➔ 50 EMA Short",
         "⚡ Volatility Compression: Coiled Spring (NR7 + BB Squeeze)",
         "🏛️ Sector RS vs Nifty 750 (Mansfield & Rotation)",
         "📋 Full Universe Swing Optimization Monitor"
@@ -3345,6 +3360,194 @@ with tab_swing:
                     st.info("Daily 1Y cache unavailable for this symbol.")
         else:
             st.warning("Darvas Box columns are not yet populated. Click Refresh Data.")
+
+    with sw_sub_stage3:
+        st.markdown("##### 📉 Stage 3 Distribution: 52-Week High ➔ 50 EMA Breakdown Short & Comparative Backtest")
+        st.caption(
+            "Filters recent 52W Highs (15–45d) with ≥15/20 prior closes above 50 EMA, bottom-30% breakdown close, "
+            "and ≥1.5×SMA20 volume. Mode A skips steeply rising 50 EMA (>2.5%) & >5% gap drops; Mode B ('Kiss of Death') "
+            "captures 1–5 bar failed retests even when Mode A paused."
+        )
+
+        # Configurable Section 3 Parameters
+        s3_p1, s3_p2, s3_p3, s3_p4, s3_p5, s3_p6 = st.columns(6)
+        with s3_p1:
+            s3_rec_min = int(st.number_input("Recency Min (d)", min_value=5, max_value=40, value=15, step=1, key="s3_rec_min"))
+        with s3_p2:
+            s3_rec_max = int(st.number_input("Recency Max (d)", min_value=15, max_value=90, value=45, step=1, key="s3_rec_max"))
+        with s3_p3:
+            s3_above50 = int(st.number_input("Min >50EMA (of 20)", min_value=10, max_value=20, value=15, step=1, key="s3_above50"))
+        with s3_p4:
+            s3_close_pos = float(st.number_input("Max Close Pos", min_value=0.10, max_value=0.50, value=0.30, step=0.05, key="s3_close_pos"))
+        with s3_p5:
+            s3_vol_mult = float(st.number_input("Min Vol Mult", min_value=1.0, max_value=4.0, value=1.5, step=0.1, key="s3_vol_mult"))
+        with s3_p6:
+            s3_slope_pct = float(st.number_input("Max 10d Slope %", min_value=0.5, max_value=8.0, value=2.5, step=0.5, key="s3_slope_pct"))
+
+        s3_c1, s3_c2, s3_c3 = st.columns([1.4, 1.4, 1.2])
+        with s3_c1:
+            s3_t1_label = st.selectbox(
+                "T1 Short Target Rule",
+                options=["Auto (EMA_100 if >=1.5R else 2R)", "EMA_100 (2R if above Entry)", "Strict 2R"],
+                index=0,
+                key="s3_t1_rule",
+                help="Recommended Auto uses EMA_100 institutional magnet when it delivers >=1.5R, else 2R."
+            )
+            s3_t1_mode = "auto" if s3_t1_label.startswith("Auto") else ("ema100" if s3_t1_label.startswith("EMA_100") else "2r")
+        with s3_c2:
+            s3_view_mode = st.radio(
+                "Filter Stage 3 Universe",
+                options=["Active Mode A / Mode B", "All Candidates (incl. Wait-Retest)", "Sector Aligned (<40% Breadth) Only", "Full Universe"],
+                horizontal=False,
+                key="s3_view_radio",
+            )
+        with s3_c3:
+            s3_max_hold = int(st.number_input("Time Stop (Days)", min_value=5, max_value=40, value=20, step=1, key="s3_max_hold"))
+
+        # Recompute live snapshots across daily cache using chosen Section 3 parameters
+        daily_cache_s3 = st.session_state.get("daily_cache_v2", {})
+        if not all_df.empty and daily_cache_s3:
+            live_s3_rows = []
+            for _, row_s3 in all_df.iterrows():
+                sym_s3 = str(row_s3.get("Symbol", "")).strip()
+                df_d_s3 = daily_cache_s3.get(sym_s3)
+                snap_s3 = stage3_52w_high_50ema_short_engine.evaluate_stage3_snapshot(
+                    df_d_s3,
+                    recency_min=s3_rec_min,
+                    recency_max=s3_rec_max,
+                    min_above_50_days=s3_above50,
+                    max_close_pos=s3_close_pos,
+                    vol_mult=s3_vol_mult,
+                    max_ema50_slope_pct=s3_slope_pct / 100.0,
+                    t1_mode=s3_t1_mode,
+                )
+                live_s3_rows.append({
+                    "Symbol": sym_s3,
+                    "LTP": row_s3.get("LTP"),
+                    "Chg%": row_s3.get("Chg%"),
+                    "Parent_Sector": row_s3.get("Parent_Sector", "N/A"),
+                    "Sector_Quadrant": row_s3.get("Sector_Quadrant", "N/A"),
+                    "Sector_Breadth%": row_s3.get("Sector_Breadth%", np.nan),
+                    "Darvas_Any_Breakdown": row_s3.get("Darvas_Any_Breakdown", False),
+                    "Darvas_State_D": row_s3.get("Darvas_State_D", "NONE"),
+                    "BB_KC_Alert_D": row_s3.get("BB_KC_Alert_D", "NONE"),
+                    "BB_KC_Dot_D": row_s3.get("BB_KC_Dot_D", "GREY"),
+                    "BB_KC_Mom_Color_D": row_s3.get("BB_KC_Mom_Color_D", "NEUTRAL"),
+                    "Stage3_Active": snap_s3["stage3_active"],
+                    "Stage3_Mode_A": snap_s3["stage3_mode_a"],
+                    "Stage3_Mode_B": snap_s3["stage3_mode_b"],
+                    "Stage3_Wait_Retest": snap_s3["stage3_wait_retest"],
+                    "Stage3_Mode": snap_s3["stage3_mode"],
+                    "Stage3_Skip_Reason": snap_s3["stage3_skip_reason"],
+                    "Stage3_Entry": snap_s3["stage3_entry"],
+                    "Stage3_SL": snap_s3["stage3_sl"],
+                    "Stage3_T1": snap_s3["stage3_t1"],
+                    "Stage3_T2": snap_s3["stage3_t2"],
+                    "Stage3_EMA50": snap_s3["stage3_ema50"],
+                    "Stage3_EMA100": snap_s3["stage3_ema100"],
+                    "Stage3_EMA200": snap_s3["stage3_ema200"],
+                    "Stage3_Days_Since_52W": snap_s3["stage3_days_since_52w"],
+                    "Stage3_Above50_Count": snap_s3["stage3_above50_count"],
+                    "Stage3_Close_Pos": snap_s3["stage3_close_pos"],
+                    "Stage3_Vol_Ratio": snap_s3["stage3_vol_ratio"],
+                    "Stage3_EMA50_Slope%": snap_s3["stage3_ema50_slope_pct"],
+                    "Stage3_Day_Drop%": snap_s3["stage3_day_drop_pct"],
+                })
+            s3_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
+                pd.DataFrame(live_s3_rows),
+                ban_list=nse_ban_set,
+                lot_sizes=nse_lot_map,
+                trading_days_to_expiry=trading_days_exp,
+                max_risk_inr=risk_max_inr,
+                rollover_days=max(8, int(risk_rollover_days)),
+            )
+
+            s3_k1, s3_k2, s3_k3, s3_k4 = st.columns(4)
+            s3_k1.metric("📉 Mode A (Immediate Short)", int(s3_df["Stage3_Mode_A"].sum()))
+            s3_k2.metric("🎯 Mode B (Kiss of Death Retest)", int(s3_df["Stage3_Mode_B"].sum()))
+            s3_k3.metric("⏳ Guardrail Wait-Retest", int(s3_df["Stage3_Wait_Retest"].sum()))
+            s3_k4.metric("⭐ Sector (<40%) / Conf Aligned", int((s3_df["Stage3_Confluence_Bonus"] > 0).sum()))
+
+            view_s3 = s3_df.copy()
+            if s3_view_mode == "Active Mode A / Mode B":
+                view_s3 = view_s3[view_s3["Stage3_Active"] == True]
+            elif s3_view_mode == "All Candidates (incl. Wait-Retest)":
+                view_s3 = view_s3[(view_s3["Stage3_Active"] == True) | (view_s3["Stage3_Wait_Retest"] == True)]
+            elif s3_view_mode == "Sector Aligned (<40% Breadth) Only":
+                view_s3 = view_s3[(view_s3["Stage3_Active"] == True) & (view_s3["Stage3_Sector_Aligned"] == True)]
+
+            if not view_s3.empty:
+                view_s3 = view_s3.sort_values(
+                    by=["Stage3_Active", "Stage3_Sector_Aligned", "Stage3_Confluence_Bonus", "Stage3_Vol_Ratio"],
+                    ascending=[False, False, False, False],
+                ).reset_index(drop=True)
+                s3_cols = [
+                    "Symbol", "LTP", "Chg%", "Stage3_Mode", "Stage3_Skip_Reason",
+                    "Stage3_Entry", "Stage3_SL", "Stage3_T1", "Stage3_T2",
+                    "Stage3_EMA50", "Stage3_Days_Since_52W", "Stage3_Above50_Count",
+                    "Stage3_Close_Pos", "Stage3_Vol_Ratio", "Stage3_EMA50_Slope%", "Stage3_Day_Drop%",
+                    "Sector_Quadrant", "Sector_Breadth%", "Stage3_Confluence_Tags",
+                    "Stage3_Recommended_Lots", "Stage3_Contract_Series", "Stage3_Sizing_Status", "Stage3_Is_In_Ban",
+                ]
+                avail_s3_cols = [c for c in s3_cols if c in view_s3.columns]
+                h_s3 = min(480, max(220, 55 + len(view_s3) * 35))
+                st.dataframe(view_s3[avail_s3_cols], width="stretch", height=h_s3, hide_index=True)
+                st.download_button(
+                    "📥 Export Stage 3 50-EMA Short Candidates (CSV)",
+                    data=view_s3[avail_s3_cols].to_csv(index=False).encode("utf-8"),
+                    file_name=f"stage3_50ema_short_{datetime.date.today()}.csv",
+                    mime="text/csv",
+                    key="dl_stage3_live_csv",
+                )
+            else:
+                st.info("ℹ️ No symbols match the current Stage 3 52W High ➔ 50 EMA Short filters right now.")
+        else:
+            st.info("ℹ️ Daily cache unavailable; click Refresh Data to scan Stage 3 setups.")
+
+        with st.expander("🧪 5-Year Comparative Backtest: Mode A (Immediate) vs. Mode B (Retest 'Kiss of Death')", expanded=False):
+            bt_u_col1, bt_u_col2 = st.columns([2, 1])
+            with bt_u_col1:
+                bt_univ_choice = st.radio(
+                    "5Y Backtest Universe",
+                    options=["Top 30 Liquid F&O (Fast ~5–10s)", f"Current Screener Universe ({len(selected_symbols)} symbols)"],
+                    horizontal=True,
+                    key="s3_bt_univ_radio",
+                )
+            with bt_u_col2:
+                run_s3_bt = st.button("🚀 Run 5-Year Mode A vs Mode B Backtest", key="btn_run_s3_5y_bt", width="stretch")
+
+            if run_s3_bt:
+                bt_syms = TOP_30_LIQUID if bt_univ_choice.startswith("Top 30") else selected_symbols
+                with st.spinner(f"Fetching/loading 5-year daily OHLCV for {len(bt_syms)} symbols and simulating Mode A vs Mode B..."):
+                    d5y_map = get_stage3_5y_data_cached(tuple(bt_syms))
+                    bt_s3_res = stage3_52w_high_50ema_short_engine.backtest_50ema_short_modes(
+                        d5y_map,
+                        recency_min=s3_rec_min,
+                        recency_max=s3_rec_max,
+                        min_above_50_days=s3_above50,
+                        max_close_pos=s3_close_pos,
+                        vol_mult=s3_vol_mult,
+                        max_ema50_slope_pct=s3_slope_pct / 100.0,
+                        max_hold_days=s3_max_hold,
+                        t1_mode=s3_t1_mode,
+                    )
+                    st.session_state["stage3_5y_bt_res"] = bt_s3_res
+
+            bt_s3_res = st.session_state.get("stage3_5y_bt_res")
+            if bt_s3_res is not None:
+                st.markdown("**📊 Comparative 5-Year Backtest Results (Zero Look-Ahead, t+1 Open × 0.999 Short Slippage, Conservative SL First)**")
+                st.dataframe(bt_s3_res["comparison_df"], width="stretch", hide_index=True)
+                if not bt_s3_res["all_trades"].empty:
+                    st.dataframe(bt_s3_res["all_trades"], width="stretch", height=320, hide_index=True)
+                    st.download_button(
+                        "📥 Export 5-Year Mode A vs Mode B Trade Log (CSV)",
+                        data=bt_s3_res["all_trades"].to_csv(index=False).encode("utf-8"),
+                        file_name=f"stage3_5y_backtest_trades_{datetime.date.today()}.csv",
+                        mime="text/csv",
+                        key="dl_stage3_bt_csv",
+                    )
+                else:
+                    st.info("No historical trades triggered across the tested universe with current filter thresholds.")
 
     with sw_sub2:
         st.markdown("##### ⚡ The 'Coiled Spring' Monitor: NR7 Range Contraction & 120-Day BB Squeeze")
@@ -3694,7 +3897,7 @@ with tab_risk:
 # =====================================================================
 with tab4:
     st.markdown("#### 5. Multi-Timeframe Interactive Technical Chart, BB/KC Squeeze & Fibonacci Overlay")
-    ch_c1, ch_c2, ch_c3, ch_c4 = st.columns([1.8, 1.5, 1.2, 1.2])
+    ch_c1, ch_c2, ch_c3, ch_c4, ch_c5 = st.columns([1.6, 1.4, 1.1, 1.0, 1.1])
     with ch_c1:
         chart_sym = st.selectbox("Select Symbol for Deep Dive", options=selected_symbols, index=0)
     with ch_c2:
@@ -3715,6 +3918,12 @@ with tab4:
             "📦 Overlay Darvas Box",
             value=True,
             key="tab4_show_darvas",
+        )
+    with ch_c5:
+        show_stage3_overlay = st.checkbox(
+            "📉 Overlay 50 EMA & Stage 3",
+            value=True,
+            key="tab4_show_stage3",
         )
 
     try:
@@ -3751,6 +3960,11 @@ with tab4:
                     for d_col in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal"):
                         if d_col in darvas_full_d.columns:
                             bbkc_full[d_col] = darvas_full_d[d_col]
+                if show_stage3_overlay:
+                    s3_full_d = stage3_52w_high_50ema_short_engine.scan_52w_high_50ema_short(df_daily_raw)
+                    for s3_col in ("ema_20", "ema_50", "ema_100", "ema_200", "fresh_50ema_breakdown", "retest_50ema_short"):
+                        if s3_col in s3_full_d.columns:
+                            bbkc_full[s3_col] = s3_full_d[s3_col]
                 c_plot = bbkc_full.tail(90).copy()
                 is_intraday_plot = False
             else:
@@ -3843,6 +4057,36 @@ with tab4:
             # Darvas Box Shaded Step-Line Overlay (Section 5.1)
             if show_darvas_overlay and "darvas_top" in c_plot.columns:
                 darvas_box_engine.add_darvas_overlay(fig, c_plot, row=1, col=1)
+
+            # Stage 3 50/100/200 EMA & Mode A/B Breakdown Overlay (Daily Chart)
+            if show_stage3_overlay and not is_intraday_plot and "ema_50" in c_plot.columns:
+                for col_e, lbl_e, col_hex in (
+                    ("ema_20", "EMA 20", "#38BDF8"),
+                    ("ema_50", "EMA 50 (Stage 3)", "#FACC15"),
+                    ("ema_100", "EMA 100 (T1)", "#A78BFA"),
+                    ("ema_200", "EMA 200 (T2)", "#FB7185"),
+                ):
+                    if col_e in c_plot.columns:
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index, y=c_plot[col_e], name=lbl_e,
+                            mode="lines", line=dict(color=col_hex, width=1.4), opacity=0.85,
+                        ), row=1, col=1)
+                if "fresh_50ema_breakdown" in c_plot.columns:
+                    ma_bars = c_plot[c_plot["fresh_50ema_breakdown"] == True]
+                    if not ma_bars.empty:
+                        fig.add_trace(go.Scatter(
+                            x=ma_bars.index, y=ma_bars["High"] * 1.008,
+                            name="Stage 3 Mode A Breakdown",
+                            mode="markers", marker=dict(symbol="triangle-down", size=11, color="#EF4444"),
+                        ), row=1, col=1)
+                if "retest_50ema_short" in c_plot.columns:
+                    mb_bars = c_plot[c_plot["retest_50ema_short"] == True]
+                    if not mb_bars.empty:
+                        fig.add_trace(go.Scatter(
+                            x=mb_bars.index, y=mb_bars["High"] * 1.008,
+                            name="Stage 3 Mode B Retest",
+                            mode="markers", marker=dict(symbol="diamond", size=10, color="#F59E0B"),
+                        ), row=1, col=1)
 
             # Daily Anchored VWAP & MTF Lines (Intraday mode)
             if is_intraday_plot and "VWAP" in c_plot.columns:

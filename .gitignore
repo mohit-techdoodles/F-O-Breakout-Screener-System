@@ -17,6 +17,7 @@ __pycache__/
 
 # Local cache & parquet snapshots
 .cache/
+data/
 *.parquet
 trade_journal.db
 alert_cooldown.db
