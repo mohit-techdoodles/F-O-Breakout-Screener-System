@@ -6,11 +6,14 @@ Enables 1-click installation on Android, iPhone/iPad (iOS), Windows PC, and macO
 import streamlit as st
 import streamlit.components.v1 as components
 
+from ui_table_utils import install_sticky_first_column
+
 def inject_pwa_headers():
     """
     Injects PWA metadata, manifest link, apple-touch-icon, and service worker registration into Streamlit HTML.
     Also injects high-contrast persistent custom scrollbar CSS and mobile touch responsiveness directly into the top-level parent DOM.
     """
+    install_sticky_first_column()
     pwa_html = """
     <script>
     (function() {
