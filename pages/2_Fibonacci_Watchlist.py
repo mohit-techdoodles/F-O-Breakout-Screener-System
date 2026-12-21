@@ -53,6 +53,8 @@ from fib_confluence_winrate import (
     BENCHMARK_STATS
 )
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import dual_30w_sma_gatekeeper_engine
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 # ----------------- Streamlit Page Configuration -----------------
 st.set_page_config(
@@ -250,6 +252,8 @@ timeframe = st.sidebar.selectbox(
     help="Underlying candle timeframe used for intraday swing and VWAP computations."
 )
 
+stage0_cfg_fib = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="fib_stage0")
+
 # Benchmark Index for Relative Strength
 benchmark_choice = st.sidebar.selectbox(
     "Benchmark Index (RS Alpha)",
@@ -290,17 +294,25 @@ def get_2y_hist_for_winrate_cached(syms_tuple):
     return fetch_2y_data_for_symbols(list(syms_tuple))
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key):
+def get_v2_data(syms, tf, b_key, s0_regime="Both", s0_strict=True, s0_slope=False, s0_bypass=False):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
+    s0_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=s0_slope
+    ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(s0_regime) != "OFF" else {}
     return fetch_universe_data_v2(
         syms,
         timeframe=tf,
         df_1y=d_1y,
         df_intraday=d_intra,
         df_benchmark=d_bench,
-        benchmark_name=b_key
+        benchmark_name=b_key,
+        stage0_primary_regime=s0_regime,
+        stage0_strict_align=s0_strict,
+        stage0_require_slope=s0_slope,
+        stage0_bypass_early_dist=s0_bypass,
+        stage0_sector_gates=s0_gates,
     )
 
 # Refresh Buttons
@@ -315,12 +327,34 @@ with c_ref2:
         st.cache_data.clear()
 
 # ----------------- Data Loading -----------------
-with st.spinner(f"Loading market data for {len(selected_symbols)} F&O symbols across all 13 categories..."):
-    raw_df, base_meta = get_v2_data(selected_symbols, timeframe, bench_key)
+with st.spinner(f"Loading market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + 13 Categories)..."):
+    raw_df, base_meta = get_v2_data(
+        selected_symbols,
+        timeframe,
+        bench_key,
+        s0_regime=stage0_cfg_fib["primary_regime"],
+        s0_strict=stage0_cfg_fib["strict_align"],
+        s0_slope=stage0_cfg_fib["require_slope"],
+        s0_bypass=stage0_cfg_fib["bypass_early_dist"],
+    )
 
 if raw_df.empty:
-    st.warning("⚠️ No data was returned. Please verify internet connectivity or symbol list.")
+    if base_meta.get("stage0_active") and (base_meta.get("stage0_skipped_0a", 0) + base_meta.get("stage0_skipped_0b", 0)) > 0:
+        st.warning(
+            f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_fib['primary_regime']}):** "
+            f"Filtered out all **{len(selected_symbols)}** symbols before Fibonacci scans. "
+            "Switch **Primary Regime (30W SMA)** to `Off (Show All Stocks)` in the sidebar to view unfiltered stocks."
+        )
+    else:
+        st.warning("⚠️ No data was returned. Please verify internet connectivity or symbol list.")
     st.stop()
+
+if base_meta.get("stage0_active"):
+    st.info(
+        f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_fib['primary_regime']}):** "
+        f"**{len(raw_df)}** stocks passed 30W alignment "
+        f"(Sector skips: `{base_meta.get('stage0_skipped_0a', 0)}`, Stock skips: `{base_meta.get('stage0_skipped_0b', 0)}`)."
+    )
 
 
 # =====================================================================
@@ -813,6 +847,12 @@ for cat_num in categories_to_display:
 
             # Format dictionary
             fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
+            view_sub_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                view_sub_df,
+                source_df=df_cat,
+                currency="₹",
+                fmt_dict=fmt,
+            )
 
             h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
             st.dataframe(
@@ -850,6 +890,9 @@ for k, v in categories_data.items():
                 "Symbol": row.get("Symbol", ""),
                 "LTP": row.get("LTP", np.nan),
                 "Chg%": row.get("Chg%", np.nan),
+                "Aligned_Regime": row.get("Aligned_Regime", "N/A"),
+                "Stock_30W_SMA": row.get("Stock_30W_SMA", np.nan),
+                "Stock_30W_Dist%": row.get("Stock_30W_Dist%", np.nan),
                 "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
                 "Target 2 Hit Rate %": row.get("Target 2 Hit Rate %", ""),
                 "Avg R:R (T1 & T2)": row.get("Avg R:R (T1 & T2)", ""),

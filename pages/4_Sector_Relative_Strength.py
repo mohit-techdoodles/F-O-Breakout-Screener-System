@@ -197,7 +197,7 @@ def get_sector_rotation_cached(
     )
     return run_sector_rotation_pipeline(
         cfg=r_cfg,
-        period="6mo",
+        period="1y",
         include_extended_sectors=include_ext,
         use_parquet_cache=True,
     )
@@ -541,7 +541,8 @@ with tab_rrg:
 
         st.markdown("##### 📊 Sector Rotation Velocity & Internal Breadth Matrix")
         disp_cols = [
-            "Momentum_Rank", "Sector_Name", "Quadrant", "Institutional_Phase",
+            "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
+            "Quadrant", "Stage0_Matrix_Verdict", "Institutional_Phase",
             "RS_Ratio", "RS_Momentum", "Prior_Rank", "Rank_Delta", "Velocity_Trigger",
             "Breadth_%", "Above_EMA20", "Valid_Constituents", "Breadth_Status",
             "Gatekeeper_Status", "Swing_Action"

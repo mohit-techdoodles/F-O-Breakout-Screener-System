@@ -26,6 +26,7 @@ import pandas as pd
 import yfinance as yf
 
 import fno_derivatives_risk_layer
+import dual_30w_sma_gatekeeper_engine
 from fo_stocks import get_yf_symbol, sanitize_symbol
 
 DEFAULT_PARQUET_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "data" / "1d"
@@ -51,7 +52,13 @@ def _ensure_ohlcv(df: Optional[pd.DataFrame]) -> pd.DataFrame:
         return pd.DataFrame()
     work = df.copy()
     if isinstance(work.columns, pd.MultiIndex):
-        work.columns = work.columns.get_level_values(-1)
+        ohlcv_keys = {"open", "high", "low", "close", "volume", "adj close"}
+        resolved = []
+        for c in work.columns:
+            picked = next((str(lvl).strip().title() for lvl in c if str(lvl).strip().lower() in ohlcv_keys), str(c[-1]))
+            resolved.append("Close" if picked == "Adj Close" else picked)
+        work.columns = resolved
+    work = work.loc[:, ~work.columns.duplicated()].copy()
     req = ("Open", "High", "Low", "Close")
     if any(c not in work.columns for c in req):
         return pd.DataFrame()
@@ -112,6 +119,9 @@ def scan_52w_high_50ema_short(
     retest_window: int = DEFAULT_RETEST_WINDOW,
     retest_ema_tol: float = DEFAULT_RETEST_EMA_TOL,
     retest_after_fresh_only: bool = False,
+    use_30w_backtest_gate: bool = False,
+    bypass_30w_early_dist: bool = True,
+    require_30w_slope: bool = False,
 ) -> pd.DataFrame:
     """Flag Mode A (Immediate Breakdown) and Mode B (Retest "Kiss of Death") on Daily OHLCV."""
     out = _ensure_ohlcv(df)
@@ -162,7 +172,21 @@ def scan_52w_high_50ema_short(
     drop_ok = (out["day_drop_pct"] >= -abs(float(max_drop_pct))).fillna(False).astype(bool)
 
     # 3. Mode A: Fresh Breakdown Below 50 EMA (passes all Bear-Trap Guardrails)
-    out["fresh_50ema_breakdown"] = (out["raw_50ema_breakdown"] & slope_ok & drop_ok).astype(bool)
+    fresh_mask = (out["raw_50ema_breakdown"] & slope_ok & drop_ok).astype(bool)
+
+    if use_30w_backtest_gate:
+        w30_df = dual_30w_sma_gatekeeper_engine.compute_30w_regime_series_for_backtest(
+            out, require_slope=require_30w_slope
+        )
+        if not w30_df.empty and "sma_30w_lagged" in w30_df.columns:
+            out["sma_30w_lagged"] = w30_df["sma_30w_lagged"]
+            out["regime_30w_lagged"] = w30_df["regime_30w_lagged"]
+            if not bypass_30w_early_dist:
+                bear_30w = (w30_df["regime_30w_lagged"] == "BEAR").fillna(False).astype(bool)
+                out["raw_50ema_breakdown"] = (out["raw_50ema_breakdown"] & bear_30w).astype(bool)
+                fresh_mask = (fresh_mask & bear_30w).astype(bool)
+
+    out["fresh_50ema_breakdown"] = fresh_mask
 
     # Skip reason when structural breakdown occurred but Mode A waited for retest
     raw_only = out["raw_50ema_breakdown"] & (~out["fresh_50ema_breakdown"])
@@ -398,6 +422,9 @@ def backtest_50ema_short_modes(
     max_hold_days: int = DEFAULT_MAX_HOLD_DAYS,
     slippage_pct: float = DEFAULT_SLIPPAGE_PCT,
     t1_mode: str = "auto",
+    use_30w_backtest_gate: bool = False,
+    bypass_30w_early_dist: bool = True,
+    require_30w_slope: bool = False,
 ) -> Dict[str, Any]:
     """Run zero look-ahead Mode A vs Mode B short backtests across 1 DataFrame or dict/list of DataFrames."""
     if isinstance(symbol_or_df, pd.DataFrame):
@@ -424,6 +451,9 @@ def backtest_50ema_short_modes(
             retest_window=retest_window,
             retest_ema_tol=retest_ema_tol,
             retest_after_fresh_only=retest_after_fresh_only,
+            use_30w_backtest_gate=use_30w_backtest_gate,
+            bypass_30w_early_dist=bypass_30w_early_dist,
+            require_30w_slope=require_30w_slope,
         )
         if scanned.empty:
             continue

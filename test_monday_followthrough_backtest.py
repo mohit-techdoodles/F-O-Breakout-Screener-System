@@ -39,7 +39,7 @@ class TestMondayFollowThroughBacktest(unittest.TestCase):
                 try:
                     dow_val = ts.day_of_week
                 except AttributeError:
-                    dow_val = ts.dayofweek
+                    dow_val = ts.day_of_week
                 if dow_val == 0 and h == 9:
                     o = 1005.0
                     c = 995.0

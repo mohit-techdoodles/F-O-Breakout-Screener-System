@@ -411,6 +411,18 @@ def fetch_hourly_data_chunked(symbols: List[str], period: str = "60d") -> Dict[s
                 norm = normalize_1h_dataframe(sub)
                 if not norm.empty:
                     out_dict[sym] = norm
+                    continue
+        if period == "730d":
+            for p_fallback in ("700d", "365d"):
+                try:
+                    fb = yf.download(yf_t, period=p_fallback, interval="1h", progress=False, auto_adjust=False)
+                    if fb is not None and not fb.empty:
+                        norm_fb = normalize_1h_dataframe(fb)
+                        if len(norm_fb) >= 40:
+                            out_dict[sym] = norm_fb
+                            break
+                except Exception:
+                    continue
 
     return out_dict
 

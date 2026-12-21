@@ -765,6 +765,7 @@ def save_rotation_parquet(
     out["_meta_bull_min"] = cfg.bullish_breadth_min
     out["_meta_bear_max"] = cfg.bearish_breadth_max
     out["_meta_cached_ist_date"] = _current_ist_session_target()
+    out["_meta_schema_v"] = 2
     out.to_parquet(path, index=False)
     return path
 
@@ -784,7 +785,7 @@ def load_rotation_parquet(
         return None
     try:
         df = pd.read_parquet(path)
-        if df.empty or "_meta_cached_ist_date" not in df.columns:
+        if df.empty or "_meta_cached_ist_date" not in df.columns or "_meta_schema_v" not in df.columns:
             return None
 
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -819,11 +820,13 @@ def load_rotation_parquet(
 def run_sector_rotation_pipeline(
     cfg: RotationConfig = RotationConfig(),
     daily_stock_data: Any = None,
-    period: str = "6mo",
+    period: str = "1y",
     include_extended_sectors: bool = True,
     use_parquet_cache: bool = True,
     force_refresh: bool = False,
     parquet_path: Optional[Path] = None,
+    require_30w_slope: bool = False,
+    bypass_30w_early_dist: bool = False,
 ) -> Dict[str, Any]:
     """
     Full Sector Rotation & Internal Breadth execution pipeline.
@@ -853,6 +856,22 @@ def run_sector_rotation_pipeline(
         rank_lookback=cfg.rank_lookback,
     )
 
+    import dual_30w_sma_gatekeeper_engine as d30w
+    sector_gates = d30w.evaluate_sector_30w_gates(
+        sector_closes=sector_closes,
+        require_slope=require_30w_slope,
+        is_backtest=False,
+    )
+    if use_parquet_cache and sector_gates:
+        try:
+            d30w.save_sector_gates_parquet(
+                sector_gates,
+                benchmark_ticker=cfg.benchmark_ticker,
+                require_slope=require_30w_slope,
+            )
+        except Exception:
+            pass
+
     cached_df = None
     if use_parquet_cache and not force_refresh:
         cached_df = load_rotation_parquet(cfg.benchmark_ticker, cfg, cache_path=parquet_path)
@@ -873,6 +892,29 @@ def run_sector_rotation_pipeline(
             bullish_min=cfg.bullish_breadth_min,
             bearish_max=cfg.bearish_breadth_max,
         )
+        if not merged_df.empty:
+            regimes, smas, dists, statuses, slopes, verdicts, actions = [], [], [], [], [], [], []
+            for _, r in merged_df.iterrows():
+                sk = str(r.get("Sector_Key", ""))
+                qd = str(r.get("Quadrant", ""))
+                g = sector_gates.get(sk, {})
+                reg = str(g.get("regime", "INSUFFICIENT_DATA"))
+                mat = d30w.classify_sector_30w_rotation_matrix(reg, qd, bypass_30w_early_dist=bypass_30w_early_dist)
+                regimes.append(reg)
+                smas.append(g.get("sma_30w", np.nan))
+                dists.append(g.get("dist_pct", np.nan))
+                statuses.append(str(g.get("status_label", "Insufficient (<30W)")))
+                slopes.append(str(g.get("slope", "FLAT")))
+                verdicts.append(mat["macro_verdict"])
+                actions.append(mat["routing_action"])
+            merged_df["Sector_30W_Regime"] = regimes
+            merged_df["Sector_30W_SMA"] = smas
+            merged_df["Sector_30W_Dist%"] = dists
+            merged_df["30W_SMA_Status"] = statuses
+            merged_df["Sector_30W_Slope"] = slopes
+            merged_df["Stage0_Matrix_Verdict"] = verdicts
+            merged_df["Stage0_Routing_Action"] = actions
+
         if use_parquet_cache and not merged_df.empty:
             try:
                 save_rotation_parquet(merged_df, cfg.benchmark_ticker, cfg, cache_path=parquet_path)
@@ -884,6 +926,7 @@ def run_sector_rotation_pipeline(
         "history_dict": history_dict,
         "sector_closes": sector_closes,
         "benchmark_close": benchmark_s,
+        "sector_gates": sector_gates,
         "latest_session": merged_df["Latest_Session"].iloc[0] if not merged_df.empty else "N/A",
     }
 

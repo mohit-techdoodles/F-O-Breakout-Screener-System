@@ -28,6 +28,8 @@ import darvas_box_engine
 importlib.reload(darvas_box_engine)
 import stage3_52w_high_50ema_short_engine
 importlib.reload(stage3_52w_high_50ema_short_engine)
+import dual_30w_sma_gatekeeper_engine
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 from fo_stocks import get_yf_symbol, sanitize_symbol
 from volume_profile import calculate_volume_profile
 
@@ -959,6 +961,49 @@ def fetch_intraday_data_v2(symbols: List[str], timeframe: str = "5m") -> pd.Data
     return download_chunked(yf_tickers, period="5d", interval=timeframe, chunk_size=60)
 
 
+def _slice_ticker_frame(df: Optional[pd.DataFrame], ticker: str, single_ticker_universe: bool = False) -> pd.DataFrame:
+    """Safely extract single-ticker OHLCV DataFrame from MultiIndex or flat DataFrame."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+    try:
+        if isinstance(df.columns, pd.MultiIndex):
+            lvl0 = df.columns.get_level_values(0)
+            lvl_last = df.columns.get_level_values(-1)
+            if ticker in lvl0:
+                sub = df[ticker].dropna(how="all")
+            elif "Ticker" in df.columns.names and ticker in df.columns.get_level_values("Ticker"):
+                sub = df.xs(ticker, axis=1, level="Ticker").dropna(how="all")
+            elif ticker in lvl_last:
+                sub = df.xs(ticker, axis=1, level=-1).dropna(how="all")
+            elif single_ticker_universe:
+                sub = df.dropna(how="all").copy()
+                ohlcv_names = {"Open", "High", "Low", "Close", "Volume", "Adj Close"}
+                if set(lvl0).intersection(ohlcv_names):
+                    sub.columns = lvl0
+                else:
+                    sub.columns = lvl_last
+            else:
+                return pd.DataFrame()
+        else:
+            if not single_ticker_universe and "Close" not in df.columns:
+                return pd.DataFrame()
+            sub = df.dropna(how="all")
+
+        if isinstance(sub, pd.DataFrame) and not sub.empty:
+            if isinstance(sub.columns, pd.MultiIndex):
+                ohlcv_l = {"open", "high", "low", "close", "volume", "adj close"}
+                sub = sub.copy()
+                sub.columns = [
+                    next((str(lvl).strip().title() for lvl in c if str(lvl).strip().lower() in ohlcv_l), str(c[-1]))
+                    for c in sub.columns
+                ]
+            sub = sub.loc[:, ~sub.columns.duplicated()].copy()
+            return sub
+    except Exception:
+        return pd.DataFrame()
+    return pd.DataFrame()
+
+
 def fetch_universe_data_v2(
     symbols: List[str],
     timeframe: str = "5m",
@@ -1018,6 +1063,25 @@ def fetch_universe_data_v2(
     stage3_max_slope = float(kwargs.get("stage3_max_ema50_slope_pct", stage3_52w_high_50ema_short_engine.DEFAULT_MAX_EMA50_SLOPE_PCT))
     stage3_t1_mode = str(kwargs.get("stage3_t1_mode", "auto"))
 
+    stage0_primary_regime = str(kwargs.get("stage0_primary_regime", "Off"))
+    stage0_strict_align = bool(kwargs.get("stage0_strict_align", dual_30w_sma_gatekeeper_engine.DEFAULT_STRICT_SECTOR_STOCK_ALIGN))
+    stage0_require_slope = bool(kwargs.get("stage0_require_slope", dual_30w_sma_gatekeeper_engine.DEFAULT_REQUIRE_SLOPE))
+    stage0_bypass_early_dist = bool(kwargs.get("stage0_bypass_early_dist", dual_30w_sma_gatekeeper_engine.DEFAULT_BYPASS_EARLY_DIST))
+    stage0_overextended_pct = float(kwargs.get("stage0_overextended_pct", dual_30w_sma_gatekeeper_engine.DEFAULT_OVEREXTENDED_PCT))
+    stage0_sector_gates = kwargs.get("stage0_sector_gates")
+    stage0_sector_quadrants = kwargs.get("stage0_sector_quadrants")
+    stage0_active = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF"
+    if stage0_active and stage0_sector_gates is None:
+        try:
+            stage0_sector_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+                require_slope=stage0_require_slope,
+            )
+        except Exception:
+            stage0_sector_gates = {}
+
+    stage0_skipped_0a = 0
+    stage0_skipped_0b = 0
+
     records = []
     intraday_cache = {}
     daily_cache = {}
@@ -1026,22 +1090,25 @@ def fetch_universe_data_v2(
     for t in yf_tickers:
         sym = ticker_to_sym.get(t, t)
 
-        # Slice intraday
-        try:
-            if isinstance(df_intraday.columns, pd.MultiIndex):
-                if t in df_intraday.columns.levels[0]:
-                    sub_intra = df_intraday[t].dropna(how="all")
-                elif "Ticker" in df_intraday.columns.names:
-                    sub_intra = df_intraday.xs(t, axis=1, level="Ticker").dropna(how="all")
-                else:
-                    sub_intra = df_intraday.dropna(how="all")
-                    if isinstance(sub_intra.columns, pd.MultiIndex):
-                        sub_intra.columns = sub_intra.columns.get_level_values(-1)
-            else:
-                sub_intra = df_intraday.dropna(how="all")
-        except Exception:
-            continue
+        # Stage 0A Fast Sector 30W SMA Short-Circuit (before loading intraday/stage 1 bars)
+        if stage0_active and stage0_strict_align and stage0_sector_gates:
+            quick_0a = dual_30w_sma_gatekeeper_engine.check_stage0_stock_gate(
+                symbol=sym,
+                df_daily=None,
+                sector_gates=stage0_sector_gates,
+                primary_regime=stage0_primary_regime,
+                strict_sector_stock_align=True,
+                require_slope=stage0_require_slope,
+                overextended_pct=stage0_overextended_pct,
+                bypass_30w_early_dist=stage0_bypass_early_dist,
+                sector_quadrants=stage0_sector_quadrants,
+            )
+            if quick_0a.get("skip_stage") == "STAGE_0A":
+                stage0_skipped_0a += 1
+                continue
 
+        # Slice intraday
+        sub_intra = _slice_ticker_frame(df_intraday, t, single_ticker_universe=(len(yf_tickers) == 1))
         if sub_intra.empty or len(sub_intra) < 5:
             continue
 
@@ -1059,26 +1126,37 @@ def fetch_universe_data_v2(
         if prev_candles.empty or curr_candles.empty:
             continue
 
+        # Slice 1y daily first so Stage 0B can short-circuit before Volume Profile & Stage 1
+        sub_1y = _slice_ticker_frame(df_1y, t, single_ticker_universe=(len(yf_tickers) == 1))
+
+        close_col = "Close" if "Close" in curr_candles.columns else curr_candles.columns[3]
+        ltp_stage0 = float(curr_candles[close_col].iloc[-1])
+
+        stage0_info = dual_30w_sma_gatekeeper_engine.check_stage0_stock_gate(
+            symbol=sym,
+            df_daily=sub_1y,
+            sector_gates=stage0_sector_gates,
+            primary_regime=stage0_primary_regime,
+            strict_sector_stock_align=stage0_strict_align,
+            require_slope=stage0_require_slope,
+            overextended_pct=stage0_overextended_pct,
+            bypass_30w_early_dist=stage0_bypass_early_dist,
+            live_ltp=ltp_stage0,
+            sector_quadrants=stage0_sector_quadrants,
+        )
+        if stage0_active and not stage0_info["passed"]:
+            if stage0_info["skip_stage"] == "STAGE_0A":
+                stage0_skipped_0a += 1
+            else:
+                stage0_skipped_0b += 1
+            continue
+
         # Volume Profile for Previous Day
         vp = calculate_volume_profile(prev_candles)
         if np.isnan(vp["PD_VAH"]) or np.isnan(vp["PD_VAL"]):
             continue
 
-        # Slice 1y daily
-        sub_1y = pd.DataFrame()
         try:
-            if isinstance(df_1y.columns, pd.MultiIndex):
-                if t in df_1y.columns.levels[0]:
-                    sub_1y = df_1y[t].dropna(how="all")
-                elif "Ticker" in df_1y.columns.names:
-                    sub_1y = df_1y.xs(t, axis=1, level="Ticker").dropna(how="all")
-                else:
-                    sub_1y = df_1y.dropna(how="all")
-                    if isinstance(sub_1y.columns, pd.MultiIndex):
-                        sub_1y.columns = sub_1y.columns.get_level_values(-1)
-            else:
-                sub_1y = df_1y.dropna(how="all")
-
             h52 = float(sub_1y["High"].max()) if not sub_1y.empty else np.nan
             l52 = float(sub_1y["Low"].min()) if not sub_1y.empty else np.nan
         except Exception:
@@ -1590,12 +1668,26 @@ def fetch_universe_data_v2(
             "Stage3_Vol_Ratio": stage3["stage3_vol_ratio"],
             "Stage3_EMA50_Slope%": stage3["stage3_ema50_slope_pct"],
             "Stage3_Day_Drop%": stage3["stage3_day_drop_pct"],
+            # Stage 0: Dual 30-Week SMA Primary Gatekeeper
+            "Aligned_Regime": stage0_info["aligned_regime"],
+            "Stock_30W_SMA": stage0_info["stock_30w_sma"],
+            "Stock_30W_Dist%": stage0_info["stock_30w_dist_pct"],
+            "Stock_30W_Slope": stage0_info["slope"],
+            "Is_Extended": stage0_info["is_extended"],
+            "Extended_Flag": stage0_info["extended_flag"],
+            "Sector_30W_Regime": stage0_info["sector_30w_regime"],
+            "Sector_30W_Dist%": stage0_info["sector_30w_dist_pct"],
+            "Stage0_Matrix_Verdict": stage0_info["stage0_verdict"],
+            "Stage0_Early_Dist_Override": stage0_info["early_dist_override"],
         })
 
     if not records:
         return pd.DataFrame(), {
             "live_date": live_date_str,
             "total_scanned": 0,
+            "stage0_active": stage0_active,
+            "stage0_skipped_0a": stage0_skipped_0a,
+            "stage0_skipped_0b": stage0_skipped_0b,
             "intraday_cache": intraday_cache,
             "daily_cache": daily_cache
         }
@@ -1604,6 +1696,9 @@ def fetch_universe_data_v2(
     meta = {
         "live_date": live_date_str,
         "total_scanned": len(df_out),
+        "stage0_active": stage0_active,
+        "stage0_skipped_0a": stage0_skipped_0a,
+        "stage0_skipped_0b": stage0_skipped_0b,
         "intraday_cache": intraday_cache,
         "daily_cache": daily_cache
     }

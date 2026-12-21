@@ -23,9 +23,11 @@ import streamlit as st
 
 import index_tracker_engine
 import sector_rotation_engine
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(index_tracker_engine)
 importlib.reload(sector_rotation_engine)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from index_tracker_engine import (
     INDEX_UNIVERSE_CONFIG,
@@ -167,7 +169,7 @@ def get_chart_ohlc_cached(idx_key: str, tf_choice: str) -> pd.DataFrame:
 def get_quadrant_rotation_cached():
     return run_sector_rotation_pipeline(
         cfg=RotationConfig(),
-        period="6mo",
+        period="1y",
         include_extended_sectors=True,
         use_parquet_cache=True,
     )
@@ -345,7 +347,8 @@ def _render_quadrant_rotation_tab():
 
     rot_cols = [
         c for c in [
-            "Momentum_Rank", "Sector_Name", "Quadrant", "Institutional_Phase",
+            "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
+            "Quadrant", "Stage0_Matrix_Verdict", "Institutional_Phase",
             "RS_Ratio", "RS_Momentum", "Rank_Delta", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
         ] if c in rot_summary_df.columns
     ]
@@ -389,6 +392,13 @@ with tab1:
         disp_perf["50 EMA"] = df_filtered["EMA_50"].map(_fmt_num)
         disp_perf["100 EMA"] = df_filtered["EMA_100"].map(_fmt_num)
         disp_perf["200 EMA"] = df_filtered["EMA_200"].map(_fmt_num)
+        disp_perf = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_perf,
+            source_df=df_filtered,
+            currency="",
+            index_mode=True,
+            preformatted=True,
+        )
 
         st.dataframe(
             disp_perf,
@@ -456,6 +466,13 @@ with tab2:
         disp_piv["Fib 0.618"] = df_filtered["Fib_0618"].map(_fmt_num)
         disp_piv["Fib Ext 1.272"] = df_filtered["Fib_Ext_1272"].map(_fmt_num)
         disp_piv["Fib Ext 1.618"] = df_filtered["Fib_Ext_1618"].map(_fmt_num)
+        disp_piv = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_piv,
+            source_df=df_filtered,
+            currency="",
+            index_mode=True,
+            preformatted=True,
+        )
 
         st.dataframe(
             disp_piv,

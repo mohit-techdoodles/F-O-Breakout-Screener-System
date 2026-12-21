@@ -116,7 +116,7 @@ def backtest_monday_1h_red_followthrough(
     try:
         dow = df_1h.index.day_of_week
     except AttributeError:
-        dow = df_1h.index.dayofweek
+        dow = df_1h.index.day_of_week
 
     # Monday 09:15-10:15 bar isolation
     is_monday = (dow == 0)
@@ -136,7 +136,7 @@ def backtest_monday_1h_red_followthrough(
     try:
         dow_naive = mon_dates_naive.day_of_week
     except AttributeError:
-        dow_naive = mon_dates_naive.dayofweek
+        dow_naive = mon_dates_naive.day_of_week
 
     mon_1h["week_end"] = (mon_dates_naive.normalize() + pd.to_timedelta(4 - dow_naive, unit="D"))
     mon_1h["monday_date"] = mon_1h.index.strftime("%Y-%m-%d")
@@ -308,8 +308,16 @@ def run_universe_backtest(
             df_1h = h_cache.get(sym)
             if df_1h is None or not isinstance(df_1h, pd.DataFrame) or len(df_1h) < 120:
                 yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
-                df_1h = yf.download(yf_sym, period="730d", interval="60m", auto_adjust=True, progress=False)
-                if h_cache is not None:
+                df_1h = pd.DataFrame()
+                for p_win in ("730d", "700d", "365d"):
+                    try:
+                        cand_h = yf.download(yf_sym, period=p_win, interval="60m", auto_adjust=True, progress=False)
+                        if cand_h is not None and not cand_h.empty:
+                            df_1h = cand_h
+                            break
+                    except Exception:
+                        continue
+                if h_cache is not None and not df_1h.empty:
                     h_cache[sym] = df_1h
 
             if df_d.empty or df_1h.empty:

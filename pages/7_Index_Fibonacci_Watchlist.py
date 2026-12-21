@@ -16,9 +16,11 @@ import streamlit as st
 
 import index_fib_watchlist_engine
 import swing_optimization_filters
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(index_fib_watchlist_engine)
 importlib.reload(swing_optimization_filters)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from index_fib_watchlist_engine import (
     get_index_fib_keys,
@@ -222,6 +224,7 @@ bench_map = {
     "Bank Nifty (^NSEBANK)": "BANKNIFTY"
 }
 bench_key = bench_map[benchmark_choice]
+stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="p7_stage0")
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -245,7 +248,13 @@ def get_index_2y_hist_cached(keys_tuple: tuple):
 
 
 @st.cache_data(ttl=180, show_spinner=False)
-def get_evaluated_indices_cached(keys_tuple: tuple, tf: str, b_key: str):
+def get_evaluated_indices_cached(
+    keys_tuple: tuple,
+    tf: str,
+    b_key: str,
+    s0_regime: str = "Both",
+    s0_slope: bool = False,
+):
     intra_map, daily_map = get_index_live_cached(keys_tuple, tf)
     bench_1y = get_benchmark_1y_cached(b_key)
     return evaluate_index_universe_v2(
@@ -255,6 +264,8 @@ def get_evaluated_indices_cached(keys_tuple: tuple, tf: str, b_key: str):
         daily_map=daily_map,
         df_benchmark=bench_1y,
         benchmark_name=b_key,
+        stage0_primary_regime=s0_regime,
+        stage0_require_slope=s0_slope,
     )
 
 
@@ -272,7 +283,14 @@ def get_top3_2y_hist_cached(syms_tuple: tuple):
 
 
 @st.cache_data(ttl=180, show_spinner=False)
-def get_sector_top3_enriched_cached(tf: str, b_key: str) -> pd.DataFrame:
+def get_sector_top3_enriched_cached(
+    tf: str,
+    b_key: str,
+    s0_regime: str = "Both",
+    s0_strict: bool = True,
+    s0_slope: bool = False,
+    s0_bypass: bool = False,
+) -> pd.DataFrame:
     top3_base = get_sector_top3_rankings_cached()
     if top3_base.empty:
         return pd.DataFrame()
@@ -287,6 +305,10 @@ def get_sector_top3_enriched_cached(tf: str, b_key: str) -> pd.DataFrame:
         df_benchmark=bench_3y,
         hist_2y_cache=hist_2y,
         precomputed_maps=p_maps,
+        stage0_primary_regime=s0_regime,
+        stage0_strict_align=s0_strict,
+        stage0_require_slope=s0_slope,
+        stage0_bypass_early_dist=s0_bypass,
     )
 
 
@@ -303,12 +325,30 @@ with c_ref2:
         st.cache_data.clear()
 
 
-with st.spinner(f"Loading market data for {len(selected_index_keys)} NSE Equity Indices across all 13 categories..."):
-    raw_df, base_meta = get_evaluated_indices_cached(tuple(selected_index_keys), timeframe, bench_key)
+with st.spinner(f"Loading market data for {len(selected_index_keys)} NSE Equity Indices across all 13 categories (Stage 0 30W Gate)..."):
+    raw_df, base_meta = get_evaluated_indices_cached(
+        tuple(selected_index_keys),
+        timeframe,
+        bench_key,
+        s0_regime=stage0_cfg["primary_regime"],
+        s0_slope=stage0_cfg["require_slope"],
+    )
 
 if raw_df.empty:
-    st.warning("⚠️ No NSE Index data was returned. Please verify internet connectivity and retry.")
+    if base_meta.get("stage0_active") and base_meta.get("stage0_skipped", 0) > 0:
+        st.info(
+            f"🛡️ Stage 0 Index 30-Week SMA Gatekeeper ({stage0_cfg['primary_regime']}) filtered out all "
+            f"{base_meta.get('stage0_skipped', 0)} indices. Switch Primary Regime in the sidebar to see other regimes."
+        )
+    else:
+        st.warning("⚠️ No NSE Index data was returned. Please verify internet connectivity and retry.")
     st.stop()
+
+if base_meta.get("stage0_active"):
+    st.caption(
+        f"🛡️ Stage 0 Index 30-Week SMA Gatekeeper ({stage0_cfg['primary_regime']}): "
+        f"**{len(raw_df)}** passed | **{base_meta.get('stage0_skipped', 0)}** skipped before Stage 1 Fibonacci scans."
+    )
 
 
 # =====================================================================
@@ -785,6 +825,13 @@ def _render_tab1_index_categories():
                 avail_cols = [col for col in c_info["display_cols"] if col in df_cat.columns]
                 view_sub_df = df_cat[avail_cols].copy()
                 fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
+                view_sub_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    view_sub_df,
+                    source_df=df_cat,
+                    currency="",
+                    index_mode=True,
+                    fmt_dict=fmt,
+                )
                 h_cat = min(420, max(240, 55 + len(view_sub_df) * 36))
                 st.dataframe(
                     view_sub_df.style.format(fmt, na_rep="N/A"),
@@ -818,6 +865,9 @@ def _render_tab1_index_categories():
                     "Index_Role": row.get("Index_Role", ""),
                     "LTP": row.get("LTP", np.nan),
                     "Chg%": row.get("Chg%", np.nan),
+                    "Aligned_Regime": row.get("Aligned_Regime", "N/A"),
+                    "Index_30W_SMA": row.get("Index_30W_SMA", np.nan),
+                    "Index_30W_Dist%": row.get("Index_30W_Dist%", np.nan),
                     "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
                     "Target 2 Hit Rate %": row.get("Target 2 Hit Rate %", ""),
                     "Avg R:R (T1 & T2)": row.get("Avg R:R (T1 & T2)", ""),
@@ -851,8 +901,15 @@ def _render_tab2_sector_top3():
         "**Free-Float Market Cap (`floatShares × LTP`)**, paired with live **Fibonacci Status** & **730d Target 1 / Target 2 (₹)**."
     )
 
-    with st.spinner("⏳ Computing Sector Top 3 Free-Float Heavyweights, Fibonacci Status & 730d Targets..."):
-        df_top3 = get_sector_top3_enriched_cached(timeframe, bench_key)
+    with st.spinner("⏳ Computing Sector Top 3 Free-Float Heavyweights, Stage 0 30W Gate & 730d Targets..."):
+        df_top3 = get_sector_top3_enriched_cached(
+            timeframe,
+            bench_key,
+            s0_regime=stage0_cfg["primary_regime"],
+            s0_strict=stage0_cfg["strict_align"],
+            s0_slope=stage0_cfg["require_slope"],
+            s0_bypass=stage0_cfg["bypass_early_dist"],
+        )
 
     if df_top3.empty:
         st.warning("Unable to compute Sector Top 3 Heavyweights right now. Please click Refresh Data.")
@@ -924,6 +981,17 @@ def _render_tab2_sector_top3():
         "Target 1 (₹)": "₹{:,.2f}",
         "Target 2 (₹)": "₹{:,.2f}",
     }
+    disp_top3 = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+        disp_top3,
+        source_df=view_df,
+        currency="₹",
+        fmt_dict=fmt_top3,
+        col_labels={
+            "Aligned_Regime": "30W Regime",
+            "Stock_30W_SMA": "30W SMA (₹)",
+            "Stock_30W_Dist%": "30W Dist %",
+        },
+    )
 
     h_tbl = min(720, max(280, 60 + len(disp_top3) * 35))
     st.dataframe(

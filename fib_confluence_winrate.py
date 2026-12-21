@@ -106,11 +106,17 @@ def fetch_2y_data_for_symbols(
 
     def _download_one(sym: str) -> Tuple[str, pd.DataFrame, pd.DataFrame]:
         yf_sym = get_yf_symbol(sym)
-        try:
-            df_1h = yf.download(yf_sym, period="730d", interval="60m", auto_adjust=True, progress=False)
-            df_1h = standardize_columns(df_1h)
-        except Exception:
-            df_1h = pd.DataFrame()
+        df_1h = pd.DataFrame()
+        for p_win in ("730d", "700d", "365d"):
+            try:
+                cand_1h = standardize_columns(
+                    yf.download(yf_sym, period=p_win, interval="60m", auto_adjust=True, progress=False)
+                )
+                if cand_1h is not None and not cand_1h.empty:
+                    df_1h = cand_1h
+                    break
+            except Exception:
+                continue
         try:
             df_d = yf.download(yf_sym, period="3y", interval="1d", auto_adjust=True, progress=False)
             df_d = standardize_columns(df_d)

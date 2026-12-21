@@ -204,7 +204,7 @@ def scan_monday_s1_from_data(
     try:
         dow = df_1h.index.day_of_week
     except AttributeError:
-        dow = df_1h.index.dayofweek
+        dow = df_1h.index.day_of_week
     mondays_1h = df_1h[(dow == 0) & (df_1h.index.hour == 9)]
     strict_date = cfg.get("STRICT_MONDAY_DATE")
     if strict_date is not None and not mondays_1h.empty:

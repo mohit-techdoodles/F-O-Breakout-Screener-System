@@ -41,7 +41,11 @@ def standardize_columns(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     out = df.copy()
     if isinstance(out.columns, pd.MultiIndex):
-        out.columns = out.columns.get_level_values(-1)
+        ohlcv_keys = {"open", "high", "low", "close", "volume", "date", "datetime", "timestamp"}
+        out.columns = [
+            next((str(lvl).lower().strip() for lvl in c if str(lvl).lower().strip() in ohlcv_keys), str(c[-1]))
+            for c in out.columns
+        ]
     col_map = {}
     for c in out.columns:
         c_lower = str(c).lower().strip()
@@ -50,6 +54,7 @@ def standardize_columns(df: pd.DataFrame) -> pd.DataFrame:
         elif c_lower in ("date", "datetime", "timestamp"):
             col_map[c] = "date"
     out = out.rename(columns=col_map)
+    out = out.loc[:, ~out.columns.duplicated()].copy()
     if "date" not in out.columns and isinstance(out.index, pd.DatetimeIndex):
         out = out.reset_index().rename(columns={"index": "date"})
     return out

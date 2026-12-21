@@ -201,7 +201,7 @@ def scan_monday_r1_from_data(
     try:
         dow = df_1h.index.day_of_week
     except AttributeError:
-        dow = df_1h.index.dayofweek
+        dow = df_1h.index.day_of_week
     mondays_1h = df_1h[(dow == 0) & (df_1h.index.hour == 9)]
     strict_date = cfg.get("STRICT_MONDAY_DATE")
     if strict_date is not None and not mondays_1h.empty:
@@ -401,7 +401,7 @@ def scan_monday_daily_open_r1_s1_from_data(
     d_clean = d_clean.sort_index()
 
     # Locate candidate Monday Daily bar
-    d_dow = d_clean.index.dayofweek
+    d_dow = d_clean.index.day_of_week
     mon_daily = d_clean[d_dow == 0]
     if strict_monday_date is not None and not mon_daily.empty:
         mon_daily = mon_daily[mon_daily.index.date == strict_monday_date]
@@ -416,7 +416,7 @@ def scan_monday_daily_open_r1_s1_from_data(
             else:
                 h_clean.index = h_clean.index.tz_convert(tz_target)
             h_clean = h_clean.sort_index()
-            mon_1h = h_clean[(h_clean.index.dayofweek == 0) & (h_clean.index.hour == 9)]
+            mon_1h = h_clean[(h_clean.index.day_of_week == 0) & (h_clean.index.hour == 9)]
             if strict_monday_date is not None and not mon_1h.empty:
                 mon_1h = mon_1h[mon_1h.index.date == strict_monday_date]
 

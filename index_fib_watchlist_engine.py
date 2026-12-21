@@ -27,6 +27,7 @@ import fibonacci_screener_v2
 import swing_optimization_filters
 import fib_confluence_winrate
 import volume_profile
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(index_tracker_engine)
 importlib.reload(sector_rotation_engine)
@@ -35,6 +36,7 @@ importlib.reload(fibonacci_screener_v2)
 importlib.reload(swing_optimization_filters)
 importlib.reload(fib_confluence_winrate)
 importlib.reload(volume_profile)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from index_tracker_engine import INDEX_UNIVERSE_CONFIG, _slice_ticker_ohlc
 from sector_rotation_engine import (
@@ -315,6 +317,8 @@ def evaluate_index_universe_v2(
     daily_map: Optional[Dict[str, pd.DataFrame]] = None,
     df_benchmark: Optional[pd.DataFrame] = None,
     benchmark_name: str = "NIFTY_TOTAL_MARKET",
+    stage0_primary_regime: str = "Both",
+    stage0_require_slope: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Runs the complete 13-category Fibonacci, Confluence & Swing Optimization pipeline
@@ -341,6 +345,8 @@ def evaluate_index_universe_v2(
 
     records: List[Dict[str, Any]] = []
     live_date_str = "N/A"
+    stage0_active = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF"
+    stage0_skipped = 0
 
     for idx_key in clean_keys:
         meta_cfg = INDEX_FIB_UNIVERSE[idx_key]
@@ -372,6 +378,17 @@ def evaluate_index_universe_v2(
         day_low = round(float(curr_candles["Low"].min()), 2)
         prev_close = round(float(prev_candles["Close"].iloc[-1]), 2)
         chg_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+        # Stage 0: Index 30-Week SMA Primary Gatekeeper (short-circuits before Stage 1 computations)
+        idx_30w = dual_30w_sma_gatekeeper_engine.evaluate_index_30w_row(
+            df_daily=sub_1y,
+            live_ltp=ltp,
+            primary_regime=stage0_primary_regime,
+            require_slope=stage0_require_slope,
+        )
+        if stage0_active and not idx_30w["passed"]:
+            stage0_skipped += 1
+            continue
 
         day_vol = float(curr_candles["Volume"].sum()) if "Volume" in curr_candles.columns else 0.0
         if day_vol <= 0 and sub_1y is not None and not sub_1y.empty and "Volume" in sub_1y.columns:
@@ -453,6 +470,11 @@ def evaluate_index_universe_v2(
             "Is_Sector": bool(meta_cfg["is_sector"]),
             "LTP": ltp,
             "Chg%": round(chg_pct, 2),
+            "Aligned_Regime": idx_30w["aligned_regime"],
+            "Index_30W_SMA": idx_30w["index_30w_sma"],
+            "Index_30W_Dist%": idx_30w["index_30w_dist_pct"],
+            "Index_30W_Slope": idx_30w["slope"],
+            "Extended_Flag": idx_30w["extended_flag"],
             "Spot_Close": ltp,
             "Spot_Range_Pos": spot_range_pos,
             "Day_High": day_high,
@@ -527,9 +549,19 @@ def evaluate_index_universe_v2(
         })
 
     if not records:
-        return pd.DataFrame(), {"live_date": live_date_str, "total_scanned": 0}
+        return pd.DataFrame(), {
+            "live_date": live_date_str,
+            "total_scanned": 0,
+            "stage0_active": stage0_active,
+            "stage0_skipped": stage0_skipped,
+        }
 
-    return pd.DataFrame(records), {"live_date": live_date_str, "total_scanned": len(records)}
+    return pd.DataFrame(records), {
+        "live_date": live_date_str,
+        "total_scanned": len(records),
+        "stage0_active": stage0_active,
+        "stage0_skipped": stage0_skipped,
+    }
 
 
 # =====================================================================
@@ -795,6 +827,10 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
     raw_v2_df: Optional[pd.DataFrame] = None,
     hist_2y_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]] = None,
     precomputed_maps: Optional[Dict[str, Any]] = None,
+    stage0_primary_regime: str = "Off",
+    stage0_strict_align: bool = True,
+    stage0_require_slope: bool = False,
+    stage0_bypass_early_dist: bool = False,
 ) -> pd.DataFrame:
     """
     Enriches the Sector Top 3 Heavyweights table with live `LTP`, `Chg %`,
@@ -832,6 +868,11 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
         for _, r in raw_v2_df.iterrows():
             v2_lookup[str(r["Symbol"]).strip().upper()] = r
 
+    sector_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=stage0_require_slope,
+    ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF" else {}
+    s0_active_t3 = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF"
+
     # Compute per-unique-stock metrics once so overlapping heavyweights reuse cached stats
     stock_metrics: Dict[str, Dict[str, Any]] = {}
     for sym in unique_syms:
@@ -861,9 +902,25 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
             _cached_maps=p_maps.get(sym),
         )
 
+        s0_gate = dual_30w_sma_gatekeeper_engine.check_stage0_stock_gate(
+            symbol=sym,
+            df_daily=df_d,
+            sector_gates=sector_gates,
+            primary_regime=stage0_primary_regime if s0_active_t3 else "Both",
+            strict_sector_stock_align=stage0_strict_align,
+            require_slope=stage0_require_slope,
+            bypass_30w_early_dist=stage0_bypass_early_dist,
+            live_ltp=ltp_val,
+        )
+
         stock_metrics[sym] = {
             "LTP": ltp_val,
             "Chg%": chg_val,
+            "Stage0_Passed": bool(s0_gate["passed"]) if s0_active_t3 else True,
+            "Aligned_Regime": s0_gate["aligned_regime"],
+            "Stock_30W_SMA": s0_gate["stock_30w_sma"],
+            "Stock_30W_Dist%": s0_gate["stock_30w_dist_pct"],
+            "Extended_Flag": s0_gate["extended_flag"],
             "Fib_Status": fib_status,
             "Primary_Setup": cat_tag,
             "Target 1 Hit Rate %": f"{wr_stats['t1_win_rate_pct']:.1f}%",
@@ -876,10 +933,14 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
 
     out = top3_df.copy()
     for col_name in [
-        "LTP", "Chg%", "Fib_Status", "Primary_Setup",
+        "LTP", "Chg%", "Stage0_Passed", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "Fib_Status", "Primary_Setup",
         "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)",
         "Historical Setups", "Target 1 (₹)", "Target 2 (₹)"
     ]:
         out[col_name] = [stock_metrics[str(s).strip().upper()][col_name] for s in out["Symbol"]]
+
+    if s0_active_t3 and "Stage0_Passed" in out.columns:
+        out = out[out["Stage0_Passed"] == True].reset_index(drop=True)
 
     return out

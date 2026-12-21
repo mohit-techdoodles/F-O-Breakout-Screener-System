@@ -1,0 +1,339 @@
+"""Unit tests for Stage 0 Dual 30-Week SMA Primary Gatekeeper & anti-lookahead rules."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Optional
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+import dual_30w_sma_gatekeeper_engine as d30w
+import screener_v2_engine as sv2
+import stage3_52w_high_50ema_short_engine as s3
+
+
+def _make_weekly_daily_frame(
+    num_days: int = 260,
+    start_px: float = 100.0,
+    end_px: float = 160.0,
+    spike_last: Optional[float] = None,
+) -> pd.DataFrame:
+    dates = pd.bdate_range("2025-11-01", periods=num_days)
+    closes = np.linspace(start_px, end_px, num_days)
+    if spike_last is not None:
+        closes[-1] = spike_last
+    return pd.DataFrame(
+        {
+            "Open": closes * 0.995,
+            "High": closes * 1.01,
+            "Low": closes * 0.99,
+            "Close": closes,
+            "Volume": np.full(num_days, 2000.0),
+        },
+        index=dates,
+    )
+
+
+def _make_intraday_frame(ref_date: pd.Timestamp, ltp: float) -> pd.DataFrame:
+    prev_day = ref_date - pd.tseries.offsets.BDay(1)
+    rows = []
+    for d, px in ((prev_day, ltp * 0.98), (ref_date, ltp)):
+        for idx_bar in range(6):
+            ts = d + pd.Timedelta(hours=9, minutes=15 + idx_bar * 15)
+            rows.append({
+                "Datetime": ts,
+                "Open": px * 0.998,
+                "High": px * 1.005,
+                "Low": px * 0.995,
+                "Close": px,
+                "Volume": 10000.0,
+            })
+    return pd.DataFrame(rows).set_index("Datetime")
+
+
+class Dual30WSmaGatekeeperTests(unittest.TestCase):
+    def test_true_friday_resampling_and_slope_and_extended_flag(self):
+        # 240 business days (~48 weeks) trending up strongly so latest close > +20% above 30W SMA
+        df_bull = _make_weekly_daily_frame(num_days=240, start_px=100.0, end_px=250.0)
+        res = d30w.evaluate_30w_ma_gatekeeper(df_bull, ma_weeks=30, require_slope=True, overextended_pct=20.0)
+        self.assertEqual(res["regime"], "BULL")
+        self.assertEqual(res["aligned_regime"], "Stage 2")
+        self.assertEqual(res["slope"], "RISING")
+        self.assertGreater(res["stock_30w_dist_pct"], 20.0)
+        self.assertTrue(res["is_extended"])
+        self.assertEqual(res["extended_flag"], "⚠️ EXTENDED")
+
+        # Rising close above falling 30W SMA -> slope guard classifies NEUTRAL
+        dates = pd.bdate_range("2025-11-01", periods=240)
+        # Drop from 200 to 100 then bounce slightly above declining 30W average
+        closes = np.concatenate([np.linspace(220.0, 110.0, 225), np.linspace(112.0, 145.0, 15)])
+        df_flat = pd.DataFrame({"Close": closes}, index=dates)
+        res_no_slope = d30w.evaluate_30w_ma_gatekeeper(df_flat, require_slope=False)
+        res_with_slope = d30w.evaluate_30w_ma_gatekeeper(df_flat, require_slope=True)
+        self.assertEqual(res_no_slope["regime"], "BULL")
+        self.assertEqual(res_with_slope["slope"], "FALLING")
+        self.assertEqual(res_with_slope["regime"], "NEUTRAL")
+
+    def test_zero_lookahead_backtest_weekly_shift(self):
+        # Build Mon-Fri sequence across 35 weeks where final week's Friday surges so unshifted SMA jumps,
+        # while Monday-Thursday of that week MUST only see the prior Friday's shifted SMA!
+        dates = pd.bdate_range("2026-01-05", periods=185)  # starts on Monday
+        closes = np.full(185, 100.0)
+        closes[-1] = 300.0  # Huge spike on final bar
+        df = pd.DataFrame({"Close": closes}, index=dates)
+
+        aligned = d30w.compute_30w_regime_series_for_backtest(df, ma_weeks=30)
+        # Last 5 bars before Friday must still see lagged SMA (~100.0), untouched by final Friday's 300 spike!
+        self.assertAlmostEqual(float(aligned["sma_30w_lagged"].iloc[-2]), 100.0, places=2)
+        self.assertAlmostEqual(float(aligned["sma_30w_lagged"].iloc[-1]), 100.0, places=2)
+
+    def test_sector_gates_rotation_matrix_and_parquet_cache(self):
+        dates = pd.bdate_range("2025-11-01", periods=240)
+        sector_closes = pd.DataFrame(
+            {
+                "NIFTY_IT": np.linspace(1000.0, 1400.0, 240),     # BULL, RISING
+                "NIFTY_METAL": np.linspace(1400.0, 900.0, 240),   # BEAR, FALLING
+            },
+            index=dates,
+        )
+        gates = d30w.evaluate_sector_30w_gates(sector_closes, ma_weeks=30, require_slope=True)
+        self.assertEqual(gates["NIFTY_IT"]["regime"], "BULL")
+        self.assertEqual(gates["NIFTY_IT"]["slope"], "RISING")
+        self.assertTrue(gates["NIFTY_IT"]["status_label"].startswith("Above ("))
+        self.assertEqual(gates["NIFTY_METAL"]["regime"], "BEAR")
+        self.assertTrue(gates["NIFTY_METAL"]["status_label"].startswith("Below ("))
+
+        # Matrix verdicts
+        m1 = d30w.classify_sector_30w_rotation_matrix("BULL", "Leading")
+        self.assertEqual(m1["macro_verdict"], "True Stage 2 Uptrend")
+        m2 = d30w.classify_sector_30w_rotation_matrix("BULL", "Weakening", bypass_30w_early_dist=False)
+        self.assertEqual(m2["macro_verdict"], "Pullback / Early Top")
+        self.assertFalse(m2["early_dist_short_allowed"])
+        m2_ov = d30w.classify_sector_30w_rotation_matrix("BULL", "Weakening", bypass_30w_early_dist=True)
+        self.assertTrue(m2_ov["early_dist_short_allowed"])
+        m3 = d30w.classify_sector_30w_rotation_matrix("BEAR", "Lagging")
+        self.assertEqual(m3["macro_verdict"], "True Stage 4 Downtrend")
+        m4 = d30w.classify_sector_30w_rotation_matrix("BEAR", "Improving")
+        self.assertEqual(m4["macro_verdict"], "Bear-Market Rally")
+
+        # Parquet roundtrip cache
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pq_path = Path(tmpdir) / "sector_gates_daily.parquet"
+            d30w.save_sector_gates_parquet(gates, benchmark_ticker="^CRSLDX", require_slope=True, cache_path=pq_path)
+            loaded = d30w.load_sector_gates_parquet(benchmark_ticker="^CRSLDX", require_slope=True, cache_path=pq_path)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["NIFTY_IT"]["regime"], "BULL")
+            self.assertEqual(loaded["NIFTY_METAL"]["regime"], "BEAR")
+            # Mismatched slope param invalidates cache cleanly
+            self.assertIsNone(d30w.load_sector_gates_parquet(benchmark_ticker="^CRSLDX", require_slope=False, cache_path=pq_path))
+
+    def test_stage0_short_circuit_in_screener_v2_and_bypass_early_dist(self):
+        # INFY (NIFTY_IT) in Stage 2 BULL; TCS (NIFTY_IT) counter-trend BEAR; TATASTEEL (NIFTY_METAL) in Stage 4 BEAR
+        dates = pd.bdate_range("2025-11-01", periods=240)
+        d_infy = _make_weekly_daily_frame(240, 100.0, 160.0)
+        d_tcs = _make_weekly_daily_frame(240, 200.0, 110.0)
+        d_tata = _make_weekly_daily_frame(240, 200.0, 110.0)
+        df_1y = pd.concat(
+            {"INFY.NS": d_infy, "TCS.NS": d_tcs, "TATASTEEL.NS": d_tata},
+            axis=1,
+        )
+
+        ref_day = dates[-1]
+        df_intra = pd.concat(
+            {
+                "INFY.NS": _make_intraday_frame(ref_day, 160.0),
+                "TCS.NS": _make_intraday_frame(ref_day, 110.0),
+                "TATASTEEL.NS": _make_intraday_frame(ref_day, 110.0),
+            },
+            axis=1,
+        )
+
+        sector_gates = {
+            "NIFTY_IT": {"regime": "BULL", "sma_30w": 125.0, "dist_pct": 12.0, "slope": "RISING"},
+            "NIFTY_METAL": {"regime": "BEAR", "sma_30w": 165.0, "dist_pct": -14.0, "slope": "FALLING"},
+        }
+
+        # Strict Both mode: INFY passes Stage 2 (BULL/BULL), TATASTEEL passes Stage 4 (BEAR/BEAR), TCS skipped in 0B!
+        out_both, meta_both = sv2.fetch_universe_data_v2(
+            ["INFY", "TCS", "TATASTEEL"],
+            timeframe="15m",
+            df_1y=df_1y,
+            df_intraday=df_intra,
+            df_benchmark=d_infy,
+            stage0_primary_regime="Both",
+            stage0_strict_align=True,
+            stage0_sector_gates=sector_gates,
+        )
+        self.assertEqual(sorted(out_both["Symbol"].tolist()), ["INFY", "TATASTEEL"])
+        self.assertEqual(meta_both["stage0_skipped_0b"], 1)
+        self.assertEqual(
+            out_both.set_index("Symbol").loc["INFY", "Aligned_Regime"],
+            "Stage 2",
+        )
+        self.assertEqual(
+            out_both.set_index("Symbol").loc["TATASTEEL", "Aligned_Regime"],
+            "Stage 4",
+        )
+
+        # Bullish Only mode: TATASTEEL short-circuited in Stage 0A before even slicing intraday!
+        out_bull, meta_bull = sv2.fetch_universe_data_v2(
+            ["INFY", "TCS", "TATASTEEL"],
+            timeframe="15m",
+            df_1y=df_1y,
+            df_intraday=df_intra,
+            df_benchmark=d_infy,
+            stage0_primary_regime="Bullish > 30W SMA",
+            stage0_strict_align=True,
+            stage0_sector_gates=sector_gates,
+        )
+        self.assertEqual(out_bull["Symbol"].tolist(), ["INFY"])
+        self.assertEqual(meta_bull["stage0_skipped_0a"], 1)
+        self.assertEqual(meta_bull["stage0_skipped_0b"], 1)
+
+        # bypass_30w_early_dist=True allows Bearish setup in BULL sector (early distribution)
+        gate_override = d30w.check_stage0_stock_gate(
+            symbol="INFY",
+            df_daily=d_infy,
+            sector_gates=sector_gates,
+            primary_regime="Bearish < 30W SMA",
+            strict_sector_stock_align=True,
+            bypass_30w_early_dist=True,
+        )
+        self.assertTrue(gate_override["passed"])
+        self.assertTrue(gate_override["early_dist_override"])
+
+
+class TestMultiIndexOhlcvNormalization(unittest.TestCase):
+    def test_price_ticker_multiindex_normalization(self):
+        import ema_fib_confluence_scanner as efc
+        import stage3_52w_high_50ema_short_engine as s3
+        import screener_v2_engine as sv2
+
+        idx = pd.date_range("2026-01-01", periods=120, freq="B")
+        cols = pd.MultiIndex.from_tuples(
+            [
+                ("Close", "TITAN.NS"),
+                ("High", "TITAN.NS"),
+                ("Low", "TITAN.NS"),
+                ("Open", "TITAN.NS"),
+                ("Volume", "TITAN.NS"),
+            ],
+            names=["Price", "Ticker"],
+        )
+        data = np.tile([100.0, 102.0, 99.0, 100.5, 500000.0], (len(idx), 1))
+        mi_df = pd.DataFrame(data, index=idx, columns=cols)
+
+        efc_std = efc.standardize_columns(mi_df)
+        for col in ("open", "high", "low", "close", "volume"):
+            self.assertIn(col, efc_std.columns)
+        self.assertFalse(efc_std.columns.duplicated().any())
+
+        s3_std = s3._ensure_ohlcv(mi_df)
+        self.assertEqual(list(s3_std.columns), ["Close", "High", "Low", "Open", "Volume"])
+
+        sliced = sv2._slice_ticker_frame(mi_df, "TITAN.NS", single_ticker_universe=True)
+        self.assertNotIsInstance(sliced.columns, pd.MultiIndex)
+        self.assertEqual(set(sliced.columns), {"Open", "High", "Low", "Close", "Volume"})
+
+
+class TestNearPriceAndPage7Index30W(unittest.TestCase):
+    def test_attach_30w_columns_near_price_and_merge_ref(self):
+        ref_df = pd.DataFrame({
+            "Symbol": ["INFY", "TCS"],
+            "LTP": [1500.0, 3800.0],
+            "Chg%": [1.5, -0.8],
+            "Aligned_Regime": ["Stage 2", "Stage 4"],
+            "Stock_30W_SMA": [1400.0, 4000.0],
+            "Stock_30W_Dist%": [7.14, -5.0],
+        })
+        sec_df = pd.DataFrame({
+            "Symbol": ["INFY", "TCS"],
+            "LTP": [1500.0, 3800.0],
+            "Chg%": [1.5, -0.8],
+            "Trigger": ["R1 Reject", "S1 Bounce"],
+        })
+        merged = d30w.merge_stage0_columns_from_ref(sec_df, ref_df)
+        fmt = {"LTP": "₹{:.2f}", "Chg%": "{:+.2f}%"}
+        placed = d30w.attach_30w_columns_near_price(merged, currency="₹", fmt_dict=fmt)
+        self.assertEqual(
+            list(placed.columns),
+            ["Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Trigger"],
+        )
+        self.assertEqual(fmt["Stock_30W_SMA"], "₹{:.2f}")
+        self.assertEqual(fmt["Stock_30W_Dist%"], "{:+.2f}%")
+
+        disp_prefmt = pd.DataFrame({
+            "Symbol": ["INFY"],
+            "LTP (₹)": ["₹1,500.00"],
+            "Chg %": ["+1.50%"],
+            "Signal": ["MR2"],
+        })
+        pref = d30w.attach_30w_columns_near_price(
+            disp_prefmt, source_df=ref_df.iloc[:1], currency="₹", preformatted=True,
+        )
+        self.assertEqual(
+            list(pref.columns),
+            ["Symbol", "LTP (₹)", "Chg %", "30W Regime", "30W SMA (₹)", "30W Dist %", "Signal"],
+        )
+        self.assertEqual(pref["30W SMA (₹)"].iloc[0], "₹1,400.00")
+
+    def test_index_fib_and_index_tracker_30w_evaluation(self):
+        import index_fib_watchlist_engine as ifw
+        import index_tracker_engine as itk
+
+        dates_d = pd.date_range("2025-10-01", periods=250, freq="B")
+        d_bull = pd.DataFrame({
+            "Open": np.linspace(20000, 24000, 250),
+            "High": np.linspace(20100, 24100, 250),
+            "Low": np.linspace(19900, 23900, 250),
+            "Close": np.linspace(20000, 24000, 250),
+            "Volume": np.full(250, 1_000_000.0),
+        }, index=dates_d)
+        d_bear = pd.DataFrame({
+            "Open": np.linspace(24000, 20000, 250),
+            "High": np.linspace(24100, 20100, 250),
+            "Low": np.linspace(23900, 19900, 250),
+            "Close": np.linspace(24000, 20000, 250),
+            "Volume": np.full(250, 1_000_000.0),
+        }, index=dates_d)
+
+        intra_idx = pd.date_range("2026-09-14 09:15", periods=40, freq="15min")
+        intra_idx = intra_idx.append(pd.date_range("2026-09-15 09:15", periods=20, freq="15min"))
+        i_bull = pd.DataFrame({
+            "Open": np.full(len(intra_idx), 23950.0),
+            "High": np.full(len(intra_idx), 24050.0),
+            "Low": np.full(len(intra_idx), 23900.0),
+            "Close": np.linspace(23950.0, 24020.0, len(intra_idx)),
+            "Volume": np.full(len(intra_idx), 10000.0),
+        }, index=intra_idx)
+        i_bear = pd.DataFrame({
+            "Open": np.full(len(intra_idx), 20050.0),
+            "High": np.full(len(intra_idx), 20100.0),
+            "Low": np.full(len(intra_idx), 19950.0),
+            "Close": np.linspace(20050.0, 19980.0, len(intra_idx)),
+            "Volume": np.full(len(intra_idx), 10000.0),
+        }, index=intra_idx)
+
+        res_bull, meta_bull = ifw.evaluate_index_universe_v2(
+            ["NIFTY_50", "NIFTY_BANK"],
+            timeframe="15m",
+            intra_map={"NIFTY_50": i_bull, "NIFTY_BANK": i_bear},
+            daily_map={"NIFTY_50": d_bull, "NIFTY_BANK": d_bear},
+            df_benchmark=d_bull,
+            stage0_primary_regime="Bullish > 30W SMA",
+        )
+        self.assertEqual(len(res_bull), 1)
+        self.assertEqual(res_bull["Index_Key"].iloc[0], "NIFTY_50")
+        self.assertEqual(res_bull["Aligned_Regime"].iloc[0], "Stage 2")
+        self.assertGreater(res_bull["Index_30W_SMA"].iloc[0], 0)
+        self.assertEqual(meta_bull["stage0_skipped"], 1)
+
+        row_t = itk.evaluate_single_index("NIFTY_50", d_bull)
+        self.assertEqual(row_t["Aligned_Regime"], "Stage 2")
+        self.assertGreater(row_t["Index_30W_SMA"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,6 +35,7 @@ import telegram_bot_watchlist
 import darvas_box_engine
 import master_confluence_dedup
 import stage3_52w_high_50ema_short_engine
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -56,6 +57,7 @@ importlib.reload(telegram_bot_watchlist)
 importlib.reload(darvas_box_engine)
 importlib.reload(master_confluence_dedup)
 importlib.reload(stage3_52w_high_50ema_short_engine)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -473,6 +475,8 @@ range_pos_choice = st.sidebar.selectbox(
     help="Filters stocks closing at the upper extremes of the day's high-low range (Close - Low) / (High - Low) >= 0.70 or 0.75 for both Spot and Futures with NSE tick precision (.70, .75)."
 )
 
+stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="sv2_stage0")
+
 st.sidebar.markdown("---")
 st.sidebar.subheader("6. Top-Down Sector Rotation Gatekeeper")
 
@@ -602,10 +606,26 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True, d_cb=3, d_vm=1.5, d_max_h=8.0):
+def get_v2_data(
+    syms,
+    tf,
+    b_key,
+    min_sq_bars=3,
+    req_kc=True,
+    d_cb=3,
+    d_vm=1.5,
+    d_max_h=8.0,
+    s0_regime="Both",
+    s0_strict=True,
+    s0_slope=False,
+    s0_bypass=False,
+):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
+    s0_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=s0_slope,
+    ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(s0_regime) != "OFF" else {}
     return fetch_universe_data_v2(
         syms,
         timeframe=tf,
@@ -618,6 +638,11 @@ def get_v2_data(syms, tf, b_key, min_sq_bars=3, req_kc=True, d_cb=3, d_vm=1.5, d
         darvas_confirm_bars=d_cb,
         darvas_vol_mult=d_vm,
         darvas_max_box_height_pct=d_max_h,
+        stage0_primary_regime=s0_regime,
+        stage0_strict_align=s0_strict,
+        stage0_require_slope=s0_slope,
+        stage0_bypass_early_dist=s0_bypass,
+        stage0_sector_gates=s0_gates,
     )
 
 @st.cache_data(ttl=43200, show_spinner=False)
@@ -638,16 +663,17 @@ def get_sector_rs_ranking_cached() -> pd.DataFrame:
         return pd.DataFrame()
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_sector_rotation_summary_cached(b_ticker: str) -> Dict[str, Any]:
+def get_sector_rotation_summary_cached(b_ticker: str, req_slope: bool = False) -> Dict[str, Any]:
     try:
         r_cfg = sector_rotation_engine.RotationConfig(benchmark_ticker=b_ticker)
         daily_1y_all = get_daily_1y_data_cached(tuple(fo_stocks.VERIFIED_FO_STOCKS))
         return sector_rotation_engine.run_sector_rotation_pipeline(
             cfg=r_cfg,
             daily_stock_data=daily_1y_all,
-            period="6mo",
+            period="1y",
             include_extended_sectors=True,
             use_parquet_cache=True,
+            require_30w_slope=req_slope,
         )
     except Exception:
         return {"summary_df": pd.DataFrame(), "history_dict": {}}
@@ -886,7 +912,7 @@ def get_monday_open_r1_s1_raw_cached(
                 d_1h.index = d_1h.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
             else:
                 d_1h.index = d_1h.index.tz_convert("Asia/Kolkata")
-            dow = d_1h.index.dayofweek
+            dow = d_1h.index.day_of_week
             mon_bars = d_1h[(dow == 0) & (d_1h.index.hour == 9)]
             if strict_date is not None and not mon_bars.empty:
                 mon_bars = mon_bars[mon_bars.index.date == strict_date]
@@ -1033,7 +1059,7 @@ with c_ref2:
         st.session_state.pop("backtest_hourly_cache", None)
 
 # ----------------- Data Ingestion -----------------
-with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Architecture V2.0)..."):
+with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Architecture V2.0)..."):
     raw_df, base_meta = get_v2_data(
         selected_symbols,
         timeframe,
@@ -1043,6 +1069,10 @@ with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (
         d_cb=darvas_confirm_bars,
         d_vm=darvas_vol_mult,
         d_max_h=darvas_max_box_pct,
+        s0_regime=stage0_cfg["primary_regime"],
+        s0_strict=stage0_cfg["strict_align"],
+        s0_slope=stage0_cfg["require_slope"],
+        s0_bypass=stage0_cfg["bypass_early_dist"],
     )
     if "intraday_cache" in base_meta:
         st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
@@ -1050,8 +1080,24 @@ with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (
         st.session_state["daily_cache_v2"] = base_meta["daily_cache"]
 
 if raw_df.empty:
-    st.warning("⚠️ No data was returned. Please verify network connectivity or market symbols.")
+    if base_meta.get("stage0_active") and (base_meta.get("stage0_skipped_0a", 0) + base_meta.get("stage0_skipped_0b", 0)) > 0:
+        st.warning(
+            f"🛡️ **Stage 0 Dual 30-Week SMA Gatekeeper ({stage0_cfg['primary_regime']}):** "
+            f"Filtered out all **{len(selected_symbols)}** symbols "
+            f"(Stage 0A Sector skips: `{base_meta.get('stage0_skipped_0a', 0)}`, "
+            f"Stage 0B Stock skips: `{base_meta.get('stage0_skipped_0b', 0)}`). "
+            "Switch **Primary Regime (30W SMA)** to `Off (Show All Stocks)` or uncheck Strict Alignment in the sidebar to view unfiltered stocks."
+        )
+    else:
+        st.warning("⚠️ No data was returned. Please verify network connectivity or market symbols.")
     st.stop()
+
+if base_meta.get("stage0_active"):
+    st.info(
+        f"🛡️ **Stage 0 Dual 30-Week SMA Gatekeeper Active ({stage0_cfg['primary_regime']} | Strict Align: {stage0_cfg['strict_align']}):** "
+        f"**{len(raw_df)}** stocks cleared Stage 0 "
+        f"(Short-circuited `{base_meta.get('stage0_skipped_0a', 0)}` by Sector 30W & `{base_meta.get('stage0_skipped_0b', 0)}` by Stock 30W before Stage 1 scans)."
+    )
 
 # Vectorized Filter Execution
 all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
@@ -1075,7 +1121,7 @@ all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
 all_df = ensure_decimal_columns(all_df)
 
 # Top-Down Sector Rotation Annotation & Optional Gatekeeper (Spec Section 6)
-rot_pipeline_res = get_sector_rotation_summary_cached(rot_bench_ticker)
+rot_pipeline_res = get_sector_rotation_summary_cached(rot_bench_ticker, req_slope=stage0_cfg["require_slope"])
 rot_summary_df = rot_pipeline_res.get("summary_df", pd.DataFrame())
 if not rot_summary_df.empty:
     pre_gate_cnt = len(all_df)
@@ -1251,7 +1297,8 @@ st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)
 st.caption("0–100 Weighted Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10), capped to Top 5 setups >= 65.")
 if not top5_master_df.empty:
     lb_cols = [
-        "Symbol", "LTP", "Chg%", "Master_Confluence_Score", "Master_Direction",
+        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "Master_Confluence_Score", "Master_Direction",
         "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
         "Darvas_Trap_SL_D", "Darvas_Trap_Target_D", "Master_Score_Breakdown",
         "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
@@ -1282,7 +1329,8 @@ with tab1:
     st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
 
     mtf_cols = [
-        "Symbol", "LTP", "Chg%", "Parent_Sector", "Sector_Quadrant", "Sector_Breadth%",
+        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "Parent_Sector", "Sector_30W_Regime", "Stage0_Matrix_Verdict", "Sector_Quadrant", "Sector_Breadth%",
         "PDH", "PDL", "IB_Close", "IB_High", "IB_Low",
         "VWAP", "Dist_VWAP%", "MTF_VWAP_Status", "Opt_A_Status", "Opt_B_Status", "Opt_C_Status",
         "MTF_Signal", "Sector_Gate_Status"
@@ -1346,15 +1394,19 @@ with tab2:
         ]
         available_deriv = [c for c in deriv_cols if c in all_df.columns]
         deriv_df = all_df[available_deriv].copy() if not all_df.empty else pd.DataFrame(columns=available_deriv)
+        deriv_fmt = {
+            "LTP": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            "OI_Change%": "{:+.2f}%",
+            "OI_2D_Change%": "{:+.2f}%",
+            "PCR": "{:.2f}"
+        }
+        deriv_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            deriv_df, source_df=all_df, currency="₹", fmt_dict=deriv_fmt,
+        )
 
         st.dataframe(
-            deriv_df.style.format({
-                "LTP": "₹{:.2f}",
-                "Chg%": "{:+.2f}%",
-                "OI_Change%": "{:+.2f}%",
-                "OI_2D_Change%": "{:+.2f}%",
-                "PCR": "{:.2f}"
-            }),
+            deriv_df.style.format(deriv_fmt, na_rep="N/A"),
             width="stretch",
             height=450
         )
@@ -1422,21 +1474,25 @@ with tab2:
         ]
         available_pricing = [c for c in pricing_cols if c in pricing_filtered.columns]
         pricing_df = pricing_filtered[available_pricing].copy() if not pricing_filtered.empty else pd.DataFrame(columns=available_pricing)
+        pricing_fmt = {
+            "Spot_Close": "₹{:.2f}",
+            "Fut_Close": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            "Spot_High": "₹{:.2f}",
+            "Spot_Low": "₹{:.2f}",
+            "Fut_High": "₹{:.2f}",
+            "Fut_Low": "₹{:.2f}",
+            "Intra_Range_Pos": "{:.2f}",
+            "Close_vs_1H_Range_Pos": "{:.2f}",
+            "Fut_Basis": "₹{:+.2f}",
+            "Fut_Basis%": "{:+.2f}%"
+        }
+        pricing_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            pricing_df, source_df=pricing_filtered, currency="₹", fmt_dict=pricing_fmt,
+        )
 
         st.dataframe(
-            pricing_df.style.format({
-                "Spot_Close": "₹{:.2f}",
-                "Fut_Close": "₹{:.2f}",
-                "Chg%": "{:+.2f}%",
-                "Spot_High": "₹{:.2f}",
-                "Spot_Low": "₹{:.2f}",
-                "Fut_High": "₹{:.2f}",
-                "Fut_Low": "₹{:.2f}",
-                "Intra_Range_Pos": "{:.2f}",
-                "Close_vs_1H_Range_Pos": "{:.2f}",
-                "Fut_Basis": "₹{:+.2f}",
-                "Fut_Basis%": "{:+.2f}%"
-            }),
+            pricing_df.style.format(pricing_fmt, na_rep="N/A"),
             width="stretch",
             height=450,
             column_config={
@@ -1490,18 +1546,22 @@ with tab2:
             "OI_Buildup_2D": "2D Buildup Category"
         }
         hist_display_df = hist_df.rename(columns=rename_map)
+        hist_fmt = {
+            "LTP": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            f"Selected Past {past_oi_days}D OI%": "{:+.2f}%",
+            "Today (T0) OI%": "{:+.2f}%",
+            "T-1 Day OI%": "{:+.2f}%",
+            "T-2 Day OI%": "{:+.2f}%",
+            "T-3 Day OI%": "{:+.2f}%",
+            "T-4 Day OI%": "{:+.2f}%"
+        }
+        hist_display_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            hist_display_df, source_df=all_df, currency="₹", fmt_dict=hist_fmt,
+        )
 
         st.dataframe(
-            hist_display_df.style.format({
-                "LTP": "₹{:.2f}",
-                "Chg%": "{:+.2f}%",
-                f"Selected Past {past_oi_days}D OI%": "{:+.2f}%",
-                "Today (T0) OI%": "{:+.2f}%",
-                "T-1 Day OI%": "{:+.2f}%",
-                "T-2 Day OI%": "{:+.2f}%",
-                "T-3 Day OI%": "{:+.2f}%",
-                "T-4 Day OI%": "{:+.2f}%"
-            }),
+            hist_display_df.style.format(hist_fmt, na_rep="N/A"),
             width="stretch",
             height=450
         )
@@ -1526,8 +1586,12 @@ with tab2:
             "PCR": "{:.2f}"
         }
 
+        view_fo_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            view_fo_df, source_df=all_df, currency="₹", fmt_dict=fmt_dict,
+        )
+
         st.dataframe(
-            view_fo_df.style.format({k: v for k, v in fmt_dict.items() if k in view_fo_df.columns}),
+            view_fo_df.style.format({k: v for k, v in fmt_dict.items() if k in view_fo_df.columns}, na_rep="N/A"),
             width="stretch",
             height=480,
             column_config={
@@ -1575,21 +1639,25 @@ with tab2:
         ]
         available_exp = [c for c in exp_pricing_cols if c in exp_base_df.columns]
         exp_p_df = exp_base_df[available_exp].copy() if not exp_base_df.empty else pd.DataFrame(columns=available_exp)
+        exp_fmt = {
+            "Spot_Close": "₹{:.2f}",
+            "Fut_Close": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            "Spot_High": "₹{:.2f}",
+            "Spot_Low": "₹{:.2f}",
+            "Fut_High": "₹{:.2f}",
+            "Fut_Low": "₹{:.2f}",
+            "Intra_Range_Pos": "{:.2f}",
+            "Close_vs_1H_Range_Pos": "{:.2f}",
+            "Fut_Basis": "₹{:+.2f}",
+            "Fut_Basis%": "{:+.2f}%"
+        }
+        exp_p_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            exp_p_df, source_df=exp_base_df, currency="₹", fmt_dict=exp_fmt,
+        )
 
         st.dataframe(
-            exp_p_df.style.format({
-                "Spot_Close": "₹{:.2f}",
-                "Fut_Close": "₹{:.2f}",
-                "Chg%": "{:+.2f}%",
-                "Spot_High": "₹{:.2f}",
-                "Spot_Low": "₹{:.2f}",
-                "Fut_High": "₹{:.2f}",
-                "Fut_Low": "₹{:.2f}",
-                "Intra_Range_Pos": "{:.2f}",
-                "Close_vs_1H_Range_Pos": "{:.2f}",
-                "Fut_Basis": "₹{:+.2f}",
-                "Fut_Basis%": "{:+.2f}%"
-            }),
+            exp_p_df.style.format(exp_fmt, na_rep="N/A"),
             width="stretch",
             height=380,
             column_config={
@@ -1658,16 +1726,21 @@ with tab2:
                 f"🎯 **{len(preview_email_df)} of {len(selected_email_syms)} selected stock(s)** currently hit `.70 / .75` "
                 "(Spot/Future High, Low, or Close)."
             )
-            st.dataframe(
+            _em_fmt = {
+                "Chg%": "{:+.2f}%",
+                "Spot_Close": "₹{:.2f}", "Spot_High": "₹{:.2f}", "Spot_Low": "₹{:.2f}",
+                "Fut_Close": "₹{:.2f}", "Fut_High": "₹{:.2f}", "Fut_Low": "₹{:.2f}",
+            }
+            _em_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
                 preview_email_df[[
                     "Symbol", "Chg%", "Matched_Fields", "Match_Session",
                     "Spot_Close", "Spot_High", "Spot_Low",
                     "Fut_Close", "Fut_High", "Fut_Low", "One_Hour_Break_Status"
-                ]].style.format({
-                    "Chg%": "{:+.2f}%",
-                    "Spot_Close": "₹{:.2f}", "Spot_High": "₹{:.2f}", "Spot_Low": "₹{:.2f}",
-                    "Fut_Close": "₹{:.2f}", "Fut_High": "₹{:.2f}", "Fut_Low": "₹{:.2f}",
-                }),
+                ]],
+                source_df=all_df, currency="₹", fmt_dict=_em_fmt,
+            )
+            st.dataframe(
+                _em_view.style.format(_em_fmt, na_rep="N/A"),
                 width="stretch",
                 height=min(320, max(160, 48 + len(preview_email_df) * 35)),
                 hide_index=True,
@@ -1776,11 +1849,14 @@ with tab2:
             st.markdown(f"**📋 Scenario 1: Watchlist .70 / .75 ({len(s1_tg_df)} / {len(selected_tg_syms)})**")
             if not s1_tg_df.empty:
                 st.dataframe(
-                    s1_tg_df[[
-                        "Symbol", "Chg%", "Matched_Fields",
-                        "Spot_High", "Spot_Low", "Spot_Close",
-                        "Fut_High", "Fut_Low", "Fut_Close"
-                    ]],
+                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                        s1_tg_df[[
+                            "Symbol", "Chg%", "Matched_Fields",
+                            "Spot_High", "Spot_Low", "Spot_Close",
+                            "Fut_High", "Fut_Low", "Fut_Close"
+                        ]],
+                        source_df=all_df, currency="₹", preformatted=True,
+                    ),
                     width="stretch",
                     height=220,
                     hide_index=True,
@@ -1792,11 +1868,14 @@ with tab2:
             st.markdown(f"**⚡ Scenario 2: Intraday F&O H/L .70 / .75 ({len(s2_tg_df)} / {len(all_df)})**")
             if not s2_tg_df.empty:
                 st.dataframe(
-                    s2_tg_df[[
-                        "Symbol", "Chg%", "Matched_Fields",
-                        "Spot_High", "Spot_Low",
-                        "Fut_High", "Fut_Low", "One_Hour_Break_Status"
-                    ]],
+                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                        s2_tg_df[[
+                            "Symbol", "Chg%", "Matched_Fields",
+                            "Spot_High", "Spot_Low",
+                            "Fut_High", "Fut_Low", "One_Hour_Break_Status"
+                        ]],
+                        source_df=all_df, currency="₹", preformatted=True,
+                    ),
                     width="stretch",
                     height=220,
                     hide_index=True,
@@ -1809,7 +1888,10 @@ with tab2:
             st.markdown(f"**🟢 Open = Low (Bullish: {len(ohol_low_df)} / {len(all_df)})**")
             if not ohol_low_df.empty:
                 st.dataframe(
-                    ohol_low_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                        ohol_low_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                        source_df=all_df, currency="₹", preformatted=True,
+                    ),
                     width="stretch",
                     height=200,
                     hide_index=True,
@@ -1820,7 +1902,10 @@ with tab2:
             st.markdown(f"**🔴 Open = High (Bearish: {len(ohol_high_df)} / {len(all_df)})**")
             if not ohol_high_df.empty:
                 st.dataframe(
-                    ohol_high_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                        ohol_high_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                        source_df=all_df, currency="₹", preformatted=True,
+                    ),
                     width="stretch",
                     height=200,
                     hide_index=True,
@@ -1880,18 +1965,22 @@ with tab3:
             "Next_W_Cam_H4", "Next_W_VAH", "Next_W_VAL", "Watchlist_Setups"
         ]
         view_mz = all_df[mz_cols].copy() if not all_df.empty else pd.DataFrame(columns=mz_cols)
+        mz_fmt = {
+            "LTP": "₹{:.2f}",
+            "Next_W_Pivot": "₹{:.2f}",
+            "Next_W_High_CPR": "₹{:.2f}",
+            "Next_W_Low_CPR": "₹{:.2f}",
+            "Next_W_CPR_Width%": "{:.3f}%",
+            "Next_W_Cam_H4": "₹{:.2f}",
+            "Next_W_VAH": "₹{:.2f}",
+            "Next_W_VAL": "₹{:.2f}"
+        }
+        view_mz = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            view_mz, source_df=all_df, currency="₹", fmt_dict=mz_fmt,
+        )
 
         st.dataframe(
-            view_mz.style.format({
-                "LTP": "₹{:.2f}",
-                "Next_W_Pivot": "₹{:.2f}",
-                "Next_W_High_CPR": "₹{:.2f}",
-                "Next_W_Low_CPR": "₹{:.2f}",
-                "Next_W_CPR_Width%": "{:.3f}%",
-                "Next_W_Cam_H4": "₹{:.2f}",
-                "Next_W_VAH": "₹{:.2f}",
-                "Next_W_VAL": "₹{:.2f}"
-            }),
+            view_mz.style.format(mz_fmt, na_rep="N/A"),
             width="stretch",
             height=450
         )
@@ -2215,18 +2304,22 @@ with tab_mon_r1_s1:
                 "Dist_vs_Daily_Lvl%", "Daily_PP", "Weekly_R1", "Weekly_S1",
                 "Double_Aligned", "Prev_Close", "Day_Close", "Open_Source"
             ]
+            d_mon_fmt = {
+                "Daily_Open": "₹{:.2f}",
+                "Daily_R1": "₹{:.2f}",
+                "Daily_S1": "₹{:.2f}",
+                "Daily_PP": "₹{:.2f}",
+                "Dist_vs_Daily_Lvl%": "{:+.2f}%",
+                "Weekly_R1": "₹{:.2f}",
+                "Weekly_S1": "₹{:.2f}",
+                "Prev_Close": "₹{:.2f}",
+                "Day_Close": "₹{:.2f}",
+            }
+            view_d_mon_tbl = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                view_daily_mon[disp_cols], source_df=all_df, currency="₹", fmt_dict=d_mon_fmt,
+            )
             st.dataframe(
-                view_daily_mon[disp_cols].style.format({
-                    "Daily_Open": "₹{:.2f}",
-                    "Daily_R1": "₹{:.2f}",
-                    "Daily_S1": "₹{:.2f}",
-                    "Daily_PP": "₹{:.2f}",
-                    "Dist_vs_Daily_Lvl%": "{:+.2f}%",
-                    "Weekly_R1": "₹{:.2f}",
-                    "Weekly_S1": "₹{:.2f}",
-                    "Prev_Close": "₹{:.2f}",
-                    "Day_Close": "₹{:.2f}",
-                }, na_rep="N/A"),
+                view_d_mon_tbl.style.format(d_mon_fmt, na_rep="N/A"),
                 width="stretch",
                 height=min(520, max(240, 55 + len(view_daily_mon) * 36)),
                 hide_index=True,
@@ -2331,20 +2424,26 @@ with tab_mon_r1_s1:
                     filtered_mr1["Confluences"].str.upper().str.contains(search_mr1)
                 ]
 
-            h_mr1_tbl = min(500, max(260, 55 + len(filtered_mr1) * 38))
+            mr1_fmt = {
+                "Weekly_R1": "₹{:.2f}",
+                "1H_Open": "₹{:.2f}",
+                "Open_vs_R1%": "{:+.2f}%",
+                "1H_High": "₹{:.2f}",
+                "1H_Low": "₹{:.2f}",
+                "1H_Close": "₹{:.2f}",
+                "Entry_Trigger": "₹{:.2f}",
+                "Stop_Loss": "₹{:.2f}",
+                "Risk_Pts": "₹{:.2f}",
+                "Risk_%": "{:.2f}%"
+            }
+            filtered_mr1_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(filtered_mr1, all_df),
+                currency="₹",
+                fmt_dict=mr1_fmt,
+            )
+            h_mr1_tbl = min(500, max(260, 55 + len(filtered_mr1_view) * 38))
             st.dataframe(
-                filtered_mr1.style.format({
-                    "Weekly_R1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "Open_vs_R1%": "{:+.2f}%",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_Pts": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
+                filtered_mr1_view.style.format(mr1_fmt, na_rep="N/A"),
                 width="stretch",
                 height=h_mr1_tbl,
                 column_config={
@@ -2472,20 +2571,26 @@ with tab_mon_r1_s1:
                     filtered_ms1["Confluences"].str.upper().str.contains(search_ms1)
                 ]
 
-            h_ms1_tbl = min(500, max(260, 55 + len(filtered_ms1) * 38))
+            ms1_fmt = {
+                "Weekly_S1": "₹{:.2f}",
+                "1H_Open": "₹{:.2f}",
+                "Open_vs_S1%": "{:+.2f}%",
+                "1H_High": "₹{:.2f}",
+                "1H_Low": "₹{:.2f}",
+                "1H_Close": "₹{:.2f}",
+                "Entry_Trigger": "₹{:.2f}",
+                "Stop_Loss": "₹{:.2f}",
+                "Risk_Pts": "₹{:.2f}",
+                "Risk_%": "{:.2f}%"
+            }
+            filtered_ms1_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(filtered_ms1, all_df),
+                currency="₹",
+                fmt_dict=ms1_fmt,
+            )
+            h_ms1_tbl = min(500, max(260, 55 + len(filtered_ms1_view) * 38))
             st.dataframe(
-                filtered_ms1.style.format({
-                    "Weekly_S1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "Open_vs_S1%": "{:+.2f}%",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_Pts": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
+                filtered_ms1_view.style.format(ms1_fmt, na_rep="N/A"),
                 width="stretch",
                 height=h_ms1_tbl,
                 column_config={
@@ -2552,15 +2657,21 @@ with tab_mon_r1_s1:
             cm3.metric("📅 Total Monday R1/S1 Opens", len(comb_df))
 
             if not comb_df.empty:
+                comb_fmt = {
+                    "Weekly_Level": "₹{:.2f}",
+                    "1H_Open": "₹{:.2f}",
+                    "Open_vs_Level%": "{:+.2f}%",
+                    "1H_High": "₹{:.2f}",
+                    "1H_Low": "₹{:.2f}",
+                    "1H_Close": "₹{:.2f}",
+                }
+                comb_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(comb_df, all_df),
+                    currency="₹",
+                    fmt_dict=comb_fmt,
+                )
                 st.dataframe(
-                    comb_df.style.format({
-                        "Weekly_Level": "₹{:.2f}",
-                        "1H_Open": "₹{:.2f}",
-                        "Open_vs_Level%": "{:+.2f}%",
-                        "1H_High": "₹{:.2f}",
-                        "1H_Low": "₹{:.2f}",
-                        "1H_Close": "₹{:.2f}",
-                    }),
+                    comb_view.style.format(comb_fmt, na_rep="N/A"),
                     width="stretch",
                     height=min(520, max(240, 55 + len(comb_df) * 36)),
                     hide_index=True,
@@ -2606,18 +2717,24 @@ with tab_mon_r1_s1:
                 unified_df = unified_df[unified_cols].sort_values(
                     by=["Confluence_Count", "Risk_%"], ascending=[False, True]
                 ).reset_index(drop=True)
+                uni_fmt = {
+                    "Weekly_Level": "₹{:.2f}",
+                    "1H_Open": "₹{:.2f}",
+                    "Open_vs_Level%": "{:+.2f}%",
+                    "1H_High": "₹{:.2f}",
+                    "1H_Low": "₹{:.2f}",
+                    "1H_Close": "₹{:.2f}",
+                    "Entry_Trigger": "₹{:.2f}",
+                    "Stop_Loss": "₹{:.2f}",
+                    "Risk_%": "{:.2f}%",
+                }
+                unified_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(unified_df, all_df),
+                    currency="₹",
+                    fmt_dict=uni_fmt,
+                )
                 st.dataframe(
-                    unified_df.style.format({
-                        "Weekly_Level": "₹{:.2f}",
-                        "1H_Open": "₹{:.2f}",
-                        "Open_vs_Level%": "{:+.2f}%",
-                        "1H_High": "₹{:.2f}",
-                        "1H_Low": "₹{:.2f}",
-                        "1H_Close": "₹{:.2f}",
-                        "Entry_Trigger": "₹{:.2f}",
-                        "Stop_Loss": "₹{:.2f}",
-                        "Risk_%": "{:.2f}%",
-                    }, na_rep="N/A"),
+                    unified_view.style.format(uni_fmt, na_rep="N/A"),
                     width="stretch",
                     height=min(520, max(260, 55 + len(unified_df) * 36)),
                     hide_index=True,
@@ -2694,9 +2811,12 @@ with tab_fib:
             "Rejection_Level": "₹{:.2f}",
             "Rejection_Wick%": "{:.1f}%"
         }
+        p1_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            p1_df, source_df=all_df, currency="₹", fmt_dict=fmt_p1,
+        )
         h_p1 = min(460, max(260, 55 + len(p1_df) * 36))
         st.dataframe(
-            p1_df.style.format({k: v for k, v in fmt_p1.items() if k in p1_df.columns}),
+            p1_df.style.format({k: v for k, v in fmt_p1.items() if k in p1_df.columns}, na_rep="N/A"),
             width="stretch",
             height=h_p1
         )
@@ -2731,9 +2851,12 @@ with tab_fib:
             "Camarilla_Trap_Level": "₹{:.2f}",
             "Macro_Anchor_Zone": "₹{:.2f}"
         }
+        p2_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            p2_df, source_df=all_df, currency="₹", fmt_dict=fmt_p2,
+        )
         h_p2 = min(460, max(260, 55 + len(p2_df) * 36))
         st.dataframe(
-            p2_df.style.format({k: v for k, v in fmt_p2.items() if k in p2_df.columns}),
+            p2_df.style.format({k: v for k, v in fmt_p2.items() if k in p2_df.columns}, na_rep="N/A"),
             width="stretch",
             height=h_p2
         )
@@ -2815,22 +2938,28 @@ with tab_fib:
                 "Bars_Since_RS", "Signal_Time"
             ]
             avail_hs_cols = [c for c in display_hs_cols if c in hs_filtered.columns]
-            table_hs_df = hs_filtered[avail_hs_cols].copy()
+            table_hs_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                hs_filtered[avail_hs_cols].copy(), all_df
+            )
+            hs_fmt = {
+                "Current_Price": "₹{:.2f}",
+                "Neckline_Now": "₹{:.2f}",
+                "Target": "₹{:.2f}",
+                "Stop_Loss_RS": "₹{:.2f}",
+                "Move_Pct": "{:.2f}%",
+                "R_R": "{:.2f}x",
+                "LS_Price": "₹{:.2f}",
+                "Head_Price": "₹{:.2f}",
+                "RS_Price": "₹{:.2f}",
+                "Pattern_Height": "₹{:.2f}"
+            }
+            table_hs_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                table_hs_df, currency="₹", fmt_dict=hs_fmt,
+            )
 
             h_hs_tbl = min(500, max(260, 55 + len(table_hs_df) * 38))
             st.dataframe(
-                table_hs_df.style.format({
-                    "Current_Price": "₹{:.2f}",
-                    "Neckline_Now": "₹{:.2f}",
-                    "Target": "₹{:.2f}",
-                    "Stop_Loss_RS": "₹{:.2f}",
-                    "Move_Pct": "{:.2f}%",
-                    "R_R": "{:.2f}x",
-                    "LS_Price": "₹{:.2f}",
-                    "Head_Price": "₹{:.2f}",
-                    "RS_Price": "₹{:.2f}",
-                    "Pattern_Height": "₹{:.2f}"
-                }),
+                table_hs_df.style.format(hs_fmt, na_rep="N/A"),
                 width="stretch",
                 height=h_hs_tbl,
                 column_config={
@@ -2950,25 +3079,31 @@ with tab_fib:
                 "EMA_Fib_Dist%", "Target_1", "Target_2", "Target_3", "R_R", "Bars_Ago", "Signal_Date"
             ]
             avail_cols = [c for c in disp_cols if c in filtered_ema_df.columns]
-            tbl_df = filtered_ema_df[avail_cols].copy()
+            tbl_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                filtered_ema_df[avail_cols].copy(), all_df
+            )
+            ema_fmt = {
+                "Close": "₹{:.2f}",
+                "EMA_100": "₹{:.2f}",
+                "EMA_Slope": "{:+.2f}",
+                "RVOL": "{:.2f}x",
+                "Wick_To_Body": "{:.2f}x",
+                "Entry_Trigger": "₹{:.2f}",
+                "Stop_Loss": "₹{:.2f}",
+                "Fib_Price": "₹{:.2f}",
+                "EMA_Fib_Dist%": "{:.2f}%",
+                "Target_1": "₹{:.2f}",
+                "Target_2": "₹{:.2f}",
+                "Target_3": "₹{:.2f}",
+                "R_R": "{:.2f}x"
+            }
+            tbl_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                tbl_df, currency="₹", fmt_dict=ema_fmt,
+            )
 
             h_ema_tbl = min(500, max(260, 55 + len(tbl_df) * 38))
             st.dataframe(
-                tbl_df.style.format({
-                    "Close": "₹{:.2f}",
-                    "EMA_100": "₹{:.2f}",
-                    "EMA_Slope": "{:+.2f}",
-                    "RVOL": "{:.2f}x",
-                    "Wick_To_Body": "{:.2f}x",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Fib_Price": "₹{:.2f}",
-                    "EMA_Fib_Dist%": "{:.2f}%",
-                    "Target_1": "₹{:.2f}",
-                    "Target_2": "₹{:.2f}",
-                    "Target_3": "₹{:.2f}",
-                    "R_R": "{:.2f}x"
-                }),
+                tbl_df.style.format(ema_fmt, na_rep="N/A"),
                 width="stretch",
                 height=h_ema_tbl,
                 column_config={
@@ -3027,6 +3162,7 @@ with tab_fib:
         if sym_search:
             display_fib_df = display_fib_df[display_fib_df["Symbol"].str.contains(sym_search)]
 
+        display_fib_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(display_fib_df, currency="₹")
         h_fib_mon = min(520, max(280, 55 + len(display_fib_df) * 36))
         st.dataframe(display_fib_df, width="stretch", height=h_fib_mon)
 
@@ -3125,8 +3261,11 @@ with tab_swing:
                 "RS_Status", "OI_2D_Change%", "OI_Buildup_2D", "Coiled_Spring_Tag", "Swing_Confluence_Reasons"
             ]
             available_sc_cols = [c for c in sc_cols if c in high_conv_df.columns]
-            h_sc = min(460, max(260, 55 + len(high_conv_df) * 36))
-            st.dataframe(high_conv_df[available_sc_cols], width="stretch", height=h_sc)
+            sc_view_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                high_conv_df[available_sc_cols], source_df=high_conv_df, currency="₹",
+            )
+            h_sc = min(460, max(260, 55 + len(sc_view_df) * 36))
+            st.dataframe(sc_view_df, width="stretch", height=h_sc)
         else:
             st.info("ℹ️ No stocks currently meet the strict High-Conviction Swing multi-dimensional criteria simultaneously. Check the 'Full Universe Swing Monitor' tab below to view all symbol rankings.")
 
@@ -3187,8 +3326,11 @@ with tab_swing:
                     "BB_KC_Confluence_Boost", "BB_KC_Confluence_Anchors",
                 ]
                 avail_bbkc_cols = [c for c in bbkc_cols if c in bbkc_df.columns]
-                h_bbkc = min(520, max(260, 55 + len(bbkc_df) * 35))
-                st.dataframe(bbkc_df[avail_bbkc_cols], width="stretch", height=h_bbkc, hide_index=True)
+                bbkc_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    bbkc_df[avail_bbkc_cols], source_df=all_df, currency="₹",
+                )
+                h_bbkc = min(520, max(260, 55 + len(bbkc_view) * 35))
+                st.dataframe(bbkc_view, width="stretch", height=h_bbkc, hide_index=True)
 
                 csv_bbkc = bbkc_df[avail_bbkc_cols].to_csv(index=False).encode("utf-8")
                 st.download_button(
@@ -3314,8 +3456,11 @@ with tab_swing:
                     "Darvas_Confluence_Tags", "Darvas_Sector_Aligned",
                 ]
                 avail_db_cols = [c for c in darvas_cols if c in db_df.columns]
-                h_db = min(520, max(260, 55 + len(db_df) * 35))
-                st.dataframe(db_df[avail_db_cols], width="stretch", height=h_db, hide_index=True)
+                db_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    db_df[avail_db_cols], source_df=all_df, currency="₹",
+                )
+                h_db = min(520, max(260, 55 + len(db_view) * 35))
+                st.dataframe(db_view, width="stretch", height=h_db, hide_index=True)
 
                 csv_db = db_df[avail_db_cols].to_csv(index=False).encode("utf-8")
                 st.download_button(
@@ -3490,8 +3635,11 @@ with tab_swing:
                     "Stage3_Recommended_Lots", "Stage3_Contract_Series", "Stage3_Sizing_Status", "Stage3_Is_In_Ban",
                 ]
                 avail_s3_cols = [c for c in s3_cols if c in view_s3.columns]
-                h_s3 = min(480, max(220, 55 + len(view_s3) * 35))
-                st.dataframe(view_s3[avail_s3_cols], width="stretch", height=h_s3, hide_index=True)
+                s3_display_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    view_s3[avail_s3_cols], source_df=all_df, currency="₹",
+                )
+                h_s3 = min(480, max(220, 55 + len(s3_display_df) * 35))
+                st.dataframe(s3_display_df, width="stretch", height=h_s3, hide_index=True)
                 st.download_button(
                     "📥 Export Stage 3 50-EMA Short Candidates (CSV)",
                     data=view_s3[avail_s3_cols].to_csv(index=False).encode("utf-8"),
@@ -3559,8 +3707,11 @@ with tab_swing:
                 "BB_Width%", "BB_Width_120_Avg%", "RS_Alpha%", "OI_2D_Change%"
             ]
             available_coil_cols = [c for c in coil_cols if c in coiled_df.columns]
-            h_coil = min(460, max(260, 55 + len(coiled_df) * 36))
-            st.dataframe(coiled_df[available_coil_cols], width="stretch", height=h_coil)
+            coil_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                coiled_df[available_coil_cols], source_df=coiled_df, currency="₹",
+            )
+            h_coil = min(460, max(260, 55 + len(coil_view) * 36))
+            st.dataframe(coil_view, width="stretch", height=h_coil)
         else:
             st.info("ℹ️ No symbols currently in NR7 or BB Squeeze compression state.")
 
@@ -3574,7 +3725,8 @@ with tab_swing:
         if not rot_summary_df.empty:
             rot_disp = rot_summary_df[[
                 c for c in [
-                    "Momentum_Rank", "Sector_Name", "Quadrant", "RS_Ratio", "RS_Momentum",
+                    "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
+                    "Quadrant", "Stage0_Matrix_Verdict", "RS_Ratio", "RS_Momentum",
                     "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
                 ] if c in rot_summary_df.columns
             ]].copy()
@@ -3710,6 +3862,9 @@ with tab_swing:
         ]
         available_mon_cols = [c for c in sw_monitor_cols if c in all_df.columns]
         mon_df = all_df[available_mon_cols].copy() if not all_df.empty else pd.DataFrame(columns=sw_monitor_cols)
+        mon_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            mon_df, source_df=all_df, currency="₹",
+        )
         h_mon = min(520, max(280, 55 + len(mon_df) * 36))
         st.dataframe(mon_df, width="stretch", height=h_mon)
 
@@ -3802,8 +3957,11 @@ with tab_risk:
                 "Plan_T2": "₹{:,.2f}",
                 "Risk_Per_Lot_INR": "₹{:,.2f}",
             }
+            view_r_disp = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                view_r[avail_r_cols], source_df=view_r, currency="₹", fmt_dict=r_fmt,
+            )
             st.dataframe(
-                view_r[avail_r_cols].style.format({k: v for k, v in r_fmt.items() if k in avail_r_cols}, na_rep="N/A"),
+                view_r_disp.style.format({k: v for k, v in r_fmt.items() if k in view_r_disp.columns}, na_rep="N/A"),
                 width="stretch",
                 height=min(460, max(240, 55 + len(view_r) * 35)),
                 hide_index=True,
@@ -3932,16 +4090,14 @@ with tab4:
         if df_chart_raw is None or df_chart_raw.empty:
             t_sym = f"{chart_sym}.NS"
             df_chart_raw = yf.download(t_sym, period="5d", interval=timeframe, progress=False)
-            if isinstance(df_chart_raw.columns, pd.MultiIndex):
-                df_chart_raw.columns = df_chart_raw.columns.get_level_values(-1)
+            df_chart_raw = screener_v2_engine._slice_ticker_frame(df_chart_raw, t_sym, single_ticker_universe=True)
 
         df_daily_raw = st.session_state.get("daily_cache_v2", {}).get(chart_sym)
 
         if chart_tf_mode.startswith("Daily"):
             if df_daily_raw is None or df_daily_raw.empty:
                 df_daily_raw = yf.download(f"{chart_sym}.NS", period="1y", interval="1d", progress=False)
-                if isinstance(df_daily_raw.columns, pd.MultiIndex):
-                    df_daily_raw.columns = df_daily_raw.columns.get_level_values(-1)
+                df_daily_raw = screener_v2_engine._slice_ticker_frame(df_daily_raw, f"{chart_sym}.NS", single_ticker_universe=True)
             if df_daily_raw is not None and not df_daily_raw.empty:
                 bbkc_full = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
                     df_daily_raw,

@@ -365,7 +365,7 @@ def run_eod_swing_scan(
         rot_res = run_sector_rotation_pipeline(
             cfg=RotationConfig(),
             daily_stock_data=d_1y,
-            period="6mo",
+            period="1y",
             use_parquet_cache=False,
         )
         raw_df = apply_sector_gatekeeper(raw_df, rot_res.get("summary_df", pd.DataFrame()), mode="Off")

@@ -19,9 +19,11 @@ import streamlit as st
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 import screener_v2_engine
 import monthly_pivot_engine
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(screener_v2_engine)
 importlib.reload(monthly_pivot_engine)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from screener_v2_engine import fetch_daily_1y_data_v2
 from monthly_pivot_engine import scan_universe_monthly_levels
@@ -168,6 +170,8 @@ symbol_search = st.sidebar.text_input(
     placeholder="e.g. RELIANCE, TRENT, TCS..."
 ).strip().upper()
 
+stage0_cfg_mp = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="mp_stage0")
+
 show_full_dashboard = st.sidebar.checkbox(
     "🔓 Show Full Advanced View (All Tabs & Banners)",
     value=False,
@@ -228,6 +232,31 @@ with st.spinner("⏳ Fetching daily history & computing Monthly Pivots (Active, 
 if df_raw.empty:
     st.warning("No data retrieved for the selected universe. Please check data connection or refresh.")
     st.stop()
+
+if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_mp["primary_regime"]) != "OFF":
+    s0_gates_mp = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=stage0_cfg_mp["require_slope"]
+    )
+    df_raw, s0_stats_mp = dual_30w_sma_gatekeeper_engine.filter_dataframe_by_stage0(
+        df_raw,
+        daily_cache=daily_cache,
+        sector_gates=s0_gates_mp,
+        primary_regime=stage0_cfg_mp["primary_regime"],
+        strict_sector_stock_align=stage0_cfg_mp["strict_align"],
+        require_slope=stage0_cfg_mp["require_slope"],
+        bypass_30w_early_dist=stage0_cfg_mp["bypass_early_dist"],
+    )
+    if df_raw.empty:
+        st.warning(
+            f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_mp['primary_regime']}):** "
+            "No symbols passed both Sector & Stock 30W SMA criteria. Switch Primary Regime to `Off (Show All Stocks)` in the sidebar to view unfiltered stocks."
+        )
+        st.stop()
+    st.info(
+        f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_mp['primary_regime']}):** "
+        f"**{s0_stats_mp['passed_count']}** / {s0_stats_mp['input_count']} stocks passed 30W alignment "
+        f"(Sector skips: `{s0_stats_mp['skipped_0a']}`, Stock skips: `{s0_stats_mp['skipped_0b']}`)."
+    )
 
 
 def apply_common_filters(df: pd.DataFrame) -> pd.DataFrame:
@@ -340,6 +369,9 @@ if not show_full_dashboard:
             disp_simple["Current-M R1 (₹)"] = df_simple["Monthly_R1"].map(_fmt_inr)
             disp_simple["Last-M S1 (₹)"] = df_simple["Prev_Monthly_S1"].map(_fmt_inr)
             disp_simple["Last-M R1 (₹)"] = df_simple["Prev_Monthly_R1"].map(_fmt_inr)
+            disp_simple = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                disp_simple, source_df=df_simple, currency="₹", preformatted=True,
+            )
 
             st.dataframe(disp_simple, width="stretch", hide_index=True)
 
@@ -502,6 +534,9 @@ with tab1:
         display_res["Last-M R1 (₹)"] = df_res["Prev_Monthly_R1"].map(_fmt_inr)
         display_res["Last-M R2 (₹)"] = df_res["Prev_Monthly_R2"].map(_fmt_inr)
         display_res["Monthly PP (₹)"] = df_res["Monthly_PP"].map(_fmt_inr)
+        display_res = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_res, source_df=df_res, currency="₹", preformatted=True,
+        )
 
         st.dataframe(display_res, width="stretch", hide_index=True)
 
@@ -543,6 +578,9 @@ with tab2:
         display_sup["Last-M S1 (₹)"] = df_sup["Prev_Monthly_S1"].map(_fmt_inr)
         display_sup["Last-M S2 (₹)"] = df_sup["Prev_Monthly_S2"].map(_fmt_inr)
         display_sup["Monthly PP (₹)"] = df_sup["Monthly_PP"].map(_fmt_inr)
+        display_sup = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_sup, source_df=df_sup, currency="₹", preformatted=True,
+        )
 
         st.dataframe(display_sup, width="stretch", hide_index=True)
 
@@ -605,6 +643,9 @@ with tab3:
             display_mat["Cam H4 (₹)"] = df_mat["Monthly_Cam_H4"].map(_fmt_inr)
             display_mat["Cam L3 (₹)"] = df_mat["Monthly_Cam_L3"].map(_fmt_inr)
             display_mat["Cam L4 (₹)"] = df_mat["Monthly_Cam_L4"].map(_fmt_inr)
+        display_mat = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_mat, source_df=df_mat, currency="₹", preformatted=True,
+        )
 
         st.dataframe(display_mat, width="stretch", hide_index=True)
 
@@ -644,6 +685,9 @@ with tab4:
         display_bo["Dist Below S2 %"] = df_bo["Dist_S2%"].map(_fmt_pct)
         display_bo["Prev Month High (₹)"] = df_bo["Prev_M_High"].map(_fmt_inr)
         display_bo["Prev Month Low (₹)"] = df_bo["Prev_M_Low"].map(_fmt_inr)
+        display_bo = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_bo, source_df=df_bo, currency="₹", preformatted=True,
+        )
 
         st.dataframe(display_bo, width="stretch", hide_index=True)
 
@@ -695,6 +739,9 @@ with tab5:
             disp_trig["Last-M S1 (₹)"] = df_trig["Prev_Monthly_S1"].map(_fmt_inr)
             disp_trig["Monthly PP (₹)"] = df_trig["Monthly_PP"].map(_fmt_inr)
             disp_trig["Monthly R1 (₹)"] = df_trig["Monthly_R1"].map(_fmt_inr)
+            disp_trig = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                disp_trig, source_df=df_trig, currency="₹", preformatted=True,
+            )
 
             st.dataframe(disp_trig, width="stretch", hide_index=True)
 
@@ -733,6 +780,9 @@ with tab5:
             disp_nxt["Next-M S2 (₹)"] = df_nxt["Next_Month_S2"].map(_fmt_inr)
             disp_nxt["Next-M CPR Width %"] = df_nxt["Next_Month_CPR_Width%"].map(
                 lambda x: f"{float(x):.3f}%" if pd.notna(x) else "N/A"
+            )
+            disp_nxt = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                disp_nxt, source_df=df_nxt, currency="₹", preformatted=True,
             )
 
             st.dataframe(disp_nxt, width="stretch", hide_index=True)

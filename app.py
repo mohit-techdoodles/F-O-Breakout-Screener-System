@@ -48,6 +48,8 @@ from screener_engine import (
 from chart_utils import create_breakout_chart
 from mtf_breakout import PINE_SCRIPT_V5_CODE
 from screener_v2_engine import ensure_decimal_columns
+import dual_30w_sma_gatekeeper_engine
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 
 
@@ -207,6 +209,8 @@ else:
 
 # Timeframe Selection
 timeframe = st.sidebar.selectbox("Intraday Candle Timeframe", ["5m", "15m"], index=0)
+
+stage0_cfg_v1 = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="v1_stage0")
 
 # Proximity Settings
 st.sidebar.markdown("---")
@@ -453,6 +457,31 @@ if master_df.empty:
     st.warning("⚠️ No data was returned. Please verify your connection or refresh.")
     st.stop()
 
+if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF":
+    s0_gates_v1 = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=stage0_cfg_v1["require_slope"]
+    )
+    master_df, s0_stats_v1 = dual_30w_sma_gatekeeper_engine.filter_dataframe_by_stage0(
+        master_df,
+        daily_cache=base_meta.get("daily_cache", {}),
+        sector_gates=s0_gates_v1,
+        primary_regime=stage0_cfg_v1["primary_regime"],
+        strict_sector_stock_align=stage0_cfg_v1["strict_align"],
+        require_slope=stage0_cfg_v1["require_slope"],
+        bypass_30w_early_dist=stage0_cfg_v1["bypass_early_dist"],
+    )
+    if master_df.empty:
+        st.warning(
+            f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_v1['primary_regime']}):** "
+            "No symbols passed both Sector & Stock 30W SMA criteria. Switch Primary Regime to `Off (Show All Stocks)` in the sidebar to view unfiltered stocks."
+        )
+        st.stop()
+    st.info(
+        f"🛡️ **Stage 0 Dual 30-Week SMA Gatekeeper ({stage0_cfg_v1['primary_regime']}):** "
+        f"**{s0_stats_v1['passed_count']}** / {s0_stats_v1['input_count']} stocks passed 30W alignment "
+        f"(Sector skips: `{s0_stats_v1['skipped_0a']}`, Stock skips: `{s0_stats_v1['skipped_0b']}`)."
+    )
+
 # Instant in-memory filter execution (< 1ms)
 all_df, bull_df, bear_df, meta = apply_screener_filters(
     master_df,
@@ -679,7 +708,12 @@ with tab1:
             "PD_POC": "Yesterday POC (₹)"
         })
         
-        styler = display_bull.style.format({
+        _s0_app_lbls = {
+            "Aligned_Regime": "30W Regime",
+            "Stock_30W_SMA": "30W SMA (₹)",
+            "Stock_30W_Dist%": "30W Dist %",
+        }
+        _bull_fmt = {
             "LTP (₹)": "₹{:.2f}",
             "Day Chg %": "{:+.2f}%",
             "1H Close (10:15) ₹": "₹{:.2f}",
@@ -697,7 +731,12 @@ with tab1:
             "CPR Top (₹)": "₹{:.2f}",
             "BB Bandwidth %": "{:.2f}%",
             "Yesterday POC (₹)": "₹{:.2f}"
-        })
+        }
+        display_bull = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_bull, source_df=bull_df, currency="₹", fmt_dict=_bull_fmt, col_labels=_s0_app_lbls,
+        )
+
+        styler = display_bull.style.format(_bull_fmt, na_rep="N/A")
         
         style_fn = getattr(styler, "map", getattr(styler, "applymap", None))
         if style_fn:
@@ -789,7 +828,7 @@ with tab2:
             "PD_POC": "Yesterday POC (₹)"
         })
         
-        styler = display_bear.style.format({
+        _bear_fmt = {
             "LTP (₹)": "₹{:.2f}",
             "Day Chg %": "{:+.2f}%",
             "1H Close (10:15) ₹": "₹{:.2f}",
@@ -807,7 +846,12 @@ with tab2:
             "CPR Bottom (₹)": "₹{:.2f}",
             "BB Bandwidth %": "{:.2f}%",
             "Yesterday POC (₹)": "₹{:.2f}"
-        })
+        }
+        display_bear = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            display_bear, source_df=bear_df, currency="₹", fmt_dict=_bear_fmt, col_labels=_s0_app_lbls,
+        )
+
+        styler = display_bear.style.format(_bear_fmt, na_rep="N/A")
         
         style_fn = getattr(styler, "map", getattr(styler, "applymap", None))
         if style_fn:
@@ -858,16 +902,20 @@ with tab_mtf:
                 "MTF_1H_Status": "1H Status",
                 "MTF_VWAP_Status": "VWAP Status"
             })
+            _mb_fmt = {
+                "LTP (₹)": "₹{:.2f}",
+                "Day Chg %": "{:+.2f}%",
+                "1H Close (10:15) ₹": "₹{:.2f}",
+                "Prev Day High ₹": "₹{:.2f}",
+                "15m VWAP ₹": "₹{:.2f}",
+                "% vs VWAP": "{:+.2f}%"
+            }
+            display_m_bull = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                display_m_bull, source_df=mtf_bull_df, currency="₹", fmt_dict=_mb_fmt, col_labels=_s0_app_lbls,
+            )
             h_mbull = min(460, max(250, 55 + len(display_m_bull) * 36))
             st.dataframe(
-                display_m_bull.style.format({
-                    "LTP (₹)": "₹{:.2f}",
-                    "Day Chg %": "{:+.2f}%",
-                    "1H Close (10:15) ₹": "₹{:.2f}",
-                    "Prev Day High ₹": "₹{:.2f}",
-                    "15m VWAP ₹": "₹{:.2f}",
-                    "% vs VWAP": "{:+.2f}%"
-                }),
+                display_m_bull.style.format(_mb_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=h_mbull,
                 hide_index=True
@@ -890,16 +938,20 @@ with tab_mtf:
                 "MTF_1H_Status": "1H Status",
                 "MTF_VWAP_Status": "VWAP Status"
             })
+            _mbear_fmt = {
+                "LTP (₹)": "₹{:.2f}",
+                "Day Chg %": "{:+.2f}%",
+                "1H Close (10:15) ₹": "₹{:.2f}",
+                "Prev Day Low ₹": "₹{:.2f}",
+                "15m VWAP ₹": "₹{:.2f}",
+                "% vs VWAP": "{:+.2f}%"
+            }
+            display_m_bear = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                display_m_bear, source_df=mtf_bear_df, currency="₹", fmt_dict=_mbear_fmt, col_labels=_s0_app_lbls,
+            )
             h_mbear = min(460, max(250, 55 + len(display_m_bear) * 36))
             st.dataframe(
-                display_m_bear.style.format({
-                    "LTP (₹)": "₹{:.2f}",
-                    "Day Chg %": "{:+.2f}%",
-                    "1H Close (10:15) ₹": "₹{:.2f}",
-                    "Prev Day Low ₹": "₹{:.2f}",
-                    "15m VWAP ₹": "₹{:.2f}",
-                    "% vs VWAP": "{:+.2f}%"
-                }),
+                display_m_bear.style.format(_mbear_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=h_mbear,
                 hide_index=True
@@ -924,18 +976,22 @@ with tab_mtf:
         "VWAP": "VWAP ₹",
         "Dist_VWAP%": "% vs VWAP"
     })
+    _mtf_all_fmt = {
+        "LTP (₹)": "₹{:.2f}",
+        "Day Chg %": "{:+.2f}%",
+        "Prev 1H Close ₹": "₹{:.2f}",
+        "Today 1H Close ₹": "₹{:.2f}",
+        "1H High ₹": "₹{:.2f}",
+        "1H Low ₹": "₹{:.2f}",
+        "VWAP ₹": "₹{:.2f}",
+        "% vs VWAP": "{:+.2f}%"
+    }
+    display_mtf_all = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+        display_mtf_all, source_df=all_df, currency="₹", fmt_dict=_mtf_all_fmt, col_labels=_s0_app_lbls,
+    )
     h_mtf_all = min(520, max(280, 55 + len(display_mtf_all) * 36))
     st.dataframe(
-        display_mtf_all.style.format({
-            "LTP (₹)": "₹{:.2f}",
-            "Day Chg %": "{:+.2f}%",
-            "Prev 1H Close ₹": "₹{:.2f}",
-            "Today 1H Close ₹": "₹{:.2f}",
-            "1H High ₹": "₹{:.2f}",
-            "1H Low ₹": "₹{:.2f}",
-            "VWAP ₹": "₹{:.2f}",
-            "% vs VWAP": "{:+.2f}%"
-        }),
+        display_mtf_all.style.format(_mtf_all_fmt, na_rep="N/A"),
         **get_width_kw(st.dataframe),
         height=h_mtf_all,
         hide_index=True
@@ -992,15 +1048,19 @@ with tab_fib:
                 f_status: "Fibonacci Status",
                 "Opt_C_Status": "Option C Status"
             })
+            _gp_fmt = {
+                "LTP (₹)": "₹{:.2f}",
+                "Day Chg %": "{:+.2f}%",
+                "Golden Pocket 0.618 ₹": "₹{:.2f}",
+                "Target 1 [-0.272] ₹": "₹{:.2f}",
+                "Target 2 [-0.618] ₹": "₹{:.2f}"
+            }
+            display_gp = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                display_gp, source_df=gp_confluence_df, currency="₹", fmt_dict=_gp_fmt, col_labels=_s0_app_lbls,
+            )
             h_gp = min(460, max(250, 55 + len(display_gp) * 36))
             st.dataframe(
-                display_gp.style.format({
-                    "LTP (₹)": "₹{:.2f}",
-                    "Day Chg %": "{:+.2f}%",
-                    "Golden Pocket 0.618 ₹": "₹{:.2f}",
-                    "Target 1 [-0.272] ₹": "₹{:.2f}",
-                    "Target 2 [-0.618] ₹": "₹{:.2f}"
-                }),
+                display_gp.style.format(_gp_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=h_gp,
                 hide_index=True
@@ -1038,19 +1098,24 @@ with tab_fib:
         f_status: "Fibonacci Setup Status"
     })
 
+    _fib_all_fmt = {
+        "LTP (₹)": "₹{:.2f}",
+        "Day Chg %": "{:+.2f}%",
+        "Swing High (₹)": "₹{:.2f}",
+        "Swing Low (₹)": "₹{:.2f}",
+        "50% Fib (₹)": "₹{:.2f}",
+        "0.618 Golden Pocket (₹)": "₹{:.2f}",
+        "Target 1 [-0.272] (₹)": "₹{:.2f}",
+        "Target 2 [-0.618] (₹)": "₹{:.2f}",
+        "Retrace %": "{:.1f}%"
+    }
+    display_fib_all = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+        display_fib_all, source_df=all_df, currency="₹", fmt_dict=_fib_all_fmt, col_labels=_s0_app_lbls,
+    )
+
     h_fib_all = min(520, max(280, 55 + len(display_fib_all) * 36))
     st.dataframe(
-        display_fib_all.style.format({
-            "LTP (₹)": "₹{:.2f}",
-            "Day Chg %": "{:+.2f}%",
-            "Swing High (₹)": "₹{:.2f}",
-            "Swing Low (₹)": "₹{:.2f}",
-            "50% Fib (₹)": "₹{:.2f}",
-            "0.618 Golden Pocket (₹)": "₹{:.2f}",
-            "Target 1 [-0.272] (₹)": "₹{:.2f}",
-            "Target 2 [-0.618] (₹)": "₹{:.2f}",
-            "Retrace %": "{:.1f}%"
-        }),
+        display_fib_all.style.format(_fib_all_fmt, na_rep="N/A"),
         **get_width_kw(st.dataframe),
         height=h_fib_all,
         hide_index=True
@@ -1149,19 +1214,24 @@ with tab3:
                 "BBW_Contract_Status": "BBW Contraction"
             })
 
+            _tmr_fmt = {
+                "Today Close / LTP (₹)": "₹{:.2f}",
+                "Today Chg %": "{:+.2f}%",
+                "Tomorrow CPR Width %": "{:.3f}%",
+                "Tomorrow CPR Top (₹)": "₹{:.2f}",
+                "Tomorrow Pivot (₹)": "₹{:.2f}",
+                "Tomorrow CPR Bot (₹)": "₹{:.2f}",
+                "Tomorrow Cam H4 (₹)": "₹{:.2f}",
+                "Tomorrow Cam L4 (₹)": "₹{:.2f}",
+                "Today RVOL": "{:.2f}x"
+            }
+            disp_tomorrow = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                disp_tomorrow, source_df=t_df, currency="₹", fmt_dict=_tmr_fmt, col_labels=_s0_app_lbls,
+            )
+
             h_tomorrow = min(500, max(260, 55 + len(disp_tomorrow) * 36))
             st.dataframe(
-                disp_tomorrow.style.format({
-                    "Today Close / LTP (₹)": "₹{:.2f}",
-                    "Today Chg %": "{:+.2f}%",
-                    "Tomorrow CPR Width %": "{:.3f}%",
-                    "Tomorrow CPR Top (₹)": "₹{:.2f}",
-                    "Tomorrow Pivot (₹)": "₹{:.2f}",
-                    "Tomorrow CPR Bot (₹)": "₹{:.2f}",
-                    "Tomorrow Cam H4 (₹)": "₹{:.2f}",
-                    "Tomorrow Cam L4 (₹)": "₹{:.2f}",
-                    "Today RVOL": "{:.2f}x"
-                }),
+                disp_tomorrow.style.format(_tmr_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=h_tomorrow,
                 hide_index=True
@@ -1230,17 +1300,22 @@ with tab3:
 
         if mr1_rows:
             mr1_app_df = pd.DataFrame(mr1_rows).sort_values(by=["Confluences", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
+            mr1_app_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(mr1_app_df, master_df)
+            _mr1_app_fmt = {
+                "Weekly_R1": "₹{:.2f}",
+                "1H_Open": "₹{:.2f}",
+                "1H_High": "₹{:.2f}",
+                "1H_Low": "₹{:.2f}",
+                "1H_Close": "₹{:.2f}",
+                "Entry_Trigger": "₹{:.2f}",
+                "Stop_Loss": "₹{:.2f}",
+                "Risk_%": "{:.2f}%"
+            }
+            mr1_app_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                mr1_app_df, currency="₹", fmt_dict=_mr1_app_fmt, col_labels=_s0_app_lbls,
+            )
             st.dataframe(
-                mr1_app_df.style.format({
-                    "Weekly_R1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
+                mr1_app_df.style.format(_mr1_app_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=min(450, 55 + len(mr1_app_df) * 36)
             )
@@ -1333,17 +1408,22 @@ with tab3:
 
         if ms1_rows:
             ms1_app_df = pd.DataFrame(ms1_rows).sort_values(by=["Confluences", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
+            ms1_app_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(ms1_app_df, master_df)
+            _ms1_app_fmt = {
+                "Weekly_S1": "₹{:.2f}",
+                "1H_Open": "₹{:.2f}",
+                "1H_High": "₹{:.2f}",
+                "1H_Low": "₹{:.2f}",
+                "1H_Close": "₹{:.2f}",
+                "Entry_Trigger": "₹{:.2f}",
+                "Stop_Loss": "₹{:.2f}",
+                "Risk_%": "{:.2f}%"
+            }
+            ms1_app_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                ms1_app_df, currency="₹", fmt_dict=_ms1_app_fmt, col_labels=_s0_app_lbls,
+            )
             st.dataframe(
-                ms1_app_df.style.format({
-                    "Weekly_S1": "₹{:.2f}",
-                    "1H_Open": "₹{:.2f}",
-                    "1H_High": "₹{:.2f}",
-                    "1H_Low": "₹{:.2f}",
-                    "1H_Close": "₹{:.2f}",
-                    "Entry_Trigger": "₹{:.2f}",
-                    "Stop_Loss": "₹{:.2f}",
-                    "Risk_%": "{:.2f}%"
-                }),
+                ms1_app_df.style.format(_ms1_app_fmt, na_rep="N/A"),
                 **get_width_kw(st.dataframe),
                 height=min(450, 55 + len(ms1_app_df) * 36)
             )
@@ -1533,18 +1613,23 @@ with tab4:
             "CPR_Status": "CPR Status"
         })
         
+        _sq_fmt = {
+            "LTP (₹)": "₹{:.2f}",
+            "Day Chg %": "{:+.2f}%",
+            "Bandwidth %": "{:.2f}%",
+            "120D Min Bandwidth %": "{:.2f}%",
+            "Upper Band (₹)": "₹{:.2f}",
+            "SMA20 (₹)": "₹{:.2f}",
+            "Lower Band (₹)": "₹{:.2f}",
+            "RVOL": "{:.2f}x"
+        }
+        disp_squeeze = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_squeeze, source_df=squeeze_df, currency="₹", fmt_dict=_sq_fmt, col_labels=_s0_app_lbls,
+        )
+
         h_sq = min(500, max(260, 55 + len(disp_squeeze) * 36))
         st.dataframe(
-            disp_squeeze.style.format({
-                "LTP (₹)": "₹{:.2f}",
-                "Day Chg %": "{:+.2f}%",
-                "Bandwidth %": "{:.2f}%",
-                "120D Min Bandwidth %": "{:.2f}%",
-                "Upper Band (₹)": "₹{:.2f}",
-                "SMA20 (₹)": "₹{:.2f}",
-                "Lower Band (₹)": "₹{:.2f}",
-                "RVOL": "{:.2f}x"
-            }),
+            disp_squeeze.style.format(_sq_fmt, na_rep="N/A"),
             **get_width_kw(st.dataframe),
             height=h_sq,
             hide_index=True
@@ -1690,21 +1775,25 @@ with tab6:
         ]
         available_exp = [c for c in exp_pricing_cols if c in app_base_df.columns]
         exp_p_df = app_base_df[available_exp].copy() if not app_base_df.empty else pd.DataFrame(columns=available_exp)
+        _exp_fmt = {
+            "Spot_Close": "₹{:.2f}",
+            "Fut_Close": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            "Spot_High": "₹{:.2f}",
+            "Spot_Low": "₹{:.2f}",
+            "Fut_High": "₹{:.2f}",
+            "Fut_Low": "₹{:.2f}",
+            "Fut_Range_Pos": "{:.2f}",
+            "Fut_Basis": "₹{:+.2f}",
+            "Fut_Basis%": "{:+.2f}%"
+        }
+        exp_p_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            exp_p_df, source_df=app_base_df, currency="₹", fmt_dict=_exp_fmt,
+        )
 
         h_exp = min(500, max(260, 55 + len(exp_p_df) * 36))
         st.dataframe(
-            exp_p_df.style.format({
-                "Spot_Close": "₹{:.2f}",
-                "Fut_Close": "₹{:.2f}",
-                "Chg%": "{:+.2f}%",
-                "Spot_High": "₹{:.2f}",
-                "Spot_Low": "₹{:.2f}",
-                "Fut_High": "₹{:.2f}",
-                "Fut_Low": "₹{:.2f}",
-                "Fut_Range_Pos": "{:.2f}",
-                "Fut_Basis": "₹{:+.2f}",
-                "Fut_Basis%": "{:+.2f}%"
-            }),
+            exp_p_df.style.format(_exp_fmt, na_rep="N/A"),
             **get_width_kw(st.dataframe),
             height=h_exp,
             hide_index=True
@@ -1730,31 +1819,36 @@ with tab6:
         "Cam_Status", "BB_Status", "BB_Bandwidth%", "52W_High", "Dist_52W_High%"
     ]].copy()
 
+    _all_fmt = {
+        "LTP": "₹{:.2f}",
+        "Chg%": "{:+.2f}%",
+        "First_1H_Close": "₹{:.2f}",
+        "VWAP": "₹{:.2f}",
+        f_0618: "₹{:.2f}",
+        f_t1: "₹{:.2f}",
+        f_t2: "₹{:.2f}",
+        "RVOL": "{:.2f}x",
+        "W_VAH": "₹{:.2f}",
+        "W_VAL": "₹{:.2f}",
+        "Next_CPR_Width%": "{:.3f}%",
+        "PD_VAH": "₹{:.2f}",
+        "Dist_VAH%": "{:+.2f}%",
+        "PD_VAL": "₹{:.2f}",
+        "Dist_VAL%": "{:+.2f}%",
+        "PD_CPR_Width%": "{:.3f}%",
+        "PD_CPR_Top": "₹{:.2f}",
+        "PD_CPR_Bottom": "₹{:.2f}",
+        "BB_Bandwidth%": "{:.2f}%",
+        "52W_High": "₹{:.2f}",
+        "Dist_52W_High%": "{:+.2f}%"
+    }
+    display_all = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+        display_all, source_df=filter_df, currency="₹", fmt_dict=_all_fmt,
+    )
+
     h_all = min(560, max(300, 55 + len(display_all) * 36))
     st.dataframe(
-        display_all.style.format({
-            "LTP": "₹{:.2f}",
-            "Chg%": "{:+.2f}%",
-            "First_1H_Close": "₹{:.2f}",
-            "VWAP": "₹{:.2f}",
-            f_0618: "₹{:.2f}",
-            f_t1: "₹{:.2f}",
-            f_t2: "₹{:.2f}",
-            "RVOL": "{:.2f}x",
-            "W_VAH": "₹{:.2f}",
-            "W_VAL": "₹{:.2f}",
-            "Next_CPR_Width%": "{:.3f}%",
-            "PD_VAH": "₹{:.2f}",
-            "Dist_VAH%": "{:+.2f}%",
-            "PD_VAL": "₹{:.2f}",
-            "Dist_VAL%": "{:+.2f}%",
-            "PD_CPR_Width%": "{:.3f}%",
-            "PD_CPR_Top": "₹{:.2f}",
-            "PD_CPR_Bottom": "₹{:.2f}",
-            "BB_Bandwidth%": "{:.2f}%",
-            "52W_High": "₹{:.2f}",
-            "Dist_52W_High%": "{:+.2f}%"
-        }),
+        display_all.style.format(_all_fmt, na_rep="N/A"),
         **get_width_kw(st.dataframe),
         height=h_all,
         hide_index=True

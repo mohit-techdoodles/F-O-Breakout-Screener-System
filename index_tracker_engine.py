@@ -21,10 +21,12 @@ import yfinance as yf
 import fibonacci_screener_v2
 import monthly_pivot_engine
 import sector_rotation_engine
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(fibonacci_screener_v2)
 importlib.reload(monthly_pivot_engine)
 importlib.reload(sector_rotation_engine)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from fibonacci_screener_v2 import calculate_fractal_pivots, get_fibonacci_array
 from monthly_pivot_engine import _compute_floor_pivot_dict, calculate_monthly_pivots, standardize_columns
@@ -504,6 +506,8 @@ def evaluate_single_index(
     else:
         ext_1272, ext_1618 = np.nan, np.nan
 
+    idx_30w = dual_30w_sma_gatekeeper_engine.evaluate_index_30w_row(df_daily=df, live_ltp=ltp)
+
     return {
         "Index_Key": index_key,
         "Index_Name": info["name"],
@@ -513,6 +517,9 @@ def evaluate_single_index(
         "Is_Sector": bool(info.get("is_sector", False)),
         "Role": info.get("role", ""),
         "LTP": round(ltp, 2),
+        "Aligned_Regime": idx_30w["aligned_regime"],
+        "Index_30W_SMA": idx_30w["index_30w_sma"],
+        "Index_30W_Dist%": idx_30w["index_30w_dist_pct"],
         "Prev_Close": round(prev_c, 2),
         "Day_High": round(day_h, 2),
         "Day_Low": round(day_l, 2),

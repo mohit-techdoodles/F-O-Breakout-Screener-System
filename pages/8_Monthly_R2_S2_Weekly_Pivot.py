@@ -18,9 +18,11 @@ import streamlit as st
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 import screener_v2_engine
 import mr2_ms2_weekly_pivot_engine
+import dual_30w_sma_gatekeeper_engine
 
 importlib.reload(screener_v2_engine)
 importlib.reload(mr2_ms2_weekly_pivot_engine)
+importlib.reload(dual_30w_sma_gatekeeper_engine)
 
 from screener_v2_engine import fetch_daily_1y_data_v2
 from mr2_ms2_weekly_pivot_engine import scan_universe_mr2_ms2_weekly_pivot
@@ -142,6 +144,8 @@ symbol_search = st.sidebar.text_input(
     placeholder="e.g. RELIANCE, TCS, SBIN..."
 ).strip().upper()
 
+stage0_cfg_mr2 = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="mr2_stage0")
+
 if st.sidebar.button("🔄 Refresh Data", width="stretch"):
     st.cache_data.clear()
     st.rerun()
@@ -164,6 +168,31 @@ with st.spinner(f"⏳ Scanning {len(universe_symbols)} F&O stocks for MR2/MS2 & 
 if df_raw.empty:
     st.warning("No data returned for the selected universe. Please verify internet connectivity or refresh.")
     st.stop()
+
+if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_mr2["primary_regime"]) != "OFF":
+    s0_gates_mr2 = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
+        require_slope=stage0_cfg_mr2["require_slope"]
+    )
+    df_raw, s0_stats_mr2 = dual_30w_sma_gatekeeper_engine.filter_dataframe_by_stage0(
+        df_raw,
+        daily_cache=daily_cache,
+        sector_gates=s0_gates_mr2,
+        primary_regime=stage0_cfg_mr2["primary_regime"],
+        strict_sector_stock_align=stage0_cfg_mr2["strict_align"],
+        require_slope=stage0_cfg_mr2["require_slope"],
+        bypass_30w_early_dist=stage0_cfg_mr2["bypass_early_dist"],
+    )
+    if df_raw.empty:
+        st.warning(
+            f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_mr2['primary_regime']}):** "
+            "No symbols passed both Sector & Stock 30W SMA criteria. Switch Primary Regime to `Off (Show All Stocks)` in the sidebar to view unfiltered stocks."
+        )
+        st.stop()
+    st.info(
+        f"🛡️ **Stage 0 Dual 30W SMA Gatekeeper ({stage0_cfg_mr2['primary_regime']}):** "
+        f"**{s0_stats_mr2['passed_count']}** / {s0_stats_mr2['input_count']} stocks passed 30W alignment "
+        f"(Sector skips: `{s0_stats_mr2['skipped_0a']}`, Stock skips: `{s0_stats_mr2['skipped_0b']}`)."
+    )
 
 
 def _filter_search(df: pd.DataFrame) -> pd.DataFrame:
@@ -252,6 +281,9 @@ with tab1:
         disp_s1["Daily Close / Live (₹)"] = df_s1["Setup1_Daily_Close"].map(_fmt_inr)
         disp_s1["Close vs W-PP %"] = df_s1["Setup1_Dist_WPP%"].map(_fmt_pct)
         disp_s1["Current Week"] = df_s1["Setup1_Week_Label"]
+        disp_s1 = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_s1, source_df=df_s1, currency="₹", preformatted=True,
+        )
 
         st.dataframe(disp_s1, width="stretch", hide_index=True)
 
@@ -276,6 +308,9 @@ with tab1:
                 "Active Weekly PP (₹)": df_mr2_all["Curr_Weekly_PP"].map(_fmt_inr),
                 "Daily Close >= W-PP This Week?": df_mr2_all["Is_Curr_W_WPP_Daily_Match"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
             })
+            d_mr2 = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                d_mr2, source_df=df_mr2_all, currency="₹", preformatted=True,
+            )
             st.dataframe(d_mr2, width="stretch", hide_index=True)
 
 with tab2:
@@ -302,6 +337,9 @@ with tab2:
         disp_s2["Daily Close / Live (₹)"] = df_s2["Setup2_Week_Close"].map(_fmt_inr)
         disp_s2["Close vs W-PP %"] = df_s2["Setup2_Dist_WPP%"].map(_fmt_pct)
         disp_s2["Current Week"] = df_s2["Setup2_Week_Label"]
+        disp_s2 = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_s2, source_df=df_s2, currency="₹", preformatted=True,
+        )
 
         st.dataframe(disp_s2, width="stretch", hide_index=True)
 
@@ -328,4 +366,7 @@ with tab2:
                 "Active Weekly PP (₹)": df_ms2_all["Curr_Weekly_PP"].map(_fmt_inr),
                 "Daily Close >= W-PP This Week?": df_ms2_all["Is_Curr_W_WPP_Daily_Match"].map(lambda x: "✅ Yes" if x else "⏳ Below W-PP"),
             })
+            d_ms2 = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                d_ms2, source_df=df_ms2_all, currency="₹", preformatted=True,
+            )
             st.dataframe(d_ms2, width="stretch", hide_index=True)
