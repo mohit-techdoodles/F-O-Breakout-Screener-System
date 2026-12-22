@@ -765,7 +765,7 @@ def save_rotation_parquet(
     out["_meta_bull_min"] = cfg.bullish_breadth_min
     out["_meta_bear_max"] = cfg.bearish_breadth_max
     out["_meta_cached_ist_date"] = _current_ist_session_target()
-    out["_meta_schema_v"] = 2
+    out["_meta_schema_v"] = 3
     out.to_parquet(path, index=False)
     return path
 
@@ -785,7 +785,7 @@ def load_rotation_parquet(
         return None
     try:
         df = pd.read_parquet(path)
-        if df.empty or "_meta_cached_ist_date" not in df.columns or "_meta_schema_v" not in df.columns:
+        if df.empty or "_meta_cached_ist_date" not in df.columns or "_meta_schema_v" not in df.columns or int(df["_meta_schema_v"].iloc[0]) < 3:
             return None
 
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -825,7 +825,8 @@ def run_sector_rotation_pipeline(
     use_parquet_cache: bool = True,
     force_refresh: bool = False,
     parquet_path: Optional[Path] = None,
-    require_30w_slope: bool = False,
+    require_30w_slope: bool = True,
+    slope_threshold_pct: float = 0.25,
     bypass_30w_early_dist: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -860,6 +861,7 @@ def run_sector_rotation_pipeline(
     sector_gates = d30w.evaluate_sector_30w_gates(
         sector_closes=sector_closes,
         require_slope=require_30w_slope,
+        slope_threshold_pct=slope_threshold_pct,
         is_backtest=False,
     )
     if use_parquet_cache and sector_gates:
@@ -868,6 +870,7 @@ def run_sector_rotation_pipeline(
                 sector_gates,
                 benchmark_ticker=cfg.benchmark_ticker,
                 require_slope=require_30w_slope,
+                slope_threshold_pct=slope_threshold_pct,
             )
         except Exception:
             pass

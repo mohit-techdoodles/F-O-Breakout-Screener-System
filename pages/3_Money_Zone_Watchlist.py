@@ -280,12 +280,13 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key, s0_regime="Both", s0_strict=True, s0_slope=False, s0_bypass=False):
+def get_v2_data(syms, tf, b_key, s0_regime="Both", s0_strict=True, s0_slope=True, s0_slope_thr=0.25, s0_bypass=False):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
     s0_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
-        require_slope=s0_slope
+        require_slope=s0_slope,
+        slope_threshold_pct=s0_slope_thr,
     ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(s0_regime) != "OFF" else {}
     return fetch_universe_data_v2(
         syms,
@@ -297,6 +298,7 @@ def get_v2_data(syms, tf, b_key, s0_regime="Both", s0_strict=True, s0_slope=Fals
         stage0_primary_regime=s0_regime,
         stage0_strict_align=s0_strict,
         stage0_require_slope=s0_slope,
+        stage0_slope_threshold_pct=s0_slope_thr,
         stage0_bypass_early_dist=s0_bypass,
         stage0_sector_gates=s0_gates,
     )
@@ -320,6 +322,7 @@ with st.spinner(f"Loading market data for {len(selected_symbols)} F&O symbols (S
         s0_regime=stage0_cfg_mz["primary_regime"],
         s0_strict=stage0_cfg_mz["strict_align"],
         s0_slope=stage0_cfg_mz["require_slope"],
+        s0_slope_thr=stage0_cfg_mz["slope_threshold_pct"],
         s0_bypass=stage0_cfg_mz["bypass_early_dist"],
     )
 

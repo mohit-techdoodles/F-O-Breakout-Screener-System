@@ -459,7 +459,8 @@ if master_df.empty:
 
 if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF":
     s0_gates_v1 = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
-        require_slope=stage0_cfg_v1["require_slope"]
+        require_slope=stage0_cfg_v1["require_slope"],
+        slope_threshold_pct=stage0_cfg_v1["slope_threshold_pct"],
     )
     master_df, s0_stats_v1 = dual_30w_sma_gatekeeper_engine.filter_dataframe_by_stage0(
         master_df,
@@ -468,6 +469,7 @@ if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["prima
         primary_regime=stage0_cfg_v1["primary_regime"],
         strict_sector_stock_align=stage0_cfg_v1["strict_align"],
         require_slope=stage0_cfg_v1["require_slope"],
+        slope_threshold_pct=stage0_cfg_v1["slope_threshold_pct"],
         bypass_30w_early_dist=stage0_cfg_v1["bypass_early_dist"],
     )
     if master_df.empty:
@@ -481,6 +483,9 @@ if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["prima
         f"**{s0_stats_v1['passed_count']}** / {s0_stats_v1['input_count']} stocks passed 30W alignment "
         f"(Sector skips: `{s0_stats_v1['skipped_0a']}`, Stock skips: `{s0_stats_v1['skipped_0b']}`)."
     )
+
+v1_breadth = dual_30w_sma_gatekeeper_engine.compute_market_breadth_throttle(base_meta.get("daily_cache", {}))
+dual_30w_sma_gatekeeper_engine.render_market_pulse_banner(v1_breadth)
 
 # Instant in-memory filter execution (< 1ms)
 all_df, bull_df, bear_df, meta = apply_screener_filters(
@@ -1662,6 +1667,7 @@ with tab5:
     chart_data = get_single_stock_chart_data(chart_sym, timeframe=timeframe, intraday_df=intra_cached, daily_df=daily_cached)
     if chart_data and not chart_data["prev_df"].empty and not chart_data["curr_df"].empty:
         stock_row = all_df[all_df["Symbol"] == chart_sym].iloc[0]
+        dual_30w_sma_gatekeeper_engine.render_stage0_deep_dive_warnings(stock_row)
         
         fig = create_breakout_chart(
             symbol=chart_sym,

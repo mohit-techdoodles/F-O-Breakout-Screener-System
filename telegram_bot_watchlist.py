@@ -98,6 +98,7 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
         "pending_input_mode": {},
         "sent_matches_by_date": {},
         "fired_exact_slots": [],
+        "unconfirmed_week_tracker": {},
         "last_update_id": 0,
         "updated_at_ist": "",
     }
@@ -129,6 +130,8 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
                 if isinstance(keys_v, list):
                     sent_map[str(dt_k)] = [str(x) for x in keys_v]
         fired_slots = [str(x) for x in (raw.get("fired_exact_slots") or []) if str(x).strip()]
+        raw_tracker = raw.get("unconfirmed_week_tracker")
+        tracker_map = dict(raw_tracker) if isinstance(raw_tracker, dict) else {}
         return {
             "watchlist_symbols": _clean_symbol_list(raw.get("watchlist_symbols", [])),
             "chat_watchlists": chat_wl,
@@ -136,6 +139,7 @@ def load_telegram_watchlist_config(config_path: Optional[Path] = None) -> Dict[s
             "pending_input_mode": pending_map,
             "sent_matches_by_date": sent_map,
             "fired_exact_slots": fired_slots,
+            "unconfirmed_week_tracker": tracker_map,
             "last_update_id": int(raw.get("last_update_id", 0) or 0),
             "updated_at_ist": str(raw.get("updated_at_ist", "")),
         }
@@ -162,6 +166,7 @@ def _state_signature(payload: Dict[str, Any]) -> str:
         "authorized_chat_ids": payload.get("authorized_chat_ids", []),
         "sent_matches_by_date": payload.get("sent_matches_by_date", {}),
         "fired_exact_slots": payload.get("fired_exact_slots", []),
+        "unconfirmed_week_tracker": payload.get("unconfirmed_week_tracker", {}),
         "last_update_id": payload.get("last_update_id", 0),
     }
     return json.dumps(core, sort_keys=True)
@@ -265,6 +270,13 @@ def save_telegram_watchlist_config(
     raw_slots = cfg.get("fired_exact_slots") or []
     pruned_slots = [str(x) for x in raw_slots if str(x).startswith(today_str)]
 
+    raw_tracker = cfg.get("unconfirmed_week_tracker") or {}
+    pruned_tracker: Dict[str, Any] = {}
+    if isinstance(raw_tracker, dict):
+        for wk_k in sorted(raw_tracker.keys(), reverse=True)[:2]:
+            if isinstance(raw_tracker[wk_k], dict):
+                pruned_tracker[str(wk_k)] = dict(raw_tracker[wk_k])
+
     clean_payload = {
         "watchlist_symbols": _clean_symbol_list(cfg.get("watchlist_symbols", [])),
         "chat_watchlists": {
@@ -279,6 +291,7 @@ def save_telegram_watchlist_config(
         },
         "sent_matches_by_date": pruned_sent,
         "fired_exact_slots": pruned_slots,
+        "unconfirmed_week_tracker": pruned_tracker,
         "last_update_id": int(cfg.get("last_update_id", 0) or 0),
         "updated_at_ist": now_ist,
     }
@@ -2046,6 +2059,17 @@ def run_telegram_polling_loop(
                 except Exception as ih_exc:
                     print(f"[option_a_worker] 10:16 IH error: {ih_exc}")
 
+            # 1B. Exact Friday 03:15 PM IST — Weekly Lock Summary (re-evaluates mid-week UNCONFIRMED tickers)
+            wlock_slot = f"{today_str}_15:15_WEEKLY_LOCK"
+            if auto_schedule and now_dt.weekday() == 4 and _match_exact_slot_window(now_dt, "15:15") and wlock_slot not in fired_slots:
+                _mark_slot_fired(wlock_slot)
+                print(f"[option_a_worker] Triggering Friday 15:15 IST Weekly Lock summary ({now_dt.strftime('%H:%M:%S')})...")
+                try:
+                    wl_res = law.run_friday_weekly_lock_scan(send_alert=True, skip_holiday_check=True, config_path=config_path)
+                    print(f"[option_a_worker] 15:15 Weekly Lock done: confirmed={wl_res.get('confirmed_count')} failed={wl_res.get('failed_count')} dispatched={wl_res.get('dispatched')}")
+                except Exception as wl_exc:
+                    print(f"[option_a_worker] 15:15 Weekly Lock error: {wl_exc}")
+
             # 2. Exact 03:35 PM IST — EOD Swing Top X Setups
             eod_slot = f"{today_str}_15:35_EOD"
             if auto_schedule and _match_exact_slot_window(now_dt, "15:35") and eod_slot not in fired_slots:
@@ -2113,6 +2137,7 @@ def run_telegram_polling_loop(
         today_str = str(now_ist.date())
         exact_due = (
             (auto_schedule and _match_exact_slot_window(now_ist, "10:16") and f"{today_str}_10:16_IH" not in fired_slots)
+            or (auto_schedule and now_ist.weekday() == 4 and _match_exact_slot_window(now_ist, "15:15") and f"{today_str}_15:15_WEEKLY_LOCK" not in fired_slots)
             or (auto_schedule and _match_exact_slot_window(now_ist, "15:35") and f"{today_str}_15:35_EOD" not in fired_slots)
             or (with_email and any(_match_exact_slot_window(now_ist, h) and f"{today_str}_{h}_EMAIL" not in fired_slots for h in schedule_times_ist))
         )

@@ -318,7 +318,8 @@ def evaluate_index_universe_v2(
     df_benchmark: Optional[pd.DataFrame] = None,
     benchmark_name: str = "NIFTY_TOTAL_MARKET",
     stage0_primary_regime: str = "Both",
-    stage0_require_slope: bool = False,
+    stage0_require_slope: bool = True,
+    stage0_slope_threshold_pct: float = 0.25,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Runs the complete 13-category Fibonacci, Confluence & Swing Optimization pipeline
@@ -385,6 +386,7 @@ def evaluate_index_universe_v2(
             live_ltp=ltp,
             primary_regime=stage0_primary_regime,
             require_slope=stage0_require_slope,
+            slope_threshold_pct=stage0_slope_threshold_pct,
         )
         if stage0_active and not idx_30w["passed"]:
             stage0_skipped += 1
@@ -829,7 +831,8 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
     precomputed_maps: Optional[Dict[str, Any]] = None,
     stage0_primary_regime: str = "Off",
     stage0_strict_align: bool = True,
-    stage0_require_slope: bool = False,
+    stage0_require_slope: bool = True,
+    stage0_slope_threshold_pct: float = 0.25,
     stage0_bypass_early_dist: bool = False,
 ) -> pd.DataFrame:
     """
@@ -870,6 +873,7 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
 
     sector_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
         require_slope=stage0_require_slope,
+        slope_threshold_pct=stage0_slope_threshold_pct,
     ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF" else {}
     s0_active_t3 = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_primary_regime) != "OFF"
 
@@ -909,6 +913,7 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
             primary_regime=stage0_primary_regime if s0_active_t3 else "Both",
             strict_sector_stock_align=stage0_strict_align,
             require_slope=stage0_require_slope,
+            slope_threshold_pct=stage0_slope_threshold_pct,
             bypass_30w_early_dist=stage0_bypass_early_dist,
             live_ltp=ltp_val,
         )

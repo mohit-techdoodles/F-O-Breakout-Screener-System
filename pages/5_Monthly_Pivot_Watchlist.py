@@ -235,7 +235,8 @@ if df_raw.empty:
 
 if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_mp["primary_regime"]) != "OFF":
     s0_gates_mp = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
-        require_slope=stage0_cfg_mp["require_slope"]
+        require_slope=stage0_cfg_mp["require_slope"],
+        slope_threshold_pct=stage0_cfg_mp["slope_threshold_pct"],
     )
     df_raw, s0_stats_mp = dual_30w_sma_gatekeeper_engine.filter_dataframe_by_stage0(
         df_raw,
@@ -244,6 +245,7 @@ if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_mp["prima
         primary_regime=stage0_cfg_mp["primary_regime"],
         strict_sector_stock_align=stage0_cfg_mp["strict_align"],
         require_slope=stage0_cfg_mp["require_slope"],
+        slope_threshold_pct=stage0_cfg_mp["slope_threshold_pct"],
         bypass_30w_early_dist=stage0_cfg_mp["bypass_early_dist"],
     )
     if df_raw.empty:

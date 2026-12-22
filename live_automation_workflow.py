@@ -14,6 +14,7 @@ import argparse
 import datetime
 import html
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from screener_v2_engine import (
     fetch_intraday_data_v2,
     fetch_universe_data_v2,
 )
+import dual_30w_sma_gatekeeper_engine
 from swing_optimization_filters import fetch_benchmark_daily_data
 from sector_rotation_engine import RotationConfig, apply_sector_gatekeeper, run_sector_rotation_pipeline
 import monday_r1_rejection_scanner
@@ -264,7 +266,16 @@ def run_intraday_ih_scan(
     if raw_df.empty:
         return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
 
+    try:
+        record_midweek_unconfirmed_tickers(raw_df, now_ist=now_ist)
+    except Exception:
+        pass
+
     daily_map = _build_per_symbol_daily_map(d_1y, syms)
+    try:
+        record_midweek_unconfirmed_tickers(raw_df, now_ist=now_ist)
+    except Exception:
+        pass
     enriched = enrich_screener_v2_with_risk_layer(
         raw_df,
         daily_cache=daily_map,
@@ -362,6 +373,11 @@ def run_eod_swing_scan(
         return {"status": "no_data", "date": str(now_ist.date()), "setups": []}
 
     try:
+        record_midweek_unconfirmed_tickers(raw_df, now_ist=now_ist)
+    except Exception:
+        pass
+
+    try:
         rot_res = run_sector_rotation_pipeline(
             cfg=RotationConfig(),
             daily_stock_data=d_1y,
@@ -373,6 +389,10 @@ def run_eod_swing_scan(
         pass
 
     daily_map = _build_per_symbol_daily_map(d_1y, syms)
+    try:
+        record_midweek_unconfirmed_tickers(raw_df, now_ist=now_ist)
+    except Exception:
+        pass
     enriched = enrich_screener_v2_with_risk_layer(
         raw_df,
         daily_cache=daily_map,
@@ -488,6 +508,193 @@ def run_combined_scan(
     }
 
 
+def record_midweek_unconfirmed_tickers(
+    raw_df: Optional[pd.DataFrame],
+    now_ist: Optional[datetime.datetime] = None,
+    config_path: Optional[Path] = None,
+) -> int:
+    """Persist symbols flagged UNCONFIRMED_BULL / UNCONFIRMED_BEAR Mon-Thu for Friday 15:15 IST Weekly Lock."""
+    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+        return 0
+    if "Weekly_Confirm_Status" not in raw_df.columns or "Symbol" not in raw_df.columns:
+        return 0
+
+    dt_ist = now_ist or datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if dt_ist.weekday() >= 4:
+        return 0
+
+    unconf = raw_df[raw_df["Weekly_Confirm_Status"].astype(str).isin(("UNCONFIRMED_BULL", "UNCONFIRMED_BEAR"))]
+    if unconf.empty:
+        return 0
+
+    iso_y, iso_w, _ = dt_ist.isocalendar()
+    week_key = f"{iso_y}-W{iso_w:02d}"
+    cfg = telegram_bot_watchlist.load_telegram_watchlist_config(config_path=config_path)
+    tracker = cfg.setdefault("unconfirmed_week_tracker", {})
+    wk_map = tracker.setdefault(week_key, {})
+    added = 0
+    for _, row in unconf.iterrows():
+        sym = str(row.get("Symbol", "")).replace(".NS", "").strip().upper()
+        if not sym:
+            continue
+        wk_map[sym] = {
+            "status": str(row.get("Weekly_Confirm_Status")),
+            "sma_30w": float(row.get("Stock_30W_SMA", 0.0)) if pd.notna(row.get("Stock_30W_SMA")) else None,
+            "ltp": float(row.get("LTP", 0.0)) if pd.notna(row.get("LTP")) else None,
+            "recorded_date": str(dt_ist.date()),
+        }
+        added += 1
+    if added > 0:
+        telegram_bot_watchlist.save_telegram_watchlist_config(cfg, config_path=config_path)
+    return added
+
+
+def run_friday_weekly_lock_scan(
+    universe_symbols: Optional[List[str]] = None,
+    send_alert: bool = True,
+    skip_holiday_check: bool = False,
+    precomputed_bundle: Optional[Dict[str, Any]] = None,
+    config_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Spec Section 7.2 (Friday 3:15 PM IST Weekly Lock Alert):
+    Re-evaluates tickers flagged UNCONFIRMED earlier in the week (plus active crossers)
+    and dispatches a summary separating confirmed holds into the weekly close vs failed traps.
+    """
+    now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if not skip_holiday_check and not is_nse_trading_day(now_ist.date()):
+        return {"status": "skipped_holiday", "date": str(now_ist.date()), "confirmed_count": 0, "failed_count": 0, "dispatched": False}
+
+    iso_y, iso_w, _ = now_ist.isocalendar()
+    week_key = f"{iso_y}-W{iso_w:02d}"
+    cfg = telegram_bot_watchlist.load_telegram_watchlist_config(config_path=config_path)
+    tracked_week = (cfg.get("unconfirmed_week_tracker") or {}).get(week_key, {})
+    tracked_syms = [str(k).upper() for k in tracked_week.keys()]
+
+    syms = universe_symbols if universe_symbols is not None else get_fo_universe()
+    scan_syms = list(dict.fromkeys([str(s).strip().upper() for s in syms] + tracked_syms))
+
+    if precomputed_bundle is not None:
+        d_1y = precomputed_bundle.get("d_1y", pd.DataFrame())
+        raw_df = precomputed_bundle.get("raw_df", pd.DataFrame())
+    else:
+        d_1y = fetch_daily_1y_data_v2(scan_syms)
+        raw_df = pd.DataFrame()
+
+    daily_map = _build_per_symbol_daily_map(d_1y, scan_syms)
+    ltp_map: Dict[str, float] = {}
+    if isinstance(raw_df, pd.DataFrame) and not raw_df.empty and "Symbol" in raw_df.columns and "LTP" in raw_df.columns:
+        for _, r in raw_df.iterrows():
+            if pd.notna(r.get("LTP")):
+                ltp_map[str(r["Symbol"]).strip().upper()] = float(r["LTP"])
+
+    confirmed_holds: List[Dict[str, Any]] = []
+    failed_traps: List[Dict[str, Any]] = []
+    still_unconfirmed: List[Dict[str, Any]] = []
+
+    eval_syms = tracked_syms if tracked_syms else scan_syms
+    for sym in eval_syms:
+        df_d = daily_map.get(sym)
+        if df_d is None or not isinstance(df_d, pd.DataFrame) or df_d.empty or "Close" not in df_d.columns:
+            continue
+        live_ltp = ltp_map.get(sym)
+        curr_px = float(live_ltp) if live_ltp else float(pd.to_numeric(df_d["Close"], errors="coerce").dropna().iloc[-1])
+        gate = dual_30w_sma_gatekeeper_engine.evaluate_30w_ma_gatekeeper(df_d, require_slope=False, live_ltp=live_ltp)
+        sma_val = gate.get("stock_30w_sma")
+        dist_pct = gate.get("stock_30w_dist_pct")
+        if pd.isna(sma_val):
+            continue
+
+        prior_info = tracked_week.get(sym, {})
+        prior_status = str(prior_info.get("status", ""))
+        item = {
+            "symbol": sym,
+            "ltp": round(curr_px, 2),
+            "sma_30w": float(sma_val),
+            "dist_pct": float(dist_pct) if pd.notna(dist_pct) else 0.0,
+            "prior_status": prior_status or "LIVE_SCAN",
+        }
+        if prior_status == "UNCONFIRMED_BULL":
+            if curr_px > float(sma_val):
+                item["outcome"] = "HOLD_BULL (>30W)"
+                confirmed_holds.append(item)
+            else:
+                item["outcome"] = "FAILED_BULL_TRAP (<30W)"
+                failed_traps.append(item)
+        elif prior_status == "UNCONFIRMED_BEAR":
+            if curr_px < float(sma_val):
+                item["outcome"] = "HOLD_BEAR (<30W)"
+                confirmed_holds.append(item)
+            else:
+                item["outcome"] = "FAILED_BEAR_TRAP (>30W)"
+                failed_traps.append(item)
+        else:
+            cc = dual_30w_sma_gatekeeper_engine.evaluate_weekly_confirmation_and_chop(df_d, live_ltp=live_ltp)
+            st_lbl = cc.get("weekly_confirm_status", "")
+            if st_lbl in ("UNCONFIRMED_BULL", "UNCONFIRMED_BEAR"):
+                item["outcome"] = st_lbl
+                still_unconfirmed.append(item)
+
+    lines = [
+        f"<b>🔒 Friday 3:15 PM IST Weekly Lock Summary ({now_ist.strftime('%d %b %Y')} • {week_key})</b>",
+        "",
+        f"<b>✅ Confirmed Holding Into Weekly Close ({len(confirmed_holds)}):</b>",
+    ]
+    if confirmed_holds:
+        for it in confirmed_holds[:20]:
+            lines.append(
+                f"• <b>{html.escape(it['symbol'])}</b> — ₹{it['ltp']:,.2f} vs 30W ₹{it['sma_30w']:,.2f} "
+                f"({it['dist_pct']:+.2f}%) | {html.escape(it['outcome'])}"
+            )
+    else:
+        lines.append("• None from tracked mid-week UNCONFIRMED crossovers.")
+
+    lines.extend(["", f"<b>⚠️ Failed / Reclaimed Traps ({len(failed_traps)}):</b>"])
+    if failed_traps:
+        for it in failed_traps[:20]:
+            lines.append(
+                f"• <b>{html.escape(it['symbol'])}</b> — ₹{it['ltp']:,.2f} vs 30W ₹{it['sma_30w']:,.2f} "
+                f"({it['dist_pct']:+.2f}%) | {html.escape(it['outcome'])}"
+            )
+    else:
+        lines.append("• No failed mid-week crossovers.")
+
+    if still_unconfirmed:
+        lines.extend(["", f"<b>⏳ Late-Week Crossovers Near Close ({len(still_unconfirmed)}):</b>"])
+        for it in still_unconfirmed[:15]:
+            lines.append(
+                f"• <b>{html.escape(it['symbol'])}</b> — ₹{it['ltp']:,.2f} ({it['dist_pct']:+.2f}%) | {html.escape(it['outcome'])}"
+            )
+
+    msg_text = "\n".join(lines)
+    dispatched = False
+    if send_alert:
+        bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        if not bot_token:
+            raise EnvironmentError("TELEGRAM_BOT_TOKEN environment variable must be set.")
+        targets = telegram_bot_watchlist._resolve_target_chat_ids(cfg, bot_token=bot_token)
+        if not targets:
+            raise EnvironmentError("TELEGRAM_CHAT_ID or at least one /start-registered Telegram chat is required.")
+        chunks = telegram_bot_watchlist._chunk_html_lines(lines) if hasattr(telegram_bot_watchlist, "_chunk_html_lines") else [msg_text]
+        for cid in targets:
+            if telegram_bot_watchlist.send_telegram_raw_messages(chunks, chat_id=cid, bot_token=bot_token):
+                dispatched = True
+
+    return {
+        "status": "ok",
+        "date": str(now_ist.date()),
+        "week_key": week_key,
+        "confirmed_count": len(confirmed_holds),
+        "failed_count": len(failed_traps),
+        "still_unconfirmed_count": len(still_unconfirmed),
+        "confirmed_holds": confirmed_holds,
+        "failed_traps": failed_traps,
+        "still_unconfirmed": still_unconfirmed,
+        "message": msg_text,
+        "dispatched": dispatched,
+    }
+
+
 def run_telegram_two_scenario_job(
     universe_symbols: Optional[List[str]] = None,
     send_alert: bool = True,
@@ -529,6 +736,7 @@ def main():
             "intraday_ih_and_email",
             "eod_swing_and_email",
             "telegram_two_scenario_70_75",
+            "friday_weekly_lock",
             "option_a_worker",
             "render_free_worker",
         ],
@@ -603,6 +811,22 @@ def main():
         if isinstance(m_df, pd.DataFrame) and not m_df.empty:
             for _, r in m_df.iterrows():
                 print(f"  - {r['Symbol']} | {r['Matched_Fields']} | Spot={r['Spot_Close']} | Fut={r['Fut_Close']}")
+        return
+
+    if args.job == "friday_weekly_lock":
+        syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
+        res = run_friday_weekly_lock_scan(
+            universe_symbols=syms,
+            send_alert=not args.dry_run,
+            skip_holiday_check=args.dry_run,
+        )
+        print(
+            f"[friday_weekly_lock] status={res.get('status')} date={res.get('date')} "
+            f"confirmed={res.get('confirmed_count', 0)} failed={res.get('failed_count', 0)} "
+            f"dispatched={res.get('dispatched', False)}"
+        )
+        if res.get("message"):
+            print(res["message"])
         return
 
     syms = TOP_30_LIQUID if args.top30 else get_fo_universe()

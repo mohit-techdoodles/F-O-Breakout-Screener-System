@@ -1066,6 +1066,9 @@ def fetch_universe_data_v2(
     stage0_primary_regime = str(kwargs.get("stage0_primary_regime", "Off"))
     stage0_strict_align = bool(kwargs.get("stage0_strict_align", dual_30w_sma_gatekeeper_engine.DEFAULT_STRICT_SECTOR_STOCK_ALIGN))
     stage0_require_slope = bool(kwargs.get("stage0_require_slope", dual_30w_sma_gatekeeper_engine.DEFAULT_REQUIRE_SLOPE))
+    stage0_slope_lookback = int(kwargs.get("stage0_slope_lookback", dual_30w_sma_gatekeeper_engine.DEFAULT_SLOPE_LOOKBACK_WEEKS))
+    stage0_slope_threshold_pct = float(kwargs.get("stage0_slope_threshold_pct", dual_30w_sma_gatekeeper_engine.DEFAULT_SLOPE_THRESHOLD_PCT))
+    stage0_chop_band_pct = float(kwargs.get("stage0_chop_band_pct", dual_30w_sma_gatekeeper_engine.DEFAULT_CHOP_BAND_PCT))
     stage0_bypass_early_dist = bool(kwargs.get("stage0_bypass_early_dist", dual_30w_sma_gatekeeper_engine.DEFAULT_BYPASS_EARLY_DIST))
     stage0_overextended_pct = float(kwargs.get("stage0_overextended_pct", dual_30w_sma_gatekeeper_engine.DEFAULT_OVEREXTENDED_PCT))
     stage0_sector_gates = kwargs.get("stage0_sector_gates")
@@ -1075,9 +1078,31 @@ def fetch_universe_data_v2(
         try:
             stage0_sector_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
                 require_slope=stage0_require_slope,
+                slope_lookback_weeks=stage0_slope_lookback,
+                slope_threshold_pct=stage0_slope_threshold_pct,
             )
         except Exception:
             stage0_sector_gates = {}
+
+    # Spec Section 6 & 8: Compute full-universe Market Breadth (% > 30W SMA) BEFORE Stage 0 skips
+    breadth_daily_map: Dict[str, pd.DataFrame] = {}
+    breadth_ltp_map: Dict[str, float] = {}
+    for _bt in yf_tickers:
+        _bsym = ticker_to_sym.get(_bt, _bt)
+        _bd = _slice_ticker_frame(df_1y, _bt, single_ticker_universe=(len(yf_tickers) == 1))
+        if _bd is not None and not _bd.empty:
+            breadth_daily_map[_bsym] = _bd
+        _bi = _slice_ticker_frame(df_intraday, _bt, single_ticker_universe=(len(yf_tickers) == 1))
+        if _bi is not None and not _bi.empty:
+            _ccol = "Close" if "Close" in _bi.columns else _bi.columns[3]
+            try:
+                breadth_ltp_map[_bsym] = float(_bi[_ccol].iloc[-1])
+            except Exception:
+                pass
+    market_breadth_info = dual_30w_sma_gatekeeper_engine.compute_market_breadth_throttle(
+        breadth_daily_map,
+        live_ltp_map=breadth_ltp_map,
+    )
 
     stage0_skipped_0a = 0
     stage0_skipped_0b = 0
@@ -1099,8 +1124,11 @@ def fetch_universe_data_v2(
                 primary_regime=stage0_primary_regime,
                 strict_sector_stock_align=True,
                 require_slope=stage0_require_slope,
+                slope_lookback_weeks=stage0_slope_lookback,
+                slope_threshold_pct=stage0_slope_threshold_pct,
                 overextended_pct=stage0_overextended_pct,
                 bypass_30w_early_dist=stage0_bypass_early_dist,
+                chop_band_pct=stage0_chop_band_pct,
                 sector_quadrants=stage0_sector_quadrants,
             )
             if quick_0a.get("skip_stage") == "STAGE_0A":
@@ -1139,8 +1167,11 @@ def fetch_universe_data_v2(
             primary_regime=stage0_primary_regime,
             strict_sector_stock_align=stage0_strict_align,
             require_slope=stage0_require_slope,
+            slope_lookback_weeks=stage0_slope_lookback,
+            slope_threshold_pct=stage0_slope_threshold_pct,
             overextended_pct=stage0_overextended_pct,
             bypass_30w_early_dist=stage0_bypass_early_dist,
+            chop_band_pct=stage0_chop_band_pct,
             live_ltp=ltp_stage0,
             sector_quadrants=stage0_sector_quadrants,
         )
@@ -1668,17 +1699,31 @@ def fetch_universe_data_v2(
             "Stage3_Vol_Ratio": stage3["stage3_vol_ratio"],
             "Stage3_EMA50_Slope%": stage3["stage3_ema50_slope_pct"],
             "Stage3_Day_Drop%": stage3["stage3_day_drop_pct"],
-            # Stage 0: Dual 30-Week SMA Primary Gatekeeper
+            # Stage 0: Dual 30-Week SMA Primary Gatekeeper & Sections 6-7 Telemetry
             "Aligned_Regime": stage0_info["aligned_regime"],
             "Stock_30W_SMA": stage0_info["stock_30w_sma"],
             "Stock_30W_Dist%": stage0_info["stock_30w_dist_pct"],
             "Stock_30W_Slope": stage0_info["slope"],
+            "Stock_30W_Slope%": stage0_info["stock_30w_slope_pct"],
             "Is_Extended": stage0_info["is_extended"],
             "Extended_Flag": stage0_info["extended_flag"],
             "Sector_30W_Regime": stage0_info["sector_30w_regime"],
             "Sector_30W_Dist%": stage0_info["sector_30w_dist_pct"],
             "Stage0_Matrix_Verdict": stage0_info["stage0_verdict"],
             "Stage0_Early_Dist_Override": stage0_info["early_dist_override"],
+            "Weekly_Confirm_Status": stage0_info["weekly_confirm_status"],
+            "Weekly_Confirm_Warning": stage0_info["warning_msg"],
+            "Stage0_Score_Penalty": stage0_info["score_penalty"],
+            "Stage0_Size_Cap": stage0_info["size_cap"],
+            "Is_Chop_Zone": stage0_info["is_chop_zone"],
+            "Chop_Zone_Badge": stage0_info["chop_badge"],
+            "Chop_Flips_4W": stage0_info["flips_4w"],
+            "Weeks_Since_30W_Cross": stage0_info["weeks_since_30w_cross"],
+            "Freshness_Tag": stage0_info["freshness_tag"],
+            "ATR%_14D": stage0_info["atr_pct"],
+            "ATR_Sweet_Spot": stage0_info["atr_sweet_spot"],
+            "UD_Vol_Ratio_50D": stage0_info["ud_vol_ratio_50d"],
+            "Vol_Accum_OK": stage0_info["vol_accum_ok"],
         })
 
     if not records:
@@ -1688,6 +1733,9 @@ def fetch_universe_data_v2(
             "stage0_active": stage0_active,
             "stage0_skipped_0a": stage0_skipped_0a,
             "stage0_skipped_0b": stage0_skipped_0b,
+            "market_breadth": market_breadth_info,
+            "fno_breadth_pct": market_breadth_info.get("fno_breadth_pct", np.nan),
+            "breadth_regime": market_breadth_info.get("breadth_regime", "UNKNOWN"),
             "intraday_cache": intraday_cache,
             "daily_cache": daily_cache
         }
@@ -1699,6 +1747,9 @@ def fetch_universe_data_v2(
         "stage0_active": stage0_active,
         "stage0_skipped_0a": stage0_skipped_0a,
         "stage0_skipped_0b": stage0_skipped_0b,
+        "market_breadth": market_breadth_info,
+        "fno_breadth_pct": market_breadth_info.get("fno_breadth_pct", np.nan),
+        "breadth_regime": market_breadth_info.get("breadth_regime", "UNKNOWN"),
         "intraday_cache": intraday_cache,
         "daily_cache": daily_cache
     }

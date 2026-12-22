@@ -253,7 +253,8 @@ def get_evaluated_indices_cached(
     tf: str,
     b_key: str,
     s0_regime: str = "Both",
-    s0_slope: bool = False,
+    s0_slope: bool = True,
+    s0_slope_thr: float = 0.25,
 ):
     intra_map, daily_map = get_index_live_cached(keys_tuple, tf)
     bench_1y = get_benchmark_1y_cached(b_key)
@@ -266,6 +267,7 @@ def get_evaluated_indices_cached(
         benchmark_name=b_key,
         stage0_primary_regime=s0_regime,
         stage0_require_slope=s0_slope,
+        stage0_slope_threshold_pct=s0_slope_thr,
     )
 
 
@@ -288,7 +290,8 @@ def get_sector_top3_enriched_cached(
     b_key: str,
     s0_regime: str = "Both",
     s0_strict: bool = True,
-    s0_slope: bool = False,
+    s0_slope: bool = True,
+    s0_slope_thr: float = 0.25,
     s0_bypass: bool = False,
 ) -> pd.DataFrame:
     top3_base = get_sector_top3_rankings_cached()
@@ -308,6 +311,7 @@ def get_sector_top3_enriched_cached(
         stage0_primary_regime=s0_regime,
         stage0_strict_align=s0_strict,
         stage0_require_slope=s0_slope,
+        stage0_slope_threshold_pct=s0_slope_thr,
         stage0_bypass_early_dist=s0_bypass,
     )
 
@@ -332,6 +336,7 @@ with st.spinner(f"Loading market data for {len(selected_index_keys)} NSE Equity 
         bench_key,
         s0_regime=stage0_cfg["primary_regime"],
         s0_slope=stage0_cfg["require_slope"],
+        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
     )
 
 if raw_df.empty:
@@ -908,6 +913,7 @@ def _render_tab2_sector_top3():
             s0_regime=stage0_cfg["primary_regime"],
             s0_strict=stage0_cfg["strict_align"],
             s0_slope=stage0_cfg["require_slope"],
+            s0_slope_thr=stage0_cfg["slope_threshold_pct"],
             s0_bypass=stage0_cfg["bypass_early_dist"],
         )
 

@@ -335,5 +335,151 @@ class TestNearPriceAndPage7Index30W(unittest.TestCase):
         self.assertGreater(row_t["Index_30W_SMA"], 0)
 
 
+class TestUpdatedSpecSections2Through8(unittest.TestCase):
+    def test_4w_slope_and_flat_deadzone(self):
+        # Nearly flat SMA with close slightly above -> FLAT dead-zone rejected when require_slope=True
+        dates = pd.bdate_range("2025-11-01", periods=220)
+        closes = np.full(220, 100.0)
+        closes[-3:] = 103.0
+        df_flat = pd.DataFrame({"Close": closes}, index=dates)
+        gate_strict = d30w.evaluate_30w_ma_gatekeeper(df_flat, require_slope=True, slope_threshold_pct=0.25)
+        self.assertEqual(gate_strict["slope"], "FLAT")
+        self.assertEqual(gate_strict["regime"], "NEUTRAL")
+        self.assertTrue(d30w.DEFAULT_REQUIRE_SLOPE)
+
+        # Sector status label includes 4W Slope percentage
+        sec_df = pd.DataFrame({"NIFTY_IT": np.linspace(1000.0, 1400.0, 220)}, index=dates)
+        sec_gates = d30w.evaluate_sector_30w_gates(sec_df, require_slope=True, slope_threshold_pct=0.25)
+        self.assertIn("Slope +", sec_gates["NIFTY_IT"]["status_label"])
+        self.assertGreater(sec_gates["NIFTY_IT"]["slope_pct"], 0.25)
+
+    def test_smart_filters_and_market_breadth_throttle(self):
+        # Fresh bull crossover: 40 weeks flat/below 100 then last 3 weeks rallying with up-volume bias
+        dates = pd.bdate_range("2025-10-01", periods=230)
+        closes = np.concatenate([np.full(210, 100.0), np.linspace(102.0, 125.0, 20)])
+        vols = np.where(np.diff(np.insert(closes, 0, closes[0])) >= 0, 5000.0, 1000.0)
+        df = pd.DataFrame({
+            "Open": closes * 0.99,
+            "High": closes * 1.015,
+            "Low": closes * 0.985,
+            "Close": closes,
+            "Volume": vols,
+        }, index=dates)
+        smart = d30w.evaluate_smart_screening_filters(df, regime="BULL")
+        self.assertEqual(smart["freshness_tag"], "FRESH")
+        self.assertTrue(1 <= smart["weeks_since_30w_cross"] <= 12)
+        self.assertTrue(smart["vol_accum_ok"])
+        self.assertGreaterEqual(smart["ud_vol_ratio_50d"], 1.20)
+        self.assertTrue(1.5 <= smart["atr_pct"] <= 4.5)
+        self.assertTrue(smart["atr_sweet_spot"])
+
+        # Market breadth < 35% triggers RISK_OFF_SHORTS_FOCUS requiring Long Score >= 80
+        d_bear = _make_weekly_daily_frame(230, 200.0, 110.0)
+        breadth = d30w.compute_market_breadth_throttle({
+            "A": df, "B": d_bear, "C": d_bear, "D": d_bear, "E": d_bear,
+        })
+        self.assertAlmostEqual(breadth["fno_breadth_pct"], 20.0, places=1)
+        self.assertEqual(breadth["breadth_regime"], "RISK_OFF_SHORTS_FOCUS")
+        self.assertEqual(breadth["min_long_confluence_score"], 80.0)
+
+    def test_midweek_unconfirmed_chop_and_risk_throttle(self):
+        import fno_derivatives_risk_layer as fno
+
+        # End on Wednesday (2026-09-16) crossing ABOVE 30W SMA while prior completed Friday closed BELOW!
+        dates = pd.bdate_range("2025-11-03", "2026-09-16")  # ends on Wednesday
+        closes = np.concatenate([np.full(len(dates) - 3, 100.0), np.array([103.0, 104.0, 105.0])])
+        # Make prior weeks 120 -> 95 so 30W SMA sits above 95 (say ~110) and final 3 mid-week bars spike to 118
+        closes = np.concatenate([np.full(len(dates) - 40, 120.0), np.full(37, 95.0), np.array([115.0, 116.0, 118.0])])
+        df_mid = pd.DataFrame({
+            "Open": closes * 0.995, "High": closes * 1.01, "Low": closes * 0.99,
+            "Close": closes, "Volume": np.full(len(dates), 2000.0),
+        }, index=dates)
+        cc = d30w.evaluate_weekly_confirmation_and_chop(df_mid)
+        self.assertEqual(cc["weekly_confirm_status"], "UNCONFIRMED_BULL")
+        self.assertEqual(cc["score_penalty"], -10)
+        self.assertEqual(cc["size_cap"], 0.5)
+        self.assertIsNotNone(cc["warning_msg"])
+
+        # Within ±1.5% of 30W SMA -> CHOP_ZONE
+        closes_chop = np.full(220, 100.0)
+        closes_chop[-1] = 100.8
+        cc_chop = d30w.evaluate_weekly_confirmation_and_chop(
+            pd.DataFrame({"Close": closes_chop}, index=pd.bdate_range("2025-11-01", periods=220))
+        )
+        self.assertTrue(cc_chop["is_chop_zone"])
+
+        # Confluence score penalty (-10) and 50% pilot lot cap in fno_derivatives_risk_layer
+        base_row = {
+            "Symbol": "INFY", "LTP": 1000.0, "Chg%": 1.2,
+            "MTF_Bullish": True, "Opt_A_Bull": True, "Is_RVOL_Valid": True,
+            "Is_Long_Buildup_2D": True, "Is_Golden_Pivot_Bullish": True,
+            "Vol_Fib_Confluence_Flag": True, "Is_RS_Outperforming": True,
+            "Swing_High_1H": 1020.0, "Swing_Low_1H": 990.0, "IB_Low": 990.0,
+            "Weekly_Confirm_Status": "CONFIRMED_BULL", "Stage0_Score_Penalty": 0, "Stage0_Size_Cap": 1.0,
+        }
+        unconf_row = {**base_row, "Weekly_Confirm_Status": "UNCONFIRMED_BULL", "Stage0_Score_Penalty": -10, "Stage0_Size_Cap": 0.5}
+        df_risk = fno.enrich_screener_v2_with_risk_layer(
+            pd.DataFrame([base_row, unconf_row]),
+            daily_cache={},
+            ban_list=set(),
+            lot_sizes={"INFY": 100},
+            trading_days_to_expiry=15,
+            max_risk_inr=10000.0,
+        )
+        self.assertAlmostEqual(
+            df_risk.iloc[0]["Confluence_Score"] - df_risk.iloc[1]["Confluence_Score"], 10.0, places=1
+        )
+        self.assertEqual(df_risk.iloc[0]["Recommended_Lots"], 10)
+        self.assertEqual(df_risk.iloc[1]["Recommended_Lots"], 5)
+        self.assertEqual(df_risk.iloc[1]["Sizing_Status"], "PILOT_50%_UNCONFIRMED")
+
+        # Breadth throttle (<35%) blocks Longs below 80 score
+        df_th = fno.enrich_screener_v2_with_risk_layer(
+            pd.DataFrame([{**base_row, "MTF_Bullish": False, "Opt_A_Bull": False, "Is_Golden_Pivot_Bullish": False}]),
+            daily_cache={},
+            ban_list=set(),
+            lot_sizes={"INFY": 100},
+            trading_days_to_expiry=15,
+            max_risk_inr=10000.0,
+            market_breadth_info={"fno_breadth_pct": 25.0, "min_long_confluence_score": 80.0},
+        )
+        self.assertFalse(bool(df_th.iloc[0]["Actionable"]))
+        self.assertEqual(df_th.iloc[0]["Sizing_Status"], "BREADTH_THROTTLED_REQ_80")
+
+    def test_friday_weekly_lock_tracking_and_evaluation(self):
+        import live_automation_workflow as law
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "tg_cfg.json"
+            mon_dt = pd.Timestamp("2026-09-14 10:16:00", tz="Asia/Kolkata").to_pydatetime()
+            raw_mon = pd.DataFrame([
+                {"Symbol": "INFY", "Weekly_Confirm_Status": "UNCONFIRMED_BULL", "Stock_30W_SMA": 105.0, "LTP": 115.0},
+                {"Symbol": "TCS", "Weekly_Confirm_Status": "UNCONFIRMED_BULL", "Stock_30W_SMA": 105.0, "LTP": 115.0},
+            ])
+            added = law.record_midweek_unconfirmed_tickers(raw_mon, now_ist=mon_dt, config_path=cfg_path)
+            self.assertEqual(added, 2)
+
+            dates = pd.bdate_range("2025-11-01", "2026-09-18")  # Friday
+            d_hold = pd.DataFrame({"Close": np.concatenate([np.full(len(dates) - 5, 100.0), np.full(5, 130.0)])}, index=dates)
+            d_fail = pd.DataFrame({"Close": np.concatenate([np.full(len(dates) - 10, 130.0), np.full(10, 90.0)])}, index=dates)
+            d_1y = pd.concat({"INFY.NS": d_hold, "TCS.NS": d_fail}, axis=1)
+
+            with patch.object(law, "datetime") as mock_dt:
+                import datetime as real_dt
+                mock_dt.datetime.now.return_value = real_dt.datetime(2026, 9, 18, 15, 15, tzinfo=law.ZoneInfo("Asia/Kolkata"))
+                mock_dt.date = real_dt.date
+                res = law.run_friday_weekly_lock_scan(
+                    universe_symbols=["INFY", "TCS"],
+                    send_alert=False,
+                    skip_holiday_check=True,
+                    precomputed_bundle={"d_1y": d_1y, "raw_df": pd.DataFrame()},
+                    config_path=cfg_path,
+                )
+            self.assertEqual(res["confirmed_count"], 1)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertEqual(res["confirmed_holds"][0]["symbol"], "INFY")
+            self.assertEqual(res["failed_traps"][0]["symbol"], "TCS")
+
+
 if __name__ == "__main__":
     unittest.main()

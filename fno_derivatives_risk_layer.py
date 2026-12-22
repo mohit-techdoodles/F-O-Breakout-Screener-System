@@ -383,7 +383,16 @@ def compute_confluence_score_and_plan(row: pd.Series) -> Dict[str, Any]:
         score += 10.0
         tags.append(str(row.get("Stage3_Mode") or "STAGE3_50EMA_SHORT"))
 
-    score = round(min(100.0, score), 1)
+    score_penalty = float(row.get("Stage0_Score_Penalty", 0.0)) if pd.notna(row.get("Stage0_Score_Penalty", 0.0)) else 0.0
+    if score_penalty == 0.0 and str(row.get("Weekly_Confirm_Status", "")).startswith("UNCONFIRMED"):
+        score_penalty = -10.0
+
+    fresh_tag = str(row.get("Freshness_Tag", ""))
+    if fresh_tag == "FRESH":
+        score += 5.0
+        tags.append("STAGE_FRESH")
+
+    score = round(max(0.0, min(100.0, score + score_penalty)), 1)
 
     # Infer Directional Bias cleanly
     bull_votes = int(mtf_bull) + int(opt_bull) + int(bool(row.get("Is_Golden_Pivot_Bullish", False))) + int(bool(row.get("Is_Long_Buildup_2D", False))) + int(bool(row.get("Is_RS_Outperforming", False)))
@@ -474,10 +483,13 @@ def enrich_screener_v2_with_risk_layer(
     rollover_days: int = ROLLOVER_DAYS_THRESHOLD,
     ivp_low: float = IVP_LOW_THRESHOLD,
     ivp_high: float = IVP_HIGH_THRESHOLD,
+    market_breadth_info: Optional[Dict[str, Any]] = None,
 ) -> pd.DataFrame:
     """
-    Enriches a Screener V2 DataFrame with Confluence Scores, 252-Day HVP (`IVP` Proxy),
-    F&O Ban status, Expiry Rollover Contract Series, Lot Size, and Position Sizing.
+    Enriches a Screener V2 DataFrame with Confluence Scores (Freshness bonus &
+    UNCONFIRMED -10 penalty), 50% Pilot Sizing Cap, Market Breadth Regime Throttle,
+    252-Day HVP (`IVP` Proxy), F&O Ban status, Expiry Rollover Contract Series,
+    Lot Size, and Position Sizing.
     """
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df.copy()
@@ -491,6 +503,8 @@ def enrich_screener_v2_with_risk_layer(
         if trading_days_to_expiry is not None
         else compute_trading_days_to_expiry()
     )
+    breadth_pct = (market_breadth_info or {}).get("fno_breadth_pct", np.nan)
+    min_long_score = float((market_breadth_info or {}).get("min_long_confluence_score", 0.0) or 0.0)
 
     scores, dirs, setup_types = [], [], []
     entries, sls, t1s, t2s = [], [], [], []
@@ -509,6 +523,12 @@ def enrich_screener_v2_with_risk_layer(
         if pd.isna(ep) or pd.isna(slp):
             ep, slp = 0.0, 0.0
 
+        raw_cap = row.get("Stage0_Size_Cap", 1.0)
+        size_cap = float(raw_cap) if pd.notna(raw_cap) else 1.0
+        if str(row.get("Weekly_Confirm_Status", "")).startswith("UNCONFIRMED"):
+            size_cap = min(size_cap, 0.5)
+        eff_max_risk = float(max_risk_inr) * max(0.0, min(1.0, size_cap))
+
         risk_info = enrich_fno_risk_layer(
             symbol=sym,
             entry_price=ep,
@@ -517,11 +537,25 @@ def enrich_screener_v2_with_risk_layer(
             trading_days_to_expiry=t_days,
             ivp=ivp_val,
             ban_list=b_set,
-            max_risk_inr=max_risk_inr,
+            max_risk_inr=eff_max_risk,
             rollover_days=rollover_days,
             ivp_low=ivp_low,
             ivp_high=ivp_high,
         )
+
+        is_actionable = bool(risk_info["actionable"])
+        sizing_st = str(risk_info["sizing_status"])
+        if not risk_info["is_in_ban"] and size_cap < 1.0 and risk_info["recommended_lots"] >= 1:
+            sizing_st = "PILOT_50%_UNCONFIRMED"
+
+        if (
+            plan["Risk_Direction"] == "BULLISH"
+            and pd.notna(breadth_pct)
+            and float(breadth_pct) < 35.0
+            and float(plan["Confluence_Score"]) < max(80.0, min_long_score)
+        ):
+            is_actionable = False
+            sizing_st = "BREADTH_THROTTLED_REQ_80"
 
         scores.append(plan["Confluence_Score"])
         dirs.append(plan["Risk_Direction"])
@@ -534,11 +568,11 @@ def enrich_screener_v2_with_risk_layer(
         ivps.append(risk_info["ivp"])
         ivp_tags.append(risk_info["ivp_tag"])
         in_bans.append(bool(risk_info["is_in_ban"]))
-        actionables.append(bool(risk_info["actionable"]))
+        actionables.append(is_actionable)
         lot_list.append(int(risk_info["lot_size"]))
         risk_lot_list.append(float(risk_info["risk_per_lot_inr"]))
         rec_lots_list.append(int(risk_info["recommended_lots"]))
-        sizing_list.append(risk_info["sizing_status"])
+        sizing_list.append(sizing_st)
 
     out["Confluence_Score"] = scores
     out["Risk_Direction"] = dirs

@@ -617,7 +617,8 @@ def get_v2_data(
     d_max_h=8.0,
     s0_regime="Both",
     s0_strict=True,
-    s0_slope=False,
+    s0_slope=True,
+    s0_slope_thr=0.25,
     s0_bypass=False,
 ):
     d_1y = get_daily_1y_data_cached(syms)
@@ -625,6 +626,7 @@ def get_v2_data(
     d_bench = get_benchmark_data_cached(b_key)
     s0_gates = dual_30w_sma_gatekeeper_engine.get_or_compute_sector_30w_gates(
         require_slope=s0_slope,
+        slope_threshold_pct=s0_slope_thr,
     ) if dual_30w_sma_gatekeeper_engine._normalize_primary_regime(s0_regime) != "OFF" else {}
     return fetch_universe_data_v2(
         syms,
@@ -641,6 +643,7 @@ def get_v2_data(
         stage0_primary_regime=s0_regime,
         stage0_strict_align=s0_strict,
         stage0_require_slope=s0_slope,
+        stage0_slope_threshold_pct=s0_slope_thr,
         stage0_bypass_early_dist=s0_bypass,
         stage0_sector_gates=s0_gates,
     )
@@ -663,7 +666,7 @@ def get_sector_rs_ranking_cached() -> pd.DataFrame:
         return pd.DataFrame()
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_sector_rotation_summary_cached(b_ticker: str, req_slope: bool = False) -> Dict[str, Any]:
+def get_sector_rotation_summary_cached(b_ticker: str, req_slope: bool = True, slope_thr: float = 0.25) -> Dict[str, Any]:
     try:
         r_cfg = sector_rotation_engine.RotationConfig(benchmark_ticker=b_ticker)
         daily_1y_all = get_daily_1y_data_cached(tuple(fo_stocks.VERIFIED_FO_STOCKS))
@@ -674,6 +677,7 @@ def get_sector_rotation_summary_cached(b_ticker: str, req_slope: bool = False) -
             include_extended_sectors=True,
             use_parquet_cache=True,
             require_30w_slope=req_slope,
+            slope_threshold_pct=slope_thr,
         )
     except Exception:
         return {"summary_df": pd.DataFrame(), "history_dict": {}}
@@ -1072,6 +1076,7 @@ with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (
         s0_regime=stage0_cfg["primary_regime"],
         s0_strict=stage0_cfg["strict_align"],
         s0_slope=stage0_cfg["require_slope"],
+        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
         s0_bypass=stage0_cfg["bypass_early_dist"],
     )
     if "intraday_cache" in base_meta:
@@ -1121,7 +1126,11 @@ all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
 all_df = ensure_decimal_columns(all_df)
 
 # Top-Down Sector Rotation Annotation & Optional Gatekeeper (Spec Section 6)
-rot_pipeline_res = get_sector_rotation_summary_cached(rot_bench_ticker, req_slope=stage0_cfg["require_slope"])
+rot_pipeline_res = get_sector_rotation_summary_cached(
+    rot_bench_ticker,
+    req_slope=stage0_cfg["require_slope"],
+    slope_thr=stage0_cfg["slope_threshold_pct"],
+)
 rot_summary_df = rot_pipeline_res.get("summary_df", pd.DataFrame())
 if not rot_summary_df.empty:
     pre_gate_cnt = len(all_df)
@@ -1154,6 +1163,7 @@ all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     trading_days_to_expiry=trading_days_exp,
     max_risk_inr=risk_max_inr,
     rollover_days=risk_rollover_days,
+    market_breadth_info=base_meta.get("market_breadth"),
 )
 all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
     all_df,
@@ -1164,6 +1174,9 @@ all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
     rollover_days=max(8, int(risk_rollover_days)),
 )
 all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
+
+# Spec Section 8: Top Market Pulse Header (F&O Breadth > 30W SMA & Regime Threshold)
+dual_30w_sma_gatekeeper_engine.render_market_pulse_banner(base_meta.get("market_breadth"))
 
 # ----------------- Top Metric Cards Row -----------------
 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -1297,7 +1310,8 @@ st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)
 st.caption("0–100 Weighted Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10), capped to Top 5 setups >= 65.")
 if not top5_master_df.empty:
     lb_cols = [
-        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
+        "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
         "Master_Confluence_Score", "Master_Direction",
         "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
         "Darvas_Trap_SL_D", "Darvas_Trap_Target_D", "Master_Score_Breakdown",
@@ -1329,7 +1343,8 @@ with tab1:
     st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
 
     mtf_cols = [
-        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
+        "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
         "Parent_Sector", "Sector_30W_Regime", "Stage0_Matrix_Verdict", "Sector_Quadrant", "Sector_Breadth%",
         "PDH", "PDL", "IB_Close", "IB_High", "IB_Low",
         "VWAP", "Dist_VWAP%", "MTF_VWAP_Status", "Opt_A_Status", "Opt_B_Status", "Opt_C_Status",
@@ -3942,7 +3957,8 @@ with tab_risk:
             view_r = r_df[(r_df["Actionable"] == True) & (r_df["Is_In_Ban"] == False)].copy() if hide_banned_overcap else r_df.copy()
 
             risk_cols = [
-                "Symbol", "Confluence_Score", "Risk_Direction", "Primary_Setup_Type",
+                "Symbol", "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D",
+                "Confluence_Score", "Risk_Direction", "Primary_Setup_Type",
                 "Contract_Series", "Trading_Days_To_Expiry", "IVP", "IVP_Tag",
                 "Is_In_Ban", "Plan_Entry", "Plan_SL", "Plan_T1", "Plan_T2",
                 "Lot_Size", "Risk_Per_Lot_INR", "Recommended_Lots", "Sizing_Status"
@@ -4085,6 +4101,10 @@ with tab4:
         )
 
     try:
+        if not all_df.empty and chart_sym in all_df["Symbol"].values:
+            chart_s0_row = all_df[all_df["Symbol"] == chart_sym].iloc[0]
+            dual_30w_sma_gatekeeper_engine.render_stage0_deep_dive_warnings(chart_s0_row)
+
         # Retrieve from in-memory intraday cache first for zero-latency instant rendering (< 5ms)
         df_chart_raw = st.session_state.get("intraday_cache_v2", {}).get(chart_sym)
         if df_chart_raw is None or df_chart_raw.empty:
