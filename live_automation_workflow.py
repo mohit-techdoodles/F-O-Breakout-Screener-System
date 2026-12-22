@@ -737,6 +737,7 @@ def main():
             "eod_swing_and_email",
             "telegram_two_scenario_70_75",
             "friday_weekly_lock",
+            "build_screener_snapshot",
             "option_a_worker",
             "render_free_worker",
         ],
@@ -811,6 +812,16 @@ def main():
         if isinstance(m_df, pd.DataFrame) and not m_df.empty:
             for _, r in m_df.iterrows():
                 print(f"  - {r['Symbol']} | {r['Matched_Fields']} | Spot={r['Spot_Close']} | Fut={r['Fut_Close']}")
+        return
+
+    if args.job == "build_screener_snapshot":
+        import screener_snapshot_worker
+        syms = TOP_30_LIQUID if args.top30 else get_fo_universe()
+        res = screener_snapshot_worker.build_screener_snapshot_once(universe_symbols=syms)
+        print(
+            f"[build_screener_snapshot] status={res.get('status')} rows={res.get('rows', 0)} "
+            f"hc={res.get('high_confluence', 0)} size={res.get('size_kb', 0)}KB time={res.get('elapsed_ms', 0)}ms"
+        )
         return
 
     if args.job == "friday_weekly_lock":

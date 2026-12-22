@@ -34,6 +34,7 @@ import spot_fut_email_alerts
 import telegram_bot_watchlist
 import darvas_box_engine
 import master_confluence_dedup
+import parquet_store_engine
 import stage3_52w_high_50ema_short_engine
 import dual_30w_sma_gatekeeper_engine
 
@@ -302,6 +303,12 @@ else:
     )
 
 timeframe = st.sidebar.selectbox("Intraday Timeframe", ["5m", "15m"], index=0, help="5m allows precise 1H break-in tag validation.")
+use_precomputed_snapshot = st.sidebar.toggle(
+    "⚡ Fast Precomputed Parquet Snapshot (<10ms)",
+    value=parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.exists(),
+    key="use_precomputed_snapshot_v2",
+    help="Decoupled Two-Tier Parquet Architecture: reads data/screener_snapshot.parquet via Polars when matching default settings and loads Deep Dive OHLCV lazily per ticker.",
+)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("1. Core MTF Strategy Validations")
@@ -605,7 +612,16 @@ def get_intraday_data_cached(syms, tf):
 def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=900, refresh_mode="background", show_spinner=False)
+def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str):
+    return parquet_store_engine.load_screener_snapshot(
+        parquet_path=snapshot_path_str,
+        meta_path=meta_path_str,
+        use_polars=True,
+    )
+
+
+@st.cache_data(ttl=900, refresh_mode="background", show_spinner=False)
 def get_v2_data(
     syms,
     tf,
@@ -1047,6 +1063,7 @@ def get_monday_backtest_cached(
 c_ref1, c_ref2 = st.sidebar.columns([3, 1])
 with c_ref1:
     if st.button("🔄 Refresh Data", width="stretch"):
+        load_screener_snapshot_cached.clear()
         get_intraday_data_cached.clear()
         get_v2_data.clear()
         get_classical_patterns_cached.clear()
@@ -1057,32 +1074,70 @@ with c_ref1:
         get_monday_s1_bounces_cached.clear()
         get_monday_backtest_cached.clear()
         st.session_state.pop("backtest_hourly_cache", None)
+        st.session_state["force_live_rescan_once"] = True
 with c_ref2:
     if st.button("⚡ Reset", help="Hard reset all caches including 1Y Daily data"):
         st.cache_data.clear()
         st.session_state.pop("backtest_hourly_cache", None)
+        st.session_state["force_live_rescan_once"] = True
 
-# ----------------- Data Ingestion -----------------
-with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Architecture V2.0)..."):
-    raw_df, base_meta = get_v2_data(
-        selected_symbols,
-        timeframe,
-        bench_key,
-        min_sq_bars=bb_kc_min_bars,
-        req_kc=bb_kc_require_kc,
-        d_cb=darvas_confirm_bars,
-        d_vm=darvas_vol_mult,
-        d_max_h=darvas_max_box_pct,
-        s0_regime=stage0_cfg["primary_regime"],
-        s0_strict=stage0_cfg["strict_align"],
-        s0_slope=stage0_cfg["require_slope"],
-        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
-        s0_bypass=stage0_cfg["bypass_early_dist"],
+# ----------------- Data Ingestion (Two-Tier Snapshot First + Live Fallback) -----------------
+_snap_loaded = False
+_force_live = bool(st.session_state.pop("force_live_rescan_once", False))
+raw_df = pd.DataFrame()
+base_meta: Dict[str, Any] = {}
+
+if (
+    use_precomputed_snapshot
+    and not _force_live
+    and universe_choice in ("Top 30 Liquid F&O", "Nifty 50", "Bank Nifty", "Full F&O Universe (180+)")
+    and parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.exists()
+):
+    _snap_df, _snap_meta = load_screener_snapshot_cached(
+        str(parquet_store_engine.SCREENER_SNAPSHOT_PARQUET),
+        str(parquet_store_engine.FUNNEL_META_JSON),
     )
-    if "intraday_cache" in base_meta:
-        st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
-    if "daily_cache" in base_meta:
-        st.session_state["daily_cache_v2"] = base_meta["daily_cache"]
+    _sp = (_snap_meta or {}).get("snapshot_params", {})
+    _params_ok = (
+        not _snap_df.empty
+        and str(_sp.get("timeframe", timeframe)) == str(timeframe)
+        and str(_sp.get("stage0_primary_regime", "Both")).lower() == str(stage0_cfg["primary_regime"]).lower()
+        and bool(_sp.get("stage0_strict_align", True)) == bool(stage0_cfg["strict_align"])
+        and bool(_sp.get("stage0_require_slope", True)) == bool(stage0_cfg["require_slope"])
+        and abs(float(_sp.get("stage0_slope_threshold_pct", 0.25)) - float(stage0_cfg["slope_threshold_pct"])) < 1e-6
+    )
+    if _params_ok:
+        _sel_set = {str(s).strip().upper() for s in selected_symbols}
+        if "Symbol" in _snap_df.columns:
+            raw_df = _snap_df[_snap_df["Symbol"].astype(str).str.upper().isin(_sel_set)].copy().reset_index(drop=True)
+        else:
+            raw_df = _snap_df.copy()
+        base_meta = dict(_snap_meta or {})
+        base_meta["snapshot_mode"] = True
+        _snap_loaded = True
+
+if not _snap_loaded:
+    with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Architecture V2.0)..."):
+        raw_df, base_meta = get_v2_data(
+            selected_symbols,
+            timeframe,
+            bench_key,
+            min_sq_bars=bb_kc_min_bars,
+            req_kc=bb_kc_require_kc,
+            d_cb=darvas_confirm_bars,
+            d_vm=darvas_vol_mult,
+            d_max_h=darvas_max_box_pct,
+            s0_regime=stage0_cfg["primary_regime"],
+            s0_strict=stage0_cfg["strict_align"],
+            s0_slope=stage0_cfg["require_slope"],
+            s0_slope_thr=stage0_cfg["slope_threshold_pct"],
+            s0_bypass=stage0_cfg["bypass_early_dist"],
+        )
+        base_meta["snapshot_mode"] = False
+        if "intraday_cache" in base_meta:
+            st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
+        if "daily_cache" in base_meta:
+            st.session_state["daily_cache_v2"] = base_meta["daily_cache"]
 
 if raw_df.empty:
     if base_meta.get("stage0_active") and (base_meta.get("stage0_skipped_0a", 0) + base_meta.get("stage0_skipped_0b", 0)) > 0:
@@ -1151,10 +1206,54 @@ if not rot_summary_df.empty:
             f"Filtered **{pre_gate_cnt}** stocks down to **{len(all_df)}** stocks aligned with confirmed institutional sector rotation."
         )
 
+def _sync_and_filter_snoozed(df: pd.DataFrame) -> pd.DataFrame:
+    """Screener V2 Blueprint Sec 1 & 4.1: Filter snoozed tickers until next session or state upgrade."""
+    today_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    snoozed_set = set(st.session_state.get("snoozed_today", set()))
+    snoozed_meta = dict(st.session_state.get("snoozed_today_meta", {}))
+
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    keep_snoozed: set = set()
+    sym_lookup = df.set_index("Symbol") if "Symbol" in df.columns else pd.DataFrame()
+    for sym in list(snoozed_set):
+        meta_s = snoozed_meta.get(sym, {})
+        if meta_s.get("date") != today_ist:
+            snoozed_meta.pop(sym, None)
+            continue
+        if not sym_lookup.empty and sym in sym_lookup.index:
+            row_s = sym_lookup.loc[sym]
+            if isinstance(row_s, pd.DataFrame):
+                row_s = row_s.iloc[0]
+            curr_d_state = str(row_s.get("Darvas_State_D", "FORMING"))
+            prev_d_state = str(meta_s.get("darvas_state", "FORMING"))
+            curr_m_state = str(row_s.get("Master_Structural_State", ""))
+            prev_m_state = str(meta_s.get("master_state", ""))
+            curr_sc = float(row_s.get("Master_Confluence_Score", 0.0) or 0.0)
+            prev_sc = float(meta_s.get("score", 0.0) or 0.0)
+            upgraded = (
+                (prev_d_state in ("FORMING", "INSIDE_BOX", "NONE") and curr_d_state in ("BREAKOUT", "BREAKDOWN", "RETEST_HOLD_LONG", "RETEST_HOLD_SHORT"))
+                or (curr_m_state != prev_m_state and "BREAK" in curr_m_state.upper())
+                or (curr_sc >= prev_sc + 10.0)
+            )
+            if upgraded:
+                snoozed_meta.pop(sym, None)
+                continue
+        keep_snoozed.add(sym)
+
+    st.session_state["snoozed_today"] = keep_snoozed
+    st.session_state["snoozed_today_meta"] = snoozed_meta
+    if not keep_snoozed or "Symbol" not in df.columns:
+        return df.copy()
+    return df[~df["Symbol"].isin(keep_snoozed)].copy()
+
+
 # Part I: NSE F&O Derivatives & Risk Layer Enrichment
 nse_ban_set = get_nse_ban_list_cached()
 nse_lot_map = get_nse_lot_sizes_cached()
 trading_days_exp = get_nse_trading_days_to_expiry_cached()
+_breadth_override_active = bool(st.session_state.get("breadth_throttle_override", False))
 all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     all_df,
     daily_cache=base_meta.get("daily_cache", {}),
@@ -1164,6 +1263,7 @@ all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     max_risk_inr=risk_max_inr,
     rollover_days=risk_rollover_days,
     market_breadth_info=base_meta.get("market_breadth"),
+    override_breadth_throttle=_breadth_override_active,
 )
 all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
     all_df,
@@ -1175,8 +1275,37 @@ all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
 )
 all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
 
-# Spec Section 8: Top Market Pulse Header (F&O Breadth > 30W SMA & Regime Threshold)
-dual_30w_sma_gatekeeper_engine.render_market_pulse_banner(base_meta.get("market_breadth"))
+# Persist compact snapshot atomically on Full Universe live scan or first cold boot so next loads take < 10ms
+if not _snap_loaded and not all_df.empty and (
+    universe_choice == "Full F&O Universe (180+)" or not parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.exists()
+):
+    try:
+        _hc_tmp = int((pd.to_numeric(all_df["Master_Confluence_Score"], errors="coerce").fillna(0.0) >= 65.0).sum())
+        _save_meta = {
+            **{k: v for k, v in base_meta.items() if k not in ("intraday_cache", "daily_cache")},
+            "funnel_counts": {
+                "total_fno": int(base_meta.get("total_universe_count", len(selected_symbols))),
+                "cleared_sectors": int(base_meta.get("stage0a_passed_count", len(selected_symbols))),
+                "aligned_30w": int(base_meta.get("stage0b_passed_count", len(raw_df))),
+                "high_confluence": _hc_tmp,
+            },
+            "snapshot_params": {
+                "timeframe": timeframe,
+                "stage0_primary_regime": stage0_cfg["primary_regime"],
+                "stage0_strict_align": stage0_cfg["strict_align"],
+                "stage0_require_slope": stage0_cfg["require_slope"],
+                "stage0_slope_threshold_pct": stage0_cfg["slope_threshold_pct"],
+            },
+        }
+        parquet_store_engine.save_screener_snapshot(all_df, _save_meta)
+    except Exception:
+        pass
+
+# Spec Section 8 & Blueprint Sec 1: Pinned Live Breadth Throttle Pill + Override Popover
+dual_30w_sma_gatekeeper_engine.render_live_breadth_throttle_pill(
+    base_meta.get("market_breadth"),
+    override_key="breadth_throttle_override",
+)
 
 # ----------------- Top Metric Cards Row -----------------
 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -1304,25 +1433,101 @@ with sw_col4:
     </div>
     """, unsafe_allow_html=True)
 
-# ----------------- Master Confluence Top 5 Leaderboard (Spec Part II) -----------------
-top5_master_df = master_confluence_dedup.get_top5_master_leaderboard(all_df, min_score=65.0, top_n=5)
-st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)")
-st.caption("0–100 Weighted Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10), capped to Top 5 setups >= 65.")
-if not top5_master_df.empty:
-    lb_cols = [
-        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
-        "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
-        "Master_Confluence_Score", "Master_Direction",
-        "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
-        "Darvas_Trap_SL_D", "Darvas_Trap_Target_D", "Master_Score_Breakdown",
-        "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
-    ]
-    avail_lb_cols = [c for c in lb_cols if c in top5_master_df.columns]
-    st.dataframe(top5_master_df[avail_lb_cols], width="stretch", height=225, hide_index=True)
-else:
-    st.info("ℹ️ No F&O symbols currently reach Master Confluence Score ≥ 65.")
+# ----------------- Gatekeeper Funnel Micro-Bar & Top 5 Leaderboard (Parallel Fragment) -----------------
+@st.fragment(parallel=True)
+def render_funnel_and_leaderboard_fragment(df_full: pd.DataFrame, meta_info: Dict[str, Any], raw_count: int, total_sel: int):
+    f_counts = meta_info.get("funnel_counts", {})
+    n_total = int(f_counts.get("total_fno", meta_info.get("total_universe_count", total_sel)) or total_sel)
+    n_sec = int(f_counts.get("cleared_sectors", meta_info.get("stage0a_passed_count", max(0, n_total - int(meta_info.get("stage0_skipped_0a", 0))))))
+    n_30w = int(f_counts.get("aligned_30w", meta_info.get("stage0b_passed_count", raw_count)))
+    active_all_df = _sync_and_filter_snoozed(df_full)
+    top5_master_df = master_confluence_dedup.get_top5_master_leaderboard(active_all_df, min_score=65.0, top_n=5)
+    n_hc = int((pd.to_numeric(active_all_df["Master_Confluence_Score"], errors="coerce").fillna(0.0) >= 65.0).sum()) if ("Master_Confluence_Score" in active_all_df.columns and not active_all_df.empty) else 0
 
-# ----------------- Main View Tabs -----------------
+    # Blueprint Sec 1: Clickable 1-line Gatekeeper Funnel Micro-Bar
+    fc1, fc2, fc3, fc4, fc5 = st.columns([1.2, 1.35, 1.35, 1.45, 1.15])
+    with fc1:
+        if st.button(f"📊 {n_total} F&O", key="funnel_btn_total", width="stretch", help="All selected F&O symbols"):
+            st.session_state["funnel_inspect_stage"] = None
+    with fc2:
+        if st.button(f"→ {n_sec} Cleared Sectors", key="funnel_btn_0a", width="stretch", help="Click to inspect tickers excluded at Stage 0A (Sector 30W)"):
+            st.session_state["funnel_inspect_stage"] = None if st.session_state.get("funnel_inspect_stage") == "stage0a" else "stage0a"
+    with fc3:
+        if st.button(f"→ {n_30w} Aligned 30W", key="funnel_btn_0b", width="stretch", help="Click to inspect tickers excluded at Stage 0B (Stock 30W)"):
+            st.session_state["funnel_inspect_stage"] = None if st.session_state.get("funnel_inspect_stage") == "stage0b" else "stage0b"
+    with fc4:
+        if st.button(f"→ {n_hc} High-Confluence", key="funnel_btn_hc", width="stretch", help="Click to inspect Aligned 30W tickers below Score 65"):
+            st.session_state["funnel_inspect_stage"] = None if st.session_state.get("funnel_inspect_stage") == "low_conf" else "low_conf"
+    with fc5:
+        snoozed_cnt = len(st.session_state.get("snoozed_today", set()))
+        if snoozed_cnt > 0:
+            if st.button(f"💤 Unsnooze ({snoozed_cnt})", key="btn_unsnooze_all", width="stretch", help="Restore all snoozed tickers to Leaderboard"):
+                st.session_state["snoozed_today"] = set()
+                st.session_state["snoozed_today_meta"] = {}
+                st.rerun(scope="fragment")
+        else:
+            snap_tag = "⚡ Parquet <10ms" if meta_info.get("snapshot_mode") else "🔄 Live Scan"
+            st.caption(f"`{snap_tag}`")
+
+    insp_stage = st.session_state.get("funnel_inspect_stage")
+    if insp_stage == "stage0a":
+        ex_0a = meta_info.get("stage0a_excluded", [])
+        st.markdown("**🔍 Stage 0A Filtered-Out Tickers (Misaligned Sector 30W SMA):**")
+        if ex_0a:
+            st.dataframe(pd.DataFrame(ex_0a), key="funnel_excl_0a_grid", width="stretch", height=200, hide_index=True)
+        else:
+            st.info("No tickers filtered at Stage 0A (or Stage 0A short-circuit is OFF).")
+    elif insp_stage == "stage0b":
+        ex_0b = meta_info.get("stage0b_excluded", [])
+        st.markdown("**🔍 Stage 0B Filtered-Out Tickers (Stock 30W SMA / 4W Slope Mismatch):**")
+        if ex_0b:
+            st.dataframe(pd.DataFrame(ex_0b), key="funnel_excl_0b_grid", width="stretch", height=200, hide_index=True)
+        else:
+            st.info("No tickers filtered at Stage 0B.")
+    elif insp_stage == "low_conf":
+        low_df = pd.DataFrame(meta_info.get("low_confluence_excluded", []))
+        if low_df.empty and not active_all_df.empty and "Master_Confluence_Score" in active_all_df.columns:
+            low_sub = active_all_df[pd.to_numeric(active_all_df["Master_Confluence_Score"], errors="coerce").fillna(0.0) < 65.0]
+            keep_c = [c for c in ("Symbol", "Parent_Sector", "Master_Confluence_Score", "Aligned_Regime", "Stock_30W_Dist%") if c in low_sub.columns]
+            low_df = low_sub[keep_c].head(60)
+        st.markdown("**🔍 Aligned 30W Tickers Below Score 65 Threshold:**")
+        if not low_df.empty:
+            st.dataframe(low_df, key="funnel_excl_hc_grid", width="stretch", height=200, hide_index=True)
+        else:
+            st.info("All Stage 0 aligned stocks currently qualify with Score ≥ 65.")
+
+    st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)")
+    st.caption("Click any row to focus Deep Dive Chart & Guardrails. Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10).")
+    if not top5_master_df.empty:
+        lb_cols = [
+            "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
+            "Stock_30W_ATR_Mult", "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
+            "Master_Confluence_Score", "Master_Direction",
+            "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
+            "Darvas_Trap_SL_D", "Darvas_Trap_Target_D", "Master_Score_Breakdown",
+            "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
+        ]
+        avail_lb_cols = [c for c in lb_cols if c in top5_master_df.columns]
+        lb_event = st.dataframe(
+            top5_master_df[avail_lb_cols],
+            key="confluence_leaderboard_grid",
+            on_select="rerun",
+            selection_mode="single-row",
+            width="stretch",
+            height=225,
+            hide_index=True,
+        )
+        if getattr(lb_event, "selection", None) and lb_event.selection.rows:
+            sel_idx = lb_event.selection.rows[0]
+            if 0 <= sel_idx < len(top5_master_df):
+                st.session_state["selected_ticker"] = str(top5_master_df.iloc[sel_idx]["Symbol"])
+    else:
+        st.info("ℹ️ No F&O symbols currently reach Master Confluence Score ≥ 65 (or all matching symbols are snoozed for today).")
+
+
+render_funnel_and_leaderboard_fragment(all_df, base_meta, len(raw_df), len(selected_symbols))
+
+# ----------------- Main View Tabs (Lazy `.open` Execution via `on_change="rerun"`) -----------------
 tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
     "🎯 Core MTF Breakouts",
     "🔮 Weekly Money Zone",
@@ -1333,7 +1538,7 @@ tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.t
     "🛡️ F&O Risk Layer & Trade Journal",
     "📈 Interactive Chart",
     "📜 Architecture Spec & Pine Script"
-])
+], key="main_v2_tabs", on_change="rerun")
 
 # =====================================================================
 # TAB 1: CORE MTF BREAKOUTS
@@ -1368,6 +1573,7 @@ with tab1:
     }
     st.dataframe(
         view_df.style.format({k: v for k, v in mtf_fmt.items() if k in view_df.columns}, na_rep="N/A"),
+        key="core_mtf_grid",
         width="stretch",
         height=480
     )
@@ -1631,57 +1837,60 @@ with tab2:
         </div>
         """, unsafe_allow_html=True)
 
-    with st.expander("🏷️ Spot vs Future Pricing Matrix (Exact .70 / .75 Decimals, Intraday High/Low & Closing)", expanded=False):
-        st.markdown("##### 🏷️ Spot vs Future Dual Pricing (Strict .70 / .75 Decimal Tick Scanner)")
-        st.caption("Strict filter view: Displays tick-aligned decimals (.70, .75) for Spot and Future, with separate Intraday Range Location and Closing vs 1H Opening Range Position.")
+    _exp_spot_fut = st.expander("🏷️ Spot vs Future Pricing Matrix (Exact .70 / .75 Decimals, Intraday High/Low & Closing)", expanded=False, on_change="rerun")
+    with _exp_spot_fut:
+        if getattr(_exp_spot_fut, "open", True):
+            st.markdown("##### 🏷️ Spot vs Future Dual Pricing (Strict .70 / .75 Decimal Tick Scanner)")
+            st.caption("Strict filter view: Displays tick-aligned decimals (.70, .75) for Spot and Future, with separate Intraday Range Location and Closing vs 1H Opening Range Position.")
 
-        c_exp_f, _ = st.columns([3, 2])
-        with c_exp_f:
-            exp_strict = st.checkbox("🎯 Strict Filter: Show ONLY Exact .70 / .75 Decimals (Spot & Future)", value=True, key="chk_exp_strict_pricing")
+            c_exp_f, _ = st.columns([3, 2])
+            with c_exp_f:
+                exp_strict = st.checkbox("🎯 Strict Filter: Show ONLY Exact .70 / .75 Decimals (Spot & Future)", value=True, key="chk_exp_strict_pricing")
 
-        if exp_strict:
-            exp_mask = _get_bool_s(all_df, "Has_Exact_Decimal_70_75")
-            exp_base_df = all_df[exp_mask].copy() if not all_df.empty else pd.DataFrame(columns=all_df.columns)
-        else:
-            exp_base_df = all_df.copy()
+            if exp_strict:
+                exp_mask = _get_bool_s(all_df, "Has_Exact_Decimal_70_75")
+                exp_base_df = all_df[exp_mask].copy() if not all_df.empty else pd.DataFrame(columns=all_df.columns)
+            else:
+                exp_base_df = all_df.copy()
 
-        exp_pricing_cols = [
-            "Symbol", "Spot_Close", "Spot_Decimal", "Fut_Close", "Fut_Decimal", "Decimal_Match_Tag",
-            "One_Hour_Break_Status", "Chg%",
-            "Spot_High", "Spot_Low", "Fut_High", "Fut_Low",
-            "Intra_Range_Pos", "Close_vs_1H_Range_Pos",
-            "Fut_Basis", "Fut_Basis%", "Days_To_Expiry"
-        ]
-        available_exp = [c for c in exp_pricing_cols if c in exp_base_df.columns]
-        exp_p_df = exp_base_df[available_exp].copy() if not exp_base_df.empty else pd.DataFrame(columns=available_exp)
-        exp_fmt = {
-            "Spot_Close": "₹{:.2f}",
-            "Fut_Close": "₹{:.2f}",
-            "Chg%": "{:+.2f}%",
-            "Spot_High": "₹{:.2f}",
-            "Spot_Low": "₹{:.2f}",
-            "Fut_High": "₹{:.2f}",
-            "Fut_Low": "₹{:.2f}",
-            "Intra_Range_Pos": "{:.2f}",
-            "Close_vs_1H_Range_Pos": "{:.2f}",
-            "Fut_Basis": "₹{:+.2f}",
-            "Fut_Basis%": "{:+.2f}%"
-        }
-        exp_p_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-            exp_p_df, source_df=exp_base_df, currency="₹", fmt_dict=exp_fmt,
-        )
-
-        st.dataframe(
-            exp_p_df.style.format(exp_fmt, na_rep="N/A"),
-            width="stretch",
-            height=380,
-            column_config={
-                "Symbol": st.column_config.TextColumn("Symbol", width="small"),
-                "Intra_Range_Pos": st.column_config.NumberColumn("Intra Range Pos", format="%.2f"),
-                "One_Hour_Break_Status": st.column_config.TextColumn("1H Breakout Status", width="medium"),
-                "Close_vs_1H_Range_Pos": st.column_config.NumberColumn("Close vs 1H Pos", format="%.2f")
+            exp_pricing_cols = [
+                "Symbol", "Spot_Close", "Spot_Decimal", "Fut_Close", "Fut_Decimal", "Decimal_Match_Tag",
+                "One_Hour_Break_Status", "Chg%",
+                "Spot_High", "Spot_Low", "Fut_High", "Fut_Low",
+                "Intra_Range_Pos", "Close_vs_1H_Range_Pos",
+                "Fut_Basis", "Fut_Basis%", "Days_To_Expiry"
+            ]
+            available_exp = [c for c in exp_pricing_cols if c in exp_base_df.columns]
+            exp_p_df = exp_base_df[available_exp].copy() if not exp_base_df.empty else pd.DataFrame(columns=available_exp)
+            exp_fmt = {
+                "Spot_Close": "₹{:.2f}",
+                "Fut_Close": "₹{:.2f}",
+                "Chg%": "{:+.2f}%",
+                "Spot_High": "₹{:.2f}",
+                "Spot_Low": "₹{:.2f}",
+                "Fut_High": "₹{:.2f}",
+                "Fut_Low": "₹{:.2f}",
+                "Intra_Range_Pos": "{:.2f}",
+                "Close_vs_1H_Range_Pos": "{:.2f}",
+                "Fut_Basis": "₹{:+.2f}",
+                "Fut_Basis%": "{:+.2f}%"
             }
-        )
+            exp_p_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                exp_p_df, source_df=exp_base_df, currency="₹", fmt_dict=exp_fmt,
+            )
+
+            st.dataframe(
+                exp_p_df.style.format(exp_fmt, na_rep="N/A"),
+                key="spot_fut_pricing_grid",
+                width="stretch",
+                height=380,
+                column_config={
+                    "Symbol": st.column_config.TextColumn("Symbol", width="small"),
+                    "Intra_Range_Pos": st.column_config.NumberColumn("Intra Range Pos", format="%.2f"),
+                    "One_Hour_Break_Status": st.column_config.TextColumn("1H Breakout Status", width="medium"),
+                    "Close_vs_1H_Range_Pos": st.column_config.NumberColumn("Close vs 1H Pos", format="%.2f")
+                }
+            )
 
     with st.expander("📧 Email Alert Watchlist & On-Demand Trigger (Spot & Future Exact .70 / .75 Rule)", expanded=True):
         st.caption(
@@ -1807,156 +2016,162 @@ with tab2:
                 except Exception as email_err:
                     st.error(f"⚠️ Could not send email: {email_err}")
 
-    with st.expander("📱 Telegram Two-Scenario Bot (.70 / .75 Watchlist & Intraday Spot/Future High-Low)", expanded=False):
-        st.caption(
-            "**Scenario 1 (Watchlist):** Stocks selected directly in Telegram (`@fbreakot_bot` via `/add`, `/start` buttons, or below) "
-            "checked for exact `.70 / .75` across Spot & Future High / Low / Close.  \n"
-            "**Scenario 2 (Intraday F&O H/L):** All scanned F&O stocks hitting exact `.70 / .75` on Intraday Spot High/Low or Future High/Low."
-        )
-
-        tg_cfg = telegram_bot_watchlist.load_telegram_watchlist_config()
-        tg_all_opts = sorted(set(get_fo_universe()) | set(tg_cfg.get("watchlist_symbols", [])))
-        if "tg_watch_syms_v2" not in st.session_state:
-            st.session_state["tg_watch_syms_v2"] = [
-                s for s in tg_cfg.get("watchlist_symbols", []) if s in tg_all_opts
-            ]
-
-        tg_btn_c1, tg_btn_c2, tg_btn_c3 = st.columns([1.2, 1.3, 1.5])
-        with tg_btn_c1:
-            if st.button("🔄 Sync from Telegram Bot", key="btn_tg_sync_updates"):
-                try:
-                    n_upd = telegram_bot_watchlist.process_pending_telegram_updates(timeout=0)
-                    refreshed_wl = telegram_bot_watchlist.get_watchlist_for_chat()
-                    st.session_state["tg_watch_syms_v2"] = [s for s in refreshed_wl if s in tg_all_opts]
-                    st.success(f"✅ Synced {n_upd} Telegram update(s). Watchlist has {len(refreshed_wl)} stock(s).")
-                except Exception as sync_err:
-                    st.warning(f"ℹ️ Sync skipped: {sync_err}")
-        with tg_btn_c2:
-            if st.button("📋 Copy Email Watchlist -> TG", key="btn_tg_copy_email"):
-                copied = telegram_bot_watchlist.load_email_watchlist_into_telegram()
-                st.session_state["tg_watch_syms_v2"] = [s for s in copied if s in tg_all_opts]
-                st.success(f"✅ Copied {len(copied)} stock(s) into Telegram Watchlist.")
-        with tg_btn_c3:
+    _exp_tg_two = st.expander("📱 Telegram Two-Scenario Bot (.70 / .75 Watchlist & Intraday Spot/Future High-Low)", expanded=False, on_change="rerun")
+    with _exp_tg_two:
+        if getattr(_exp_tg_two, "open", True):
             st.caption(
-                f"Authorized Telegram chats: **{len(tg_cfg.get('authorized_chat_ids', []))}** | "
-                f"Updated: `{tg_cfg.get('updated_at_ist') or 'Not yet saved'}`"
+                "**Scenario 1 (Watchlist):** Stocks selected directly in Telegram (`@fbreakot_bot` via `/add`, `/start` buttons, or below) "
+                "checked for exact `.70 / .75` across Spot & Future High / Low / Close.  \n"
+                "**Scenario 2 (Intraday F&O H/L):** All scanned F&O stocks hitting exact `.70 / .75` on Intraday Spot High/Low or Future High/Low."
             )
 
-        selected_tg_syms = st.multiselect(
-            "Scenario 1 — Telegram Watchlist Stocks (also editable in Telegram via /start or /add)",
-            options=tg_all_opts,
-            key="tg_watch_syms_v2",
-        )
+            tg_cfg = telegram_bot_watchlist.load_telegram_watchlist_config()
+            tg_all_opts = sorted(set(get_fo_universe()) | set(tg_cfg.get("watchlist_symbols", [])))
+            if "tg_watch_syms_v2" not in st.session_state:
+                st.session_state["tg_watch_syms_v2"] = [
+                    s for s in tg_cfg.get("watchlist_symbols", []) if s in tg_all_opts
+                ]
 
-        tg_scenarios = telegram_bot_watchlist.extract_telegram_two_scenarios(
-            all_df, watchlist_symbols=selected_tg_syms
-        )
-        s1_tg_df = tg_scenarios["scenario1_watchlist_df"]
-        s2_tg_df = tg_scenarios["scenario2_intraday_df"]
-        ohol_tg = telegram_bot_watchlist.extract_open_high_low_matches(
-            all_df, watchlist_symbols=selected_tg_syms
-        )
-        ohol_low_df = ohol_tg["open_eq_low_df"]
-        ohol_high_df = ohol_tg["open_eq_high_df"]
-
-        tg_sc1_col, tg_sc2_col = st.columns(2)
-        with tg_sc1_col:
-            st.markdown(f"**📋 Scenario 1: Watchlist .70 / .75 ({len(s1_tg_df)} / {len(selected_tg_syms)})**")
-            if not s1_tg_df.empty:
-                st.dataframe(
-                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                        s1_tg_df[[
-                            "Symbol", "Chg%", "Matched_Fields",
-                            "Spot_High", "Spot_Low", "Spot_Close",
-                            "Fut_High", "Fut_Low", "Fut_Close"
-                        ]],
-                        source_df=all_df, currency="₹", preformatted=True,
-                    ),
-                    width="stretch",
-                    height=220,
-                    hide_index=True,
+            tg_btn_c1, tg_btn_c2, tg_btn_c3 = st.columns([1.2, 1.3, 1.5])
+            with tg_btn_c1:
+                if st.button("🔄 Sync from Telegram Bot", key="btn_tg_sync_updates"):
+                    try:
+                        n_upd = telegram_bot_watchlist.process_pending_telegram_updates(timeout=0)
+                        refreshed_wl = telegram_bot_watchlist.get_watchlist_for_chat()
+                        st.session_state["tg_watch_syms_v2"] = [s for s in refreshed_wl if s in tg_all_opts]
+                        st.success(f"✅ Synced {n_upd} Telegram update(s). Watchlist has {len(refreshed_wl)} stock(s).")
+                    except Exception as sync_err:
+                        st.warning(f"ℹ️ Sync skipped: {sync_err}")
+            with tg_btn_c2:
+                if st.button("📋 Copy Email Watchlist -> TG", key="btn_tg_copy_email"):
+                    copied = telegram_bot_watchlist.load_email_watchlist_into_telegram()
+                    st.session_state["tg_watch_syms_v2"] = [s for s in copied if s in tg_all_opts]
+                    st.success(f"✅ Copied {len(copied)} stock(s) into Telegram Watchlist.")
+            with tg_btn_c3:
+                st.caption(
+                    f"Authorized Telegram chats: **{len(tg_cfg.get('authorized_chat_ids', []))}** | "
+                    f"Updated: `{tg_cfg.get('updated_at_ist') or 'Not yet saved'}`"
                 )
-            else:
-                st.info("No Scenario 1 Watchlist `.70 / .75` hits right now.")
 
-        with tg_sc2_col:
-            st.markdown(f"**⚡ Scenario 2: Intraday F&O H/L .70 / .75 ({len(s2_tg_df)} / {len(all_df)})**")
-            if not s2_tg_df.empty:
-                st.dataframe(
-                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                        s2_tg_df[[
-                            "Symbol", "Chg%", "Matched_Fields",
-                            "Spot_High", "Spot_Low",
-                            "Fut_High", "Fut_Low", "One_Hour_Break_Status"
-                        ]],
-                        source_df=all_df, currency="₹", preformatted=True,
-                    ),
-                    width="stretch",
-                    height=220,
-                    hide_index=True,
-                )
-            else:
-                st.info("No Scenario 2 Intraday H/L `.70 / .75` hits right now.")
+            selected_tg_syms = st.multiselect(
+                "Scenario 1 — Telegram Watchlist Stocks (also editable in Telegram via /start or /add)",
+                options=tg_all_opts,
+                key="tg_watch_syms_v2",
+            )
 
-        ohol_c1, ohol_c2 = st.columns(2)
-        with ohol_c1:
-            st.markdown(f"**🟢 Open = Low (Bullish: {len(ohol_low_df)} / {len(all_df)})**")
-            if not ohol_low_df.empty:
-                st.dataframe(
-                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                        ohol_low_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
-                        source_df=all_df, currency="₹", preformatted=True,
-                    ),
-                    width="stretch",
-                    height=200,
-                    hide_index=True,
-                )
-            else:
-                st.info("No Open = Low stocks right now.")
-        with ohol_c2:
-            st.markdown(f"**🔴 Open = High (Bearish: {len(ohol_high_df)} / {len(all_df)})**")
-            if not ohol_high_df.empty:
-                st.dataframe(
-                    dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                        ohol_high_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
-                        source_df=all_df, currency="₹", preformatted=True,
-                    ),
-                    width="stretch",
-                    height=200,
-                    hide_index=True,
-                )
-            else:
-                st.info("No Open = High stocks right now.")
+            tg_scenarios = telegram_bot_watchlist.extract_telegram_two_scenarios(
+                all_df, watchlist_symbols=selected_tg_syms
+            )
+            s1_tg_df = tg_scenarios["scenario1_watchlist_df"]
+            s2_tg_df = tg_scenarios["scenario2_intraday_df"]
+            ohol_tg = telegram_bot_watchlist.extract_open_high_low_matches(
+                all_df, watchlist_symbols=selected_tg_syms
+            )
+            ohol_low_df = ohol_tg["open_eq_low_df"]
+            ohol_high_df = ohol_tg["open_eq_high_df"]
 
-        tg_act1, tg_act2 = st.columns(2)
-        with tg_act1:
-            if st.button("💾 Save Telegram Watchlist", width="stretch", key="btn_save_tg_wl"):
-                saved_tg = telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
-                st.success(f"✅ Saved {len(saved_tg['watchlist_symbols'])} stock(s) to Telegram Watchlist.")
-        with tg_act2:
-            if st.button("📤 Send .70/.75 & Open=H/L to Telegram Now", width="stretch", key="btn_send_tg_both"):
-                try:
-                    telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
-                    tg_send_res = telegram_bot_watchlist.run_telegram_two_scenario_scan(
-                        precomputed_df=all_df,
-                        send_alert=True,
-                        skip_holiday_check=True,
-                        include_scenario1=True,
-                        include_scenario2=True,
-                        include_open_hl=True,
-                        include_empty_notices=True,
+            tg_sc1_col, tg_sc2_col = st.columns(2)
+            with tg_sc1_col:
+                st.markdown(f"**📋 Scenario 1: Watchlist .70 / .75 ({len(s1_tg_df)} / {len(selected_tg_syms)})**")
+                if not s1_tg_df.empty:
+                    st.dataframe(
+                        dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                            s1_tg_df[[
+                                "Symbol", "Chg%", "Matched_Fields",
+                                "Spot_High", "Spot_Low", "Spot_Close",
+                                "Fut_High", "Fut_Low", "Fut_Close"
+                            ]],
+                            source_df=all_df, currency="₹", preformatted=True,
+                        ),
+                        key="tg_scenario1_grid",
+                        width="stretch",
+                        height=220,
+                        hide_index=True,
                     )
-                    if tg_send_res.get("dispatched"):
-                        st.success(
-                            f"✅ Sent S1 ({tg_send_res['scenario1_count']}), "
-                            f"S2 ({tg_send_res['scenario2_count']}), "
-                            f"Open=Low ({tg_send_res.get('open_eq_low_count', 0)}), "
-                            f"Open=High ({tg_send_res.get('open_eq_high_count', 0)}) to Telegram!"
+                else:
+                    st.info("No Scenario 1 Watchlist `.70 / .75` hits right now.")
+
+            with tg_sc2_col:
+                st.markdown(f"**⚡ Scenario 2: Intraday F&O H/L .70 / .75 ({len(s2_tg_df)} / {len(all_df)})**")
+                if not s2_tg_df.empty:
+                    st.dataframe(
+                        dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                            s2_tg_df[[
+                                "Symbol", "Chg%", "Matched_Fields",
+                                "Spot_High", "Spot_Low",
+                                "Fut_High", "Fut_Low", "One_Hour_Break_Status"
+                            ]],
+                            source_df=all_df, currency="₹", preformatted=True,
+                        ),
+                        key="tg_scenario2_grid",
+                        width="stretch",
+                        height=220,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("No Scenario 2 Intraday H/L `.70 / .75` hits right now.")
+
+            ohol_c1, ohol_c2 = st.columns(2)
+            with ohol_c1:
+                st.markdown(f"**🟢 Open = Low (Bullish: {len(ohol_low_df)} / {len(all_df)})**")
+                if not ohol_low_df.empty:
+                    st.dataframe(
+                        dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                            ohol_low_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                            source_df=all_df, currency="₹", preformatted=True,
+                        ),
+                        key="tg_open_low_grid",
+                        width="stretch",
+                        height=200,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("No Open = Low stocks right now.")
+            with ohol_c2:
+                st.markdown(f"**🔴 Open = High (Bearish: {len(ohol_high_df)} / {len(all_df)})**")
+                if not ohol_high_df.empty:
+                    st.dataframe(
+                        dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                            ohol_high_df[["Symbol", "Chg%", "Day_Open", "Day_High", "Day_Low", "LTP", "One_Hour_Break_Status"]],
+                            source_df=all_df, currency="₹", preformatted=True,
+                        ),
+                        key="tg_open_high_grid",
+                        width="stretch",
+                        height=200,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("No Open = High stocks right now.")
+
+            tg_act1, tg_act2 = st.columns(2)
+            with tg_act1:
+                if st.button("💾 Save Telegram Watchlist", width="stretch", key="btn_save_tg_wl"):
+                    saved_tg = telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
+                    st.success(f"✅ Saved {len(saved_tg['watchlist_symbols'])} stock(s) to Telegram Watchlist.")
+            with tg_act2:
+                if st.button("📤 Send .70/.75 & Open=H/L to Telegram Now", width="stretch", key="btn_send_tg_both"):
+                    try:
+                        telegram_bot_watchlist._set_watchlist_for_chat(selected_tg_syms)
+                        tg_send_res = telegram_bot_watchlist.run_telegram_two_scenario_scan(
+                            precomputed_df=all_df,
+                            send_alert=True,
+                            skip_holiday_check=True,
+                            include_scenario1=True,
+                            include_scenario2=True,
+                            include_open_hl=True,
+                            include_empty_notices=True,
                         )
-                    else:
-                        st.warning("⚠️ No Telegram target chat configured (`TELEGRAM_CHAT_ID` unset and no authorized chat yet). Send `/start` to your bot first.")
-                except Exception as tg_err:
-                    st.error(f"⚠️ Could not send Telegram alert: {tg_err}")
+                        if tg_send_res.get("dispatched"):
+                            st.success(
+                                f"✅ Sent S1 ({tg_send_res['scenario1_count']}), "
+                                f"S2 ({tg_send_res['scenario2_count']}), "
+                                f"Open=Low ({tg_send_res.get('open_eq_low_count', 0)}), "
+                                f"Open=High ({tg_send_res.get('open_eq_high_count', 0)}) to Telegram!"
+                            )
+                        else:
+                            st.warning("⚠️ No Telegram target chat configured (`TELEGRAM_CHAT_ID` unset and no authorized chat yet). Send `/start` to your bot first.")
+                    except Exception as tg_err:
+                        st.error(f"⚠️ Could not send Telegram alert: {tg_err}")
 
 
 # =====================================================================
@@ -1969,7 +2184,7 @@ with tab3:
     mz_sub1, mz_sub4 = st.tabs([
         "🔮 Part I: Weekly Pivot & Money Zone Matrix (Forward Watchlist)",
         "📊 Part II: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
-    ])
+    ], key="mz_subtabs_v2", on_change="rerun")
 
     with mz_sub1:
         st.markdown("##### 🔮 Friday-for-Monday Forward Watchlist (Weekly CPR & Money Zone Matrix)")
@@ -2030,182 +2245,185 @@ with tab3:
             """)
 
     with mz_sub4:
-        st.markdown("##### 📊 Monday 1st-Hour Red Candle & 3-Week Short Follow-Through Backtest Leaderboard")
-        st.caption("Module: `Monday_1H_Red_FollowThrough_Backtest` | Evaluates 2-year historical performance (~100 Mondays) of Monday 10:15 AM short entries across Week 1 (same week), Week 2, and Week 3. Decouples intraday signal detection from forward tracking.")
+        if getattr(mz_sub4, "open", True):
+            st.markdown("##### 📊 Monday 1st-Hour Red Candle & 3-Week Short Follow-Through Backtest Leaderboard")
+            st.caption("Module: `Monday_1H_Red_FollowThrough_Backtest` | Evaluates 2-year historical performance (~100 Mondays) of Monday 10:15 AM short entries across Week 1 (same week), Week 2, and Week 3. Decouples intraday signal detection from forward tracking.")
 
-        # Controls & Filter Row
-        c_bt1, c_bt2, c_bt3, c_bt4 = st.columns([1.5, 1, 1, 1])
-        with c_bt1:
-            bt_req_r1 = st.toggle(
-                "Require Weekly R1 Rejection",
-                value=False,
-                key="bt_req_r1_v2",
-                help="If enabled, restricts backtested signals strictly to Mondays where 1H tested Weekly R1 and closed below. If off, tests all Monday 1H red candles."
-            )
-        with c_bt2:
-            bt_min_sig = st.slider(
-                "Min Signals:",
-                min_value=2,
-                max_value=20,
-                value=3,
-                step=1,
-                key="bt_min_sig_v2",
-                help="Filters out tickers with fewer historical Monday trade signals."
-            )
-        with c_bt3:
-            bt_r1_tol = st.slider(
-                "R1 Zone Tol %:",
-                min_value=0.05,
-                max_value=1.00,
-                value=0.20,
-                step=0.05,
-                key="bt_r1_tol_v2",
-                help="Proximity buffer below Weekly R1 to qualify as a resistance test."
-            ) / 100.0
-        with c_bt4:
-            bt_enforce_sl = st.toggle(
-                "Enforce Hard SL Invalidation",
-                value=False,
-                key="bt_enforce_sl_v2",
-                help="Invalidates W2/W3 follow-through if Week 1 High breaches Monday's 1st-hour High."
-            )
-
-        with st.spinner("Executing 2-Year 3-Week Follow-Through Backtest across F&O Universe..."):
-            leaderboard_df, signals_map = get_monday_backtest_cached(
-                tuple(selected_symbols),
-                bt_req_r1,
-                bt_r1_tol,
-                bt_min_sig,
-                bt_enforce_sl
-            )
-
-        if not leaderboard_df.empty and not rot_summary_df.empty:
-            leaderboard_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
-                leaderboard_df, rot_summary_df, symbol_col="Ticker"
-            )
-            if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
-                leaderboard_df = sector_rotation_engine.apply_sector_gatekeeper(
-                    leaderboard_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
+            # Controls & Filter Row
+            c_bt1, c_bt2, c_bt3, c_bt4 = st.columns([1.5, 1, 1, 1])
+            with c_bt1:
+                bt_req_r1 = st.toggle(
+                    "Require Weekly R1 Rejection",
+                    value=False,
+                    key="bt_req_r1_v2",
+                    help="If enabled, restricts backtested signals strictly to Mondays where 1H tested Weekly R1 and closed below. If off, tests all Monday 1H red candles."
+                )
+            with c_bt2:
+                bt_min_sig = st.slider(
+                    "Min Signals:",
+                    min_value=2,
+                    max_value=20,
+                    value=3,
+                    step=1,
+                    key="bt_min_sig_v2",
+                    help="Filters out tickers with fewer historical Monday trade signals."
+                )
+            with c_bt3:
+                bt_r1_tol = st.slider(
+                    "R1 Zone Tol %:",
+                    min_value=0.05,
+                    max_value=1.00,
+                    value=0.20,
+                    step=0.05,
+                    key="bt_r1_tol_v2",
+                    help="Proximity buffer below Weekly R1 to qualify as a resistance test."
+                ) / 100.0
+            with c_bt4:
+                bt_enforce_sl = st.toggle(
+                    "Enforce Hard SL Invalidation",
+                    value=False,
+                    key="bt_enforce_sl_v2",
+                    help="Invalidates W2/W3 follow-through if Week 1 High breaches Monday's 1st-hour High."
                 )
 
-        if not leaderboard_df.empty:
-            # Metric KPI Cards
-            tot_tested = len(leaderboard_df)
-            avg_w1_wr = round(float(leaderboard_df["W1_Win_Rate_%"].mean()), 1)
-            avg_w1_ret = round(float(leaderboard_df["W1_Avg_Ret_%"].mean()), 2)
-            avg_w1_drop = round(float(leaderboard_df["W1_Avg_Max_Drop_%"].mean()), 2)
-            best_ticker = leaderboard_df.iloc[0]["Ticker"]
-            best_wr = leaderboard_df.iloc[0]["W1_Win_Rate_%"]
+            with st.spinner("Executing 2-Year 3-Week Follow-Through Backtest across F&O Universe..."):
+                leaderboard_df, signals_map = get_monday_backtest_cached(
+                    tuple(selected_symbols),
+                    bt_req_r1,
+                    bt_r1_tol,
+                    bt_min_sig,
+                    bt_enforce_sl
+                )
 
-            bk1, bk2, bk3, bk4 = st.columns(4)
-            with bk1:
-                st.markdown(f"""
-                <div class="metric-card">
-                    <div class="metric-lbl">Tested F&O Tickers</div>
-                    <div class="metric-val" style="color: #00E5FF;">{tot_tested} Stocks</div>
-                </div>
-                """, unsafe_allow_html=True)
-            with bk2:
-                st.markdown(f"""
-                <div class="metric-card">
-                    <div class="metric-lbl">Average W1 Short Win Rate</div>
-                    <div class="metric-val" style="color: {'#00E676' if avg_w1_wr >= 50 else '#FF5252'};">{avg_w1_wr}%</div>
-                </div>
-                """, unsafe_allow_html=True)
-            with bk3:
-                st.markdown(f"""
-                <div class="metric-card">
-                    <div class="metric-lbl">Avg W1 Close Drop (Profit)</div>
-                    <div class="metric-val" style="color: #FFD54F;">+{avg_w1_ret}% (MFE: +{avg_w1_drop}%)</div>
-                </div>
-                """, unsafe_allow_html=True)
-            with bk4:
-                st.markdown(f"""
-                <div class="metric-card">
-                    <div class="metric-lbl">Top Consistent Winner</div>
-                    <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{best_ticker} ({best_wr}%)</div>
-                </div>
-                """, unsafe_allow_html=True)
-
-            # Search filter
-            search_bt = st.text_input("🔍 Search Stock in Backtest Leaderboard:", "", key="search_bt_v2").strip().upper()
-            filtered_lb = leaderboard_df
-            if search_bt:
-                filtered_lb = filtered_lb[filtered_lb["Ticker"].str.contains(search_bt)]
-
-            h_bt_tbl = min(500, max(260, 55 + len(filtered_lb) * 38))
-            st.dataframe(
-                filtered_lb.style.format({
-                    "W1_Win_Rate_%": "{:.1f}%",
-                    "W1_Avg_Ret_%": "{:+.2f}%",
-                    "W1_Avg_Max_Drop_%": "{:+.2f}%",
-                    "W2_Win_Rate_%": "{:.1f}%",
-                    "W2_Avg_Ret_%": "{:+.2f}%",
-                    "W2_Continuation_%": "{:.1f}%",
-                    "W3_Win_Rate_%": "{:.1f}%",
-                    "W3_Avg_Ret_%": "{:+.2f}%",
-                    "W3_Continuation_%": "{:.1f}%"
-                }),
-                width="stretch",
-                height=h_bt_tbl,
-                column_config={
-                    "Ticker": st.column_config.TextColumn("Ticker", width="small"),
-                    "Total_Signals": st.column_config.NumberColumn("Total Mondays", help="Count of qualifying Monday 1st-hour red setups over 2-year window.", width="small"),
-                    "W1_Win_Rate_%": st.column_config.TextColumn("W1 Win Rate", help="Same-week short win rate (Friday close < Monday 10:15 entry).", width="small"),
-                    "W1_Avg_Ret_%": st.column_config.TextColumn("W1 Avg Drop %", help="Mean close-to-close short return (positive = profitable drop).", width="small"),
-                    "W1_Avg_Max_Drop_%": st.column_config.TextColumn("W1 Max Drop (MFE)", help="Mean Maximum Favorable Excursion (intraday low drop) during Week 1.", width="small"),
-                    "W2_Win_Rate_%": st.column_config.TextColumn("W2 Win Rate", help="Next-week Friday close short win rate.", width="small"),
-                    "W2_Avg_Ret_%": st.column_config.TextColumn("W2 Avg Ret %", help="Next-week mean return from Monday entry.", width="small"),
-                    "W2_Continuation_%": st.column_config.TextColumn("W2 Cont %", help="Percentage of Week 1 winners that remained in profit through Week 2.", width="small"),
-                    "W3_Win_Rate_%": st.column_config.TextColumn("W3 Win Rate", help="Third-week Friday close short win rate.", width="small"),
-                    "W3_Avg_Ret_%": st.column_config.TextColumn("W3 Avg Ret %", help="Third-week mean return from Monday entry.", width="small"),
-                    "W3_Continuation_%": st.column_config.TextColumn("W3 Cont %", help="Percentage of Week 2 winners that remained in profit through Week 3.", width="small")
-                }
-            )
-
-            # CSV Download
-            csv_bt = filtered_lb.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Export 3-Week Follow-Through Backtest Leaderboard (CSV)",
-                data=csv_bt,
-                file_name=f"Monday_1H_3Week_FollowThrough_Backtest_{base_meta.get('live_date', 'today')}.csv",
-                mime="text/csv",
-                width="stretch",
-                key="btn_dl_bt_v2"
-            )
-
-            # Trade-by-trade drilldown
-            st.markdown("---")
-            st.markdown("##### 🔬 Trade-by-Trade Historical Drill-Down")
-            st.caption("Inspect individual Monday signals, entry prices, and multi-week returns for any selected F&O stock.")
-            ticker_list = filtered_lb["Ticker"].tolist()
-            if ticker_list:
-                sel_ticker = st.selectbox("Select Ticker for Detailed Trade Log:", ticker_list, index=0, key="sel_bt_ticker_v2")
-                stock_signals = signals_map.get(sel_ticker, pd.DataFrame())
-                if not stock_signals.empty:
-                    st.dataframe(
-                        stock_signals.style.format({
-                            "1H_Open": "₹{:.2f}",
-                            "1H_High": "₹{:.2f}",
-                            "1H_Low": "₹{:.2f}",
-                            "1H_Close": "₹{:.2f}",
-                            "entry_price": "₹{:.2f}",
-                            "Prev_W_R1": "₹{:.2f}",
-                            "W1_Close": "₹{:.2f}",
-                            "W1_Close_Ret_%": "{:+.2f}%",
-                            "W1_Max_Drop_%": "{:+.2f}%",
-                            "W2_Close": "₹{:.2f}",
-                            "W2_Close_Ret_%": "{:+.2f}%",
-                            "W2_Max_Drop_%": "{:+.2f}%",
-                            "W3_Close": "₹{:.2f}",
-                            "W3_Close_Ret_%": "{:+.2f}%",
-                            "W3_Max_Drop_%": "{:+.2f}%"
-                        }),
-                        width="stretch",
-                        height=min(400, 55 + len(stock_signals) * 38)
+            if not leaderboard_df.empty and not rot_summary_df.empty:
+                leaderboard_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
+                    leaderboard_df, rot_summary_df, symbol_col="Ticker"
+                )
+                if "bearish" in sector_gate_mode.lower() or "dual" in sector_gate_mode.lower():
+                    leaderboard_df = sector_rotation_engine.apply_sector_gatekeeper(
+                        leaderboard_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
                     )
-        else:
-            st.info("ℹ️ No stocks met the backtest criteria with the current minimum signal threshold. Try reducing 'Min Signals' or loosening R1 tolerance.")
+
+            if not leaderboard_df.empty:
+                # Metric KPI Cards
+                tot_tested = len(leaderboard_df)
+                avg_w1_wr = round(float(leaderboard_df["W1_Win_Rate_%"].mean()), 1)
+                avg_w1_ret = round(float(leaderboard_df["W1_Avg_Ret_%"].mean()), 2)
+                avg_w1_drop = round(float(leaderboard_df["W1_Avg_Max_Drop_%"].mean()), 2)
+                best_ticker = leaderboard_df.iloc[0]["Ticker"]
+                best_wr = leaderboard_df.iloc[0]["W1_Win_Rate_%"]
+
+                bk1, bk2, bk3, bk4 = st.columns(4)
+                with bk1:
+                    st.markdown(f"""
+                    <div class="metric-card">
+                        <div class="metric-lbl">Tested F&O Tickers</div>
+                        <div class="metric-val" style="color: #00E5FF;">{tot_tested} Stocks</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with bk2:
+                    st.markdown(f"""
+                    <div class="metric-card">
+                        <div class="metric-lbl">Average W1 Short Win Rate</div>
+                        <div class="metric-val" style="color: {'#00E676' if avg_w1_wr >= 50 else '#FF5252'};">{avg_w1_wr}%</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with bk3:
+                    st.markdown(f"""
+                    <div class="metric-card">
+                        <div class="metric-lbl">Avg W1 Close Drop (Profit)</div>
+                        <div class="metric-val" style="color: #FFD54F;">+{avg_w1_ret}% (MFE: +{avg_w1_drop}%)</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with bk4:
+                    st.markdown(f"""
+                    <div class="metric-card">
+                        <div class="metric-lbl">Top Consistent Winner</div>
+                        <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{best_ticker} ({best_wr}%)</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                # Search filter
+                search_bt = st.text_input("🔍 Search Stock in Backtest Leaderboard:", "", key="search_bt_v2").strip().upper()
+                filtered_lb = leaderboard_df
+                if search_bt:
+                    filtered_lb = filtered_lb[filtered_lb["Ticker"].str.contains(search_bt)]
+
+                h_bt_tbl = min(500, max(260, 55 + len(filtered_lb) * 38))
+                st.dataframe(
+                    filtered_lb.style.format({
+                        "W1_Win_Rate_%": "{:.1f}%",
+                        "W1_Avg_Ret_%": "{:+.2f}%",
+                        "W1_Avg_Max_Drop_%": "{:+.2f}%",
+                        "W2_Win_Rate_%": "{:.1f}%",
+                        "W2_Avg_Ret_%": "{:+.2f}%",
+                        "W2_Continuation_%": "{:.1f}%",
+                        "W3_Win_Rate_%": "{:.1f}%",
+                        "W3_Avg_Ret_%": "{:+.2f}%",
+                        "W3_Continuation_%": "{:.1f}%"
+                    }),
+                    key="monday_followthrough_bt_grid",
+                    width="stretch",
+                    height=h_bt_tbl,
+                    column_config={
+                        "Ticker": st.column_config.TextColumn("Ticker", width="small"),
+                        "Total_Signals": st.column_config.NumberColumn("Total Mondays", help="Count of qualifying Monday 1st-hour red setups over 2-year window.", width="small"),
+                        "W1_Win_Rate_%": st.column_config.TextColumn("W1 Win Rate", help="Same-week short win rate (Friday close < Monday 10:15 entry).", width="small"),
+                        "W1_Avg_Ret_%": st.column_config.TextColumn("W1 Avg Drop %", help="Mean close-to-close short return (positive = profitable drop).", width="small"),
+                        "W1_Avg_Max_Drop_%": st.column_config.TextColumn("W1 Max Drop (MFE)", help="Mean Maximum Favorable Excursion (intraday low drop) during Week 1.", width="small"),
+                        "W2_Win_Rate_%": st.column_config.TextColumn("W2 Win Rate", help="Next-week Friday close short win rate.", width="small"),
+                        "W2_Avg_Ret_%": st.column_config.TextColumn("W2 Avg Ret %", help="Next-week mean return from Monday entry.", width="small"),
+                        "W2_Continuation_%": st.column_config.TextColumn("W2 Cont %", help="Percentage of Week 1 winners that remained in profit through Week 2.", width="small"),
+                        "W3_Win_Rate_%": st.column_config.TextColumn("W3 Win Rate", help="Third-week Friday close short win rate.", width="small"),
+                        "W3_Avg_Ret_%": st.column_config.TextColumn("W3 Avg Ret %", help="Third-week mean return from Monday entry.", width="small"),
+                        "W3_Continuation_%": st.column_config.TextColumn("W3 Cont %", help="Percentage of Week 2 winners that remained in profit through Week 3.", width="small")
+                    }
+                )
+
+                # CSV Download
+                csv_bt = filtered_lb.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    label="📥 Export 3-Week Follow-Through Backtest Leaderboard (CSV)",
+                    data=csv_bt,
+                    file_name=f"Monday_1H_3Week_FollowThrough_Backtest_{base_meta.get('live_date', 'today')}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    key="btn_dl_bt_v2"
+                )
+
+                # Trade-by-trade drilldown
+                st.markdown("---")
+                st.markdown("##### 🔬 Trade-by-Trade Historical Drill-Down")
+                st.caption("Inspect individual Monday signals, entry prices, and multi-week returns for any selected F&O stock.")
+                ticker_list = filtered_lb["Ticker"].tolist()
+                if ticker_list:
+                    sel_ticker = st.selectbox("Select Ticker for Detailed Trade Log:", ticker_list, index=0, key="sel_bt_ticker_v2")
+                    stock_signals = signals_map.get(sel_ticker, pd.DataFrame())
+                    if not stock_signals.empty:
+                        st.dataframe(
+                            stock_signals.style.format({
+                                "1H_Open": "₹{:.2f}",
+                                "1H_High": "₹{:.2f}",
+                                "1H_Low": "₹{:.2f}",
+                                "1H_Close": "₹{:.2f}",
+                                "entry_price": "₹{:.2f}",
+                                "Prev_W_R1": "₹{:.2f}",
+                                "W1_Close": "₹{:.2f}",
+                                "W1_Close_Ret_%": "{:+.2f}%",
+                                "W1_Max_Drop_%": "{:+.2f}%",
+                                "W2_Close": "₹{:.2f}",
+                                "W2_Close_Ret_%": "{:+.2f}%",
+                                "W2_Max_Drop_%": "{:+.2f}%",
+                                "W3_Close": "₹{:.2f}",
+                                "W3_Close_Ret_%": "{:+.2f}%",
+                                "W3_Max_Drop_%": "{:+.2f}%"
+                            }),
+                            key="monday_followthrough_drill_grid",
+                            width="stretch",
+                            height=min(400, 55 + len(stock_signals) * 38)
+                        )
+            else:
+                st.info("ℹ️ No stocks met the backtest criteria with the current minimum signal threshold. Try reducing 'Min Signals' or loosening R1 tolerance.")
 
         # Documentation expander
         with st.expander("📖 Developer Documentation: 3-Week Short Follow-Through Backtest Architecture"):
@@ -3263,7 +3481,7 @@ with tab_swing:
         "⚡ Volatility Compression: Coiled Spring (NR7 + BB Squeeze)",
         "🏛️ Sector RS vs Nifty 750 (Mansfield & Rotation)",
         "📋 Full Universe Swing Optimization Monitor"
-    ])
+    ], key="swing_subtabs_v2", on_change="rerun")
 
     with sw_sub1:
         st.markdown("##### ⭐ High-Conviction Swing Trade Candidates (Multi-Dimensional Alignment)")
@@ -3357,36 +3575,40 @@ with tab_swing:
             else:
                 st.info("ℹ️ No symbols match the selected BB/KC filter right now.")
 
-            with st.expander("🧪 Zero Look-Ahead BB/KC Squeeze Strategy Backtest (`t+1 Open` Execution)", expanded=False):
-                bt_col1, bt_col2 = st.columns([2, 1])
-                with bt_col1:
-                    bt_sym = st.selectbox(
-                        "Select Symbol for 1Y Daily Zero Look-Ahead Backtest",
-                        options=all_df["Symbol"].tolist(),
-                        index=0,
-                        key="bbkc_bt_symbol_select",
-                    )
-                with bt_col2:
-                    st.caption("Uses 1Y Daily OHLCV cache; signal evaluated at `t` Close, fills strictly at `t+1 Open`.")
-                df_bt_daily = st.session_state.get("daily_cache_v2", {}).get(bt_sym)
-                if df_bt_daily is not None and not df_bt_daily.empty:
-                    bt_res = bb_kc_squeeze_momentum_engine.backtest_bb_kc_squeeze_zero_lookahead(
-                        df_bt_daily,
-                        min_squeeze_bars=bb_kc_min_bars,
-                        require_kc_close=bb_kc_require_kc,
-                    )
-                    m_bt = bt_res["metrics"]
-                    bm1, bm2, bm3, bm4 = st.columns(4)
-                    bm1.metric("Total Trades", m_bt["total_trades"])
-                    bm2.metric("Win Rate", f"{m_bt['win_rate_pct']}%")
-                    bm3.metric("Total Return", f"{m_bt['total_return_pct']}%")
-                    bm4.metric("Max Drawdown", f"{m_bt['max_drawdown_pct']}%")
-                    if not bt_res["trades_df"].empty:
-                        st.dataframe(bt_res["trades_df"], width="stretch", height=240, hide_index=True)
+            _exp_bbkc_bt = st.expander("🧪 Zero Look-Ahead BB/KC Squeeze Strategy Backtest (`t+1 Open` Execution)", expanded=False, on_change="rerun")
+            with _exp_bbkc_bt:
+                if getattr(_exp_bbkc_bt, "open", True):
+                    bt_col1, bt_col2 = st.columns([2, 1])
+                    with bt_col1:
+                        bt_sym = st.selectbox(
+                            "Select Symbol for 1Y Daily Zero Look-Ahead Backtest",
+                            options=all_df["Symbol"].tolist(),
+                            index=0,
+                            key="bbkc_bt_symbol_select",
+                        )
+                    with bt_col2:
+                        st.caption("Uses 1Y Daily OHLCV (lazy Parquet / cache); signal evaluated at `t` Close, fills strictly at `t+1 Open`.")
+                    df_bt_daily = st.session_state.get("daily_cache_v2", {}).get(bt_sym)
+                    if df_bt_daily is None or df_bt_daily.empty:
+                        df_bt_daily = parquet_store_engine.load_ticker_history_lazy(bt_sym, engine="polars")
+                    if df_bt_daily is not None and not df_bt_daily.empty:
+                        bt_res = bb_kc_squeeze_momentum_engine.backtest_bb_kc_squeeze_zero_lookahead(
+                            df_bt_daily,
+                            min_squeeze_bars=bb_kc_min_bars,
+                            require_kc_close=bb_kc_require_kc,
+                        )
+                        m_bt = bt_res["metrics"]
+                        bm1, bm2, bm3, bm4 = st.columns(4)
+                        bm1.metric("Total Trades", m_bt["total_trades"])
+                        bm2.metric("Win Rate", f"{m_bt['win_rate_pct']}%")
+                        bm3.metric("Total Return", f"{m_bt['total_return_pct']}%")
+                        bm4.metric("Max Drawdown", f"{m_bt['max_drawdown_pct']}%")
+                        if not bt_res["trades_df"].empty:
+                            st.dataframe(bt_res["trades_df"], key="bbkc_bt_trades_grid", width="stretch", height=240, hide_index=True)
+                        else:
+                            st.info(f"No historical squeeze releases detected on `{bt_sym}` with Min Squeeze Bars = {bb_kc_min_bars}.")
                     else:
-                        st.info(f"No historical squeeze releases detected on `{bt_sym}` with Min Squeeze Bars = {bb_kc_min_bars}.")
-                else:
-                    st.info("Daily 1Y cache unavailable for this symbol.")
+                        st.info("Daily OHLCV cache unavailable for this symbol.")
         else:
             st.warning("BB/KC Squeeze & Momentum columns are not yet populated. Click Refresh Data.")
 
@@ -3487,37 +3709,41 @@ with tab_swing:
             else:
                 st.info("ℹ️ No symbols match the selected Darvas Box filter right now.")
 
-            with st.expander("🧪 Zero Look-Ahead Darvas Box Backtest (`t+1 Open` Execution)", expanded=False):
-                dbt_c1, dbt_c2 = st.columns([2, 1])
-                with dbt_c1:
-                    dbt_sym = st.selectbox(
-                        "Select Symbol for 1Y Daily Darvas Backtest",
-                        options=all_df["Symbol"].tolist(),
-                        index=0,
-                        key="darvas_bt_symbol_select",
-                    )
-                with dbt_c2:
-                    st.caption("Triggers on `t` Close (`BREAKOUT`/`BREAKDOWN`), enters strictly at `t+1 Open`.")
-                df_dbt_daily = st.session_state.get("daily_cache_v2", {}).get(dbt_sym)
-                if df_dbt_daily is not None and not df_dbt_daily.empty:
-                    dbt_res = darvas_box_engine.backtest_darvas_box_zero_lookahead(
-                        df_dbt_daily,
-                        confirm_bars=darvas_confirm_bars,
-                        vol_mult=darvas_vol_mult,
-                        max_box_height_pct=darvas_max_box_pct,
-                    )
-                    m_dbt = dbt_res["metrics"]
-                    dm1, dm2, dm3, dm4 = st.columns(4)
-                    dm1.metric("Total Trades", m_dbt["total_trades"])
-                    dm2.metric("Win Rate", f"{m_dbt['win_rate_pct']}%")
-                    dm3.metric("Total Return", f"{m_dbt['total_return_pct']}%")
-                    dm4.metric("Max Drawdown", f"{m_dbt['max_drawdown_pct']}%")
-                    if not dbt_res["trades_df"].empty:
-                        st.dataframe(dbt_res["trades_df"], width="stretch", height=240, hide_index=True)
+            _exp_darvas_bt = st.expander("🧪 Zero Look-Ahead Darvas Box Backtest (`t+1 Open` Execution)", expanded=False, on_change="rerun")
+            with _exp_darvas_bt:
+                if getattr(_exp_darvas_bt, "open", True):
+                    dbt_c1, dbt_c2 = st.columns([2, 1])
+                    with dbt_c1:
+                        dbt_sym = st.selectbox(
+                            "Select Symbol for 1Y Daily Darvas Backtest",
+                            options=all_df["Symbol"].tolist(),
+                            index=0,
+                            key="darvas_bt_symbol_select",
+                        )
+                    with dbt_c2:
+                        st.caption("Triggers on `t` Close (`BREAKOUT`/`BREAKDOWN`), enters strictly at `t+1 Open`.")
+                    df_dbt_daily = st.session_state.get("daily_cache_v2", {}).get(dbt_sym)
+                    if df_dbt_daily is None or df_dbt_daily.empty:
+                        df_dbt_daily = parquet_store_engine.load_ticker_history_lazy(dbt_sym, engine="polars")
+                    if df_dbt_daily is not None and not df_dbt_daily.empty:
+                        dbt_res = darvas_box_engine.backtest_darvas_box_zero_lookahead(
+                            df_dbt_daily,
+                            confirm_bars=darvas_confirm_bars,
+                            vol_mult=darvas_vol_mult,
+                            max_box_height_pct=darvas_max_box_pct,
+                        )
+                        m_dbt = dbt_res["metrics"]
+                        dm1, dm2, dm3, dm4 = st.columns(4)
+                        dm1.metric("Total Trades", m_dbt["total_trades"])
+                        dm2.metric("Win Rate", f"{m_dbt['win_rate_pct']}%")
+                        dm3.metric("Total Return", f"{m_dbt['total_return_pct']}%")
+                        dm4.metric("Max Drawdown", f"{m_dbt['max_drawdown_pct']}%")
+                        if not dbt_res["trades_df"].empty:
+                            st.dataframe(dbt_res["trades_df"], key="darvas_bt_trades_grid", width="stretch", height=240, hide_index=True)
+                        else:
+                            st.info(f"No historical Darvas triggers detected on `{dbt_sym}` with current parameters.")
                     else:
-                        st.info(f"No historical Darvas triggers detected on `{dbt_sym}` with current parameters.")
-                else:
-                    st.info("Daily 1Y cache unavailable for this symbol.")
+                        st.info("Daily OHLCV cache unavailable for this symbol.")
         else:
             st.warning("Darvas Box columns are not yet populated. Click Refresh Data.")
 
@@ -3667,50 +3893,52 @@ with tab_swing:
         else:
             st.info("ℹ️ Daily cache unavailable; click Refresh Data to scan Stage 3 setups.")
 
-        with st.expander("🧪 5-Year Comparative Backtest: Mode A (Immediate) vs. Mode B (Retest 'Kiss of Death')", expanded=False):
-            bt_u_col1, bt_u_col2 = st.columns([2, 1])
-            with bt_u_col1:
-                bt_univ_choice = st.radio(
-                    "5Y Backtest Universe",
-                    options=["Top 30 Liquid F&O (Fast ~5–10s)", f"Current Screener Universe ({len(selected_symbols)} symbols)"],
-                    horizontal=True,
-                    key="s3_bt_univ_radio",
-                )
-            with bt_u_col2:
-                run_s3_bt = st.button("🚀 Run 5-Year Mode A vs Mode B Backtest", key="btn_run_s3_5y_bt", width="stretch")
-
-            if run_s3_bt:
-                bt_syms = TOP_30_LIQUID if bt_univ_choice.startswith("Top 30") else selected_symbols
-                with st.spinner(f"Fetching/loading 5-year daily OHLCV for {len(bt_syms)} symbols and simulating Mode A vs Mode B..."):
-                    d5y_map = get_stage3_5y_data_cached(tuple(bt_syms))
-                    bt_s3_res = stage3_52w_high_50ema_short_engine.backtest_50ema_short_modes(
-                        d5y_map,
-                        recency_min=s3_rec_min,
-                        recency_max=s3_rec_max,
-                        min_above_50_days=s3_above50,
-                        max_close_pos=s3_close_pos,
-                        vol_mult=s3_vol_mult,
-                        max_ema50_slope_pct=s3_slope_pct / 100.0,
-                        max_hold_days=s3_max_hold,
-                        t1_mode=s3_t1_mode,
+        _exp_stage3_bt = st.expander("🧪 5-Year Comparative Backtest: Mode A (Immediate) vs. Mode B (Retest 'Kiss of Death')", expanded=False, on_change="rerun")
+        with _exp_stage3_bt:
+            if getattr(_exp_stage3_bt, "open", True):
+                bt_u_col1, bt_u_col2 = st.columns([2, 1])
+                with bt_u_col1:
+                    bt_univ_choice = st.radio(
+                        "5Y Backtest Universe",
+                        options=["Top 30 Liquid F&O (Fast ~5–10s)", f"Current Screener Universe ({len(selected_symbols)} symbols)"],
+                        horizontal=True,
+                        key="s3_bt_univ_radio",
                     )
-                    st.session_state["stage3_5y_bt_res"] = bt_s3_res
+                with bt_u_col2:
+                    run_s3_bt = st.button("🚀 Run 5-Year Mode A vs Mode B Backtest", key="btn_run_s3_5y_bt", width="stretch")
 
-            bt_s3_res = st.session_state.get("stage3_5y_bt_res")
-            if bt_s3_res is not None:
-                st.markdown("**📊 Comparative 5-Year Backtest Results (Zero Look-Ahead, t+1 Open × 0.999 Short Slippage, Conservative SL First)**")
-                st.dataframe(bt_s3_res["comparison_df"], width="stretch", hide_index=True)
-                if not bt_s3_res["all_trades"].empty:
-                    st.dataframe(bt_s3_res["all_trades"], width="stretch", height=320, hide_index=True)
-                    st.download_button(
-                        "📥 Export 5-Year Mode A vs Mode B Trade Log (CSV)",
-                        data=bt_s3_res["all_trades"].to_csv(index=False).encode("utf-8"),
-                        file_name=f"stage3_5y_backtest_trades_{datetime.date.today()}.csv",
-                        mime="text/csv",
-                        key="dl_stage3_bt_csv",
-                    )
-                else:
-                    st.info("No historical trades triggered across the tested universe with current filter thresholds.")
+                if run_s3_bt:
+                    bt_syms = TOP_30_LIQUID if bt_univ_choice.startswith("Top 30") else selected_symbols
+                    with st.spinner(f"Fetching/loading 5-year daily OHLCV for {len(bt_syms)} symbols and simulating Mode A vs Mode B..."):
+                        d5y_map = get_stage3_5y_data_cached(tuple(bt_syms))
+                        bt_s3_res = stage3_52w_high_50ema_short_engine.backtest_50ema_short_modes(
+                            d5y_map,
+                            recency_min=s3_rec_min,
+                            recency_max=s3_rec_max,
+                            min_above_50_days=s3_above50,
+                            max_close_pos=s3_close_pos,
+                            vol_mult=s3_vol_mult,
+                            max_ema50_slope_pct=s3_slope_pct / 100.0,
+                            max_hold_days=s3_max_hold,
+                            t1_mode=s3_t1_mode,
+                        )
+                        st.session_state["stage3_5y_bt_res"] = bt_s3_res
+
+                bt_s3_res = st.session_state.get("stage3_5y_bt_res")
+                if bt_s3_res is not None:
+                    st.markdown("**📊 Comparative 5-Year Backtest Results (Zero Look-Ahead, t+1 Open × 0.999 Short Slippage, Conservative SL First)**")
+                    st.dataframe(bt_s3_res["comparison_df"], key="stage3_comp_bt_grid", width="stretch", hide_index=True)
+                    if not bt_s3_res["all_trades"].empty:
+                        st.dataframe(bt_s3_res["all_trades"], key="stage3_all_trades_grid", width="stretch", height=320, hide_index=True)
+                        st.download_button(
+                            "📥 Export 5-Year Mode A vs Mode B Trade Log (CSV)",
+                            data=bt_s3_res["all_trades"].to_csv(index=False).encode("utf-8"),
+                            file_name=f"stage3_5y_backtest_trades_{datetime.date.today()}.csv",
+                            mime="text/csv",
+                            key="dl_stage3_bt_csv",
+                        )
+                    else:
+                        st.info("No historical trades triggered across the tested universe with current filter thresholds.")
 
     with sw_sub2:
         st.markdown("##### ⚡ The 'Coiled Spring' Monitor: NR7 Range Contraction & 120-Day BB Squeeze")
@@ -3731,70 +3959,75 @@ with tab_swing:
             st.info("ℹ️ No symbols currently in NR7 or BB Squeeze compression state.")
 
     with sw_sub_sec:
-        st.markdown("##### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth Gatekeeper")
-        st.caption(
-            f"Benchmark: {rot_bench_choice}. Evaluates RS-Ratio vs. RS-Momentum centered at (100, 100), "
-            "10-day Rank Delta velocity, and % F&O constituents > 20-Day EMA. Full interactive controls available on Page 4."
-        )
-
-        if not rot_summary_df.empty:
-            rot_disp = rot_summary_df[[
-                c for c in [
-                    "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
-                    "Quadrant", "Stage0_Matrix_Verdict", "RS_Ratio", "RS_Momentum",
-                    "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
-                ] if c in rot_summary_df.columns
-            ]].copy()
-            st.dataframe(
-                rot_disp.style.format({
-                    "RS_Ratio": "{:.2f}",
-                    "RS_Momentum": "{:.2f}",
-                    "Rank_Delta": "{:+d}",
-                    "Breadth_%": "{:.1f}%"
-                }, na_rep="N/A"),
-                width="stretch",
-                height=min(460, 55 + len(rot_disp) * 36),
-                hide_index=True
+        @st.fragment(parallel=True)
+        def _render_sector_rotation_map_fragment():
+            st.markdown("##### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth Gatekeeper")
+            st.caption(
+                f"Benchmark: {rot_bench_choice}. Evaluates RS-Ratio vs. RS-Momentum centered at (100, 100), "
+                "10-day Rank Delta velocity, and % F&O constituents > 20-Day EMA. Full interactive controls available on Page 4."
             )
 
-            # Compact 4-Quadrant RRG Scatter Plot (5-Day Trailing Tails)
-            rot_hist_dict = rot_pipeline_res.get("history_dict", {})
-            t_rat = rot_hist_dict.get("ratio", pd.DataFrame()).tail(5)
-            t_mom = rot_hist_dict.get("momentum", pd.DataFrame()).tail(5)
-            if not t_rat.empty and not t_mom.empty:
-                fig_sw_rrg = go.Figure()
-                fig_sw_rrg.add_vline(x=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
-                fig_sw_rrg.add_hline(y=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
-                q_c = {"Leading": "#00E676", "Improving": "#29B6F6", "Weakening": "#FFD54F", "Lagging": "#FF5252"}
-                for _, sr in rot_summary_df.iterrows():
-                    sk = sr["Sector_Key"]
-                    if sk in t_rat.columns and sk in t_mom.columns:
-                        xs = t_rat[sk].dropna()
-                        ys = t_mom[sk].loc[xs.index].dropna()
-                        c_i = xs.index.intersection(ys.index)
-                        if len(c_i) > 0:
-                            col_hex = q_c.get(sr["Quadrant"], "#EAECEF")
-                            s_lbl = sr["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
-                            fig_sw_rrg.add_trace(go.Scatter(
-                                x=xs.loc[c_i].values, y=ys.loc[c_i].values,
-                                mode="lines+markers", line=dict(color=col_hex, width=1.8),
-                                marker=dict(size=5, color=col_hex), showlegend=False
-                            ))
-                            fig_sw_rrg.add_trace(go.Scatter(
-                                x=[float(xs.loc[c_i].iloc[-1])], y=[float(ys.loc[c_i].iloc[-1])],
-                                mode="markers+text", text=[s_lbl], textposition="top center",
-                                textfont=dict(color=col_hex, size=10),
-                                marker=dict(size=10, color=col_hex), showlegend=False
-                            ))
-                fig_sw_rrg.update_layout(
-                    title="NSE Sector Rotation (5-Day Trailing Tails) | (100, 100) Crosshairs",
-                    xaxis_title="RS-Ratio (Relative Trend)",
-                    yaxis_title="RS-Momentum (Relative Velocity)",
-                    template="plotly_dark",
-                    height=440,
-                    margin=dict(l=30, r=20, t=45, b=30)
+            if not rot_summary_df.empty:
+                rot_disp = rot_summary_df[[
+                    c for c in [
+                        "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
+                        "Quadrant", "Stage0_Matrix_Verdict", "RS_Ratio", "RS_Momentum",
+                        "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
+                    ] if c in rot_summary_df.columns
+                ]].copy()
+                st.dataframe(
+                    rot_disp.style.format({
+                        "RS_Ratio": "{:.2f}",
+                        "RS_Momentum": "{:.2f}",
+                        "Rank_Delta": "{:+d}",
+                        "Breadth_%": "{:.1f}%"
+                    }, na_rep="N/A"),
+                    key="sector_rotation_summary_grid",
+                    width="stretch",
+                    height=min(460, 55 + len(rot_disp) * 36),
+                    hide_index=True
                 )
-                st.plotly_chart(fig_sw_rrg, width="stretch")
+
+                # Compact 4-Quadrant RRG Scatter Plot (5-Day Trailing Tails)
+                rot_hist_dict = rot_pipeline_res.get("history_dict", {})
+                t_rat = rot_hist_dict.get("ratio", pd.DataFrame()).tail(5)
+                t_mom = rot_hist_dict.get("momentum", pd.DataFrame()).tail(5)
+                if not t_rat.empty and not t_mom.empty:
+                    fig_sw_rrg = go.Figure()
+                    fig_sw_rrg.add_vline(x=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
+                    fig_sw_rrg.add_hline(y=100.0, line_width=1.2, line_dash="dash", line_color="#94A3B8")
+                    q_c = {"Leading": "#00E676", "Improving": "#29B6F6", "Weakening": "#FFD54F", "Lagging": "#FF5252"}
+                    for _, sr in rot_summary_df.iterrows():
+                        sk = sr["Sector_Key"]
+                        if sk in t_rat.columns and sk in t_mom.columns:
+                            xs = t_rat[sk].dropna()
+                            ys = t_mom[sk].loc[xs.index].dropna()
+                            c_i = xs.index.intersection(ys.index)
+                            if len(c_i) > 0:
+                                col_hex = q_c.get(sr["Quadrant"], "#EAECEF")
+                                s_lbl = sr["Sector_Name"].replace("Nifty ", "").replace(" (F&O Proxy)", "*")
+                                fig_sw_rrg.add_trace(go.Scatter(
+                                    x=xs.loc[c_i].values, y=ys.loc[c_i].values,
+                                    mode="lines+markers", line=dict(color=col_hex, width=1.8),
+                                    marker=dict(size=5, color=col_hex), showlegend=False
+                                ))
+                                fig_sw_rrg.add_trace(go.Scatter(
+                                    x=[float(xs.loc[c_i].iloc[-1])], y=[float(ys.loc[c_i].iloc[-1])],
+                                    mode="markers+text", text=[s_lbl], textposition="top center",
+                                    textfont=dict(color=col_hex, size=10),
+                                    marker=dict(size=10, color=col_hex), showlegend=False
+                                ))
+                    fig_sw_rrg.update_layout(
+                        title="NSE Sector Rotation (5-Day Trailing Tails) | (100, 100) Crosshairs",
+                        xaxis_title="RS-Ratio (Relative Trend)",
+                        yaxis_title="RS-Momentum (Relative Velocity)",
+                        template="plotly_dark",
+                        height=440,
+                        margin=dict(l=30, r=20, t=45, b=30)
+                    )
+                    st.plotly_chart(fig_sw_rrg, key="sector_rrg_map_chart", width="stretch")
+
+        _render_sector_rotation_map_fragment()
 
         st.markdown("---")
         st.markdown("##### 🏛️ Sector Relative Strength vs. Nifty 750 (Institutional Capital Rotation)")
@@ -4067,332 +4300,395 @@ with tab_risk:
 
 
 # =====================================================================
-# TAB 4: INTERACTIVE TECHNICAL CHART
+# TAB 4: INTERACTIVE TECHNICAL CHART (DEEP DIVE WORKSPACE)
 # =====================================================================
 with tab4:
-    st.markdown("#### 5. Multi-Timeframe Interactive Technical Chart, BB/KC Squeeze & Fibonacci Overlay")
-    ch_c1, ch_c2, ch_c3, ch_c4, ch_c5 = st.columns([1.6, 1.4, 1.1, 1.0, 1.1])
-    with ch_c1:
-        chart_sym = st.selectbox("Select Symbol for Deep Dive", options=selected_symbols, index=0)
-    with ch_c2:
-        chart_tf_mode = st.radio(
-            "Chart Timeframe",
-            options=["Intraday (5d)", "Daily (1Y - Last 90 Bars)"],
-            horizontal=True,
-            key="tab4_chart_tf_mode",
-        )
-    with ch_c3:
-        show_bbkc_overlay = st.checkbox(
-            "💥 Overlay BB/KC Squeeze & Momentum",
-            value=True,
-            key="tab4_show_bbkc",
-        )
-    with ch_c4:
-        show_darvas_overlay = st.checkbox(
-            "📦 Overlay Darvas Box",
-            value=True,
-            key="tab4_show_darvas",
-        )
-    with ch_c5:
-        show_stage3_overlay = st.checkbox(
-            "📉 Overlay 50 EMA & Stage 3",
-            value=True,
-            key="tab4_show_stage3",
-        )
+    if getattr(tab4, "open", True):
+        st.markdown("#### 5. Multi-Timeframe Deep Dive: Guardrails, Rubber-Band Gauge & Slope-Colored 30W Chart")
+        _sym_options = list(all_df["Symbol"].tolist()) if (not all_df.empty and "Symbol" in all_df.columns) else list(selected_symbols)
+        _pref_sym = st.session_state.get("selected_ticker")
+        _def_idx = _sym_options.index(_pref_sym) if (_pref_sym and _pref_sym in _sym_options) else 0
 
-    try:
-        if not all_df.empty and chart_sym in all_df["Symbol"].values:
-            chart_s0_row = all_df[all_df["Symbol"] == chart_sym].iloc[0]
-            dual_30w_sma_gatekeeper_engine.render_stage0_deep_dive_warnings(chart_s0_row)
-
-        # Retrieve from in-memory intraday cache first for zero-latency instant rendering (< 5ms)
-        df_chart_raw = st.session_state.get("intraday_cache_v2", {}).get(chart_sym)
-        if df_chart_raw is None or df_chart_raw.empty:
-            t_sym = f"{chart_sym}.NS"
-            df_chart_raw = yf.download(t_sym, period="5d", interval=timeframe, progress=False)
-            df_chart_raw = screener_v2_engine._slice_ticker_frame(df_chart_raw, t_sym, single_ticker_universe=True)
-
-        df_daily_raw = st.session_state.get("daily_cache_v2", {}).get(chart_sym)
-
-        if chart_tf_mode.startswith("Daily"):
-            if df_daily_raw is None or df_daily_raw.empty:
-                df_daily_raw = yf.download(f"{chart_sym}.NS", period="1y", interval="1d", progress=False)
-                df_daily_raw = screener_v2_engine._slice_ticker_frame(df_daily_raw, f"{chart_sym}.NS", single_ticker_universe=True)
-            if df_daily_raw is not None and not df_daily_raw.empty:
-                bbkc_full = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
-                    df_daily_raw,
-                    min_squeeze_bars=bb_kc_min_bars,
-                    require_kc_close=bb_kc_require_kc,
-                ) if show_bbkc_overlay else df_daily_raw.copy()
-                if show_darvas_overlay:
-                    darvas_full_d = darvas_box_engine.enrich_darvas_upgrades(
-                        darvas_box_engine.compute_darvas_box(
-                            df_daily_raw,
-                            confirm_bars=darvas_confirm_bars,
-                            vol_mult=darvas_vol_mult,
-                            max_box_height_pct=darvas_max_box_pct,
-                        )
-                    )
-                    for d_col in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal"):
-                        if d_col in darvas_full_d.columns:
-                            bbkc_full[d_col] = darvas_full_d[d_col]
-                if show_stage3_overlay:
-                    s3_full_d = stage3_52w_high_50ema_short_engine.scan_52w_high_50ema_short(df_daily_raw)
-                    for s3_col in ("ema_20", "ema_50", "ema_100", "ema_200", "fresh_50ema_breakdown", "retest_50ema_short"):
-                        if s3_col in s3_full_d.columns:
-                            bbkc_full[s3_col] = s3_full_d[s3_col]
-                c_plot = bbkc_full.tail(90).copy()
-                is_intraday_plot = False
-            else:
-                c_plot = pd.DataFrame()
-                is_intraday_plot = False
-            chart_mtf = calculate_mtf_v2(df_chart_raw) if (df_chart_raw is not None and not df_chart_raw.empty) else None
-        else:
-            if df_chart_raw is not None and not df_chart_raw.empty:
-                chart_mtf = calculate_mtf_v2(df_chart_raw)
-                # Compute BB/KC on full 5d intraday history first so 20-bar lookback is warm on bar 1 of today
-                bbkc_intra = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
-                    df_chart_raw,
-                    min_squeeze_bars=bb_kc_min_bars,
-                    require_kc_close=bb_kc_require_kc,
-                ) if show_bbkc_overlay else None
-                c_today = chart_mtf["curr_15m_df"]
-                if not c_today.empty and bbkc_intra is not None and not bbkc_intra.empty:
-                    bbkc_cols = [
-                        c for c in [
-                            "BB_Upper", "BB_Lower", "KC_Upper", "KC_Lower",
-                            "dot_color", "mom", "mom_color", "mom_hex",
-                            "squeeze_on", "squeeze_bars", "market_state", "alert_trigger",
-                        ] if c in bbkc_intra.columns
-                    ]
-                    c_plot = c_today.join(bbkc_intra[bbkc_cols], how="left")
-                else:
-                    c_plot = c_today.copy()
-                if show_darvas_overlay and not c_today.empty:
-                    darvas_intra = darvas_box_engine.enrich_darvas_upgrades(
-                        darvas_box_engine.compute_darvas_box(
-                            df_chart_raw,
-                            confirm_bars=darvas_confirm_bars,
-                            vol_mult=darvas_vol_mult,
-                            max_box_height_pct=darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H,
-                        )
-                    )
-                    if not darvas_intra.empty:
-                        d_join_cols = [c for c in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal") if c in darvas_intra.columns]
-                        c_plot = c_plot.join(darvas_intra[d_join_cols], how="left")
-                is_intraday_plot = True
-            else:
-                c_plot = pd.DataFrame()
-                chart_mtf = None
-                is_intraday_plot = True
-
-        if not c_plot.empty:
-            has_osc = show_bbkc_overlay and ("mom" in c_plot.columns) and ("dot_color" in c_plot.columns)
-            if has_osc:
-                fig = make_subplots(
-                    rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
-                    row_heights=[0.56, 0.16, 0.28],
-                )
-            else:
-                fig = make_subplots(
-                    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
-                    row_heights=[0.75, 0.25],
-                )
-
-            # Candlesticks
-            fig.add_trace(go.Candlestick(
-                x=c_plot.index,
-                open=c_plot["Open"],
-                high=c_plot["High"],
-                low=c_plot["Low"],
-                close=c_plot["Close"],
-                name="Daily Price" if not is_intraday_plot else f"{timeframe} Price",
-                increasing_line_color="#00E676",
-                decreasing_line_color="#FF5252"
-            ), row=1, col=1)
-
-            # BB Upper / Lower & KC Upper / Lower Envelope Overlays
-            if has_osc and "BB_Upper" in c_plot.columns:
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index, y=c_plot["BB_Upper"], name="BB Upper (2.0σ)",
-                    line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
-                ), row=1, col=1)
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index, y=c_plot["BB_Lower"], name="BB Lower (2.0σ)",
-                    line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
-                ), row=1, col=1)
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index, y=c_plot["KC_Upper"], name="KC Upper (1.5×ATR)",
-                    line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
-                ), row=1, col=1)
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index, y=c_plot["KC_Lower"], name="KC Lower (1.5×ATR)",
-                    line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
-                ), row=1, col=1)
-
-            # Darvas Box Shaded Step-Line Overlay (Section 5.1)
-            if show_darvas_overlay and "darvas_top" in c_plot.columns:
-                darvas_box_engine.add_darvas_overlay(fig, c_plot, row=1, col=1)
-
-            # Stage 3 50/100/200 EMA & Mode A/B Breakdown Overlay (Daily Chart)
-            if show_stage3_overlay and not is_intraday_plot and "ema_50" in c_plot.columns:
-                for col_e, lbl_e, col_hex in (
-                    ("ema_20", "EMA 20", "#38BDF8"),
-                    ("ema_50", "EMA 50 (Stage 3)", "#FACC15"),
-                    ("ema_100", "EMA 100 (T1)", "#A78BFA"),
-                    ("ema_200", "EMA 200 (T2)", "#FB7185"),
-                ):
-                    if col_e in c_plot.columns:
-                        fig.add_trace(go.Scatter(
-                            x=c_plot.index, y=c_plot[col_e], name=lbl_e,
-                            mode="lines", line=dict(color=col_hex, width=1.4), opacity=0.85,
-                        ), row=1, col=1)
-                if "fresh_50ema_breakdown" in c_plot.columns:
-                    ma_bars = c_plot[c_plot["fresh_50ema_breakdown"] == True]
-                    if not ma_bars.empty:
-                        fig.add_trace(go.Scatter(
-                            x=ma_bars.index, y=ma_bars["High"] * 1.008,
-                            name="Stage 3 Mode A Breakdown",
-                            mode="markers", marker=dict(symbol="triangle-down", size=11, color="#EF4444"),
-                        ), row=1, col=1)
-                if "retest_50ema_short" in c_plot.columns:
-                    mb_bars = c_plot[c_plot["retest_50ema_short"] == True]
-                    if not mb_bars.empty:
-                        fig.add_trace(go.Scatter(
-                            x=mb_bars.index, y=mb_bars["High"] * 1.008,
-                            name="Stage 3 Mode B Retest",
-                            mode="markers", marker=dict(symbol="diamond", size=10, color="#F59E0B"),
-                        ), row=1, col=1)
-
-            # Daily Anchored VWAP & MTF Lines (Intraday mode)
-            if is_intraday_plot and "VWAP" in c_plot.columns:
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index,
-                    y=c_plot["VWAP"],
-                    name="Daily VWAP (09:15 Anchor)",
-                    line=dict(color="#29B6F6", width=2)
-                ), row=1, col=1)
-
-            if chart_mtf is not None:
-                if not np.isnan(chart_mtf["pdh"]):
-                    fig.add_hline(y=chart_mtf["pdh"], line=dict(color="#66BB6A", dash="dash"), annotation_text="PDH", row=1, col=1)
-                if not np.isnan(chart_mtf["pdl"]):
-                    fig.add_hline(y=chart_mtf["pdl"], line=dict(color="#EF5350", dash="dash"), annotation_text="PDL", row=1, col=1)
-                if is_intraday_plot:
-                    if not np.isnan(chart_mtf["ib_high"]):
-                        fig.add_hline(y=chart_mtf["ib_high"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB High", row=1, col=1)
-                    if not np.isnan(chart_mtf["ib_low"]):
-                        fig.add_hline(y=chart_mtf["ib_low"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB Low", row=1, col=1)
-                    if not np.isnan(chart_mtf["ib_close"]):
-                        fig.add_hline(y=chart_mtf["ib_close"], line=dict(color="#FFD54F", dash="dashdot"), annotation_text="10:15 1H Close", row=1, col=1)
-
-            # Fibonacci & Target Extensions Overlay
-            stock_lookup = all_df[all_df["Symbol"] == chart_sym]
-            if not stock_lookup.empty:
-                s_row = stock_lookup.iloc[0]
-                f_618 = s_row.get("Fib_0618_1H", np.nan)
-                e_t1 = s_row.get("Ext_Target_1", np.nan)
-                e_t2 = s_row.get("Ext_Target_2", np.nan)
-
-                if not np.isnan(f_618) and f_618 > 0:
-                    fig.add_hline(y=f_618, line=dict(color="#FFD54F", width=1.5, dash="dash"), annotation_text=f"Fib 0.618 (₹{f_618:.2f})", row=1, col=1)
-                if not np.isnan(e_t1) and e_t1 > 0:
-                    fig.add_hline(y=e_t1, line=dict(color="#00E5FF", width=1.5, dash="dot"), annotation_text=f"Ext T1 1.272 (₹{e_t1:.2f})", row=1, col=1)
-                if not np.isnan(e_t2) and e_t2 > 0:
-                    fig.add_hline(y=e_t2, line=dict(color="#00E676", width=1.5, dash="dot"), annotation_text=f"Ext T2 1.618 (₹{e_t2:.2f})", row=1, col=1)
-
-            # Volume Bar
-            fig.add_trace(go.Bar(
-                x=c_plot.index,
-                y=c_plot["Volume"],
-                name="Volume",
-                marker_color="#455A64"
-            ), row=2, col=1)
-
-            # Row 3: LazyBear 4-Color Momentum Histogram + Black/Grey Zero-Line Squeeze Dots
-            if has_osc:
-                bar_colors = c_plot["mom_hex"].fillna("#1B5E20").tolist()
-                fig.add_trace(go.Bar(
-                    x=c_plot.index,
-                    y=c_plot["mom"].fillna(0.0),
-                    name="Momentum (LinReg 20)",
-                    marker_color=bar_colors,
-                ), row=3, col=1)
-                dot_colors = [
-                    "#000000" if d == "BLACK" else "#9E9E9E"
-                    for d in c_plot["dot_color"].fillna("GREY").tolist()
-                ]
-                dot_lines = [
-                    "#FFD54F" if d == "BLACK" else "#424242"
-                    for d in c_plot["dot_color"].fillna("GREY").tolist()
-                ]
-                fig.add_trace(go.Scatter(
-                    x=c_plot.index,
-                    y=[0.0] * len(c_plot),
-                    mode="markers",
-                    name="Squeeze Dots (Black=ON, Grey=OFF)",
-                    marker=dict(size=8, color=dot_colors, line=dict(width=1.4, color=dot_lines)),
-                    hovertext=[
-                        f"{d} | Bars: {int(sb)} | State: {ms}"
-                        for d, sb, ms in zip(
-                            c_plot["dot_color"].fillna("GREY"),
-                            c_plot["squeeze_bars"].fillna(0),
-                            c_plot["market_state"].fillna("NEUTRAL"),
-                        )
-                    ],
-                ), row=3, col=1)
-                fig.add_hline(y=0.0, line=dict(color="#64748B", width=0.8), row=3, col=1)
-
-            fig.update_layout(
-                title=f"{chart_sym} - Screener V2.0 Confluence & BB/KC Squeeze ({chart_tf_mode})",
-                template="plotly_dark",
-                height=720 if has_osc else 580,
-                margin=dict(l=20, r=20, t=40, b=20),
-                xaxis_rangeslider_visible=False
+        ch_c1, ch_c2, ch_c3, ch_c4, ch_c5, ch_c6 = st.columns([1.45, 1.45, 0.95, 0.95, 0.95, 0.85])
+        with ch_c1:
+            chart_sym = st.selectbox("Select Symbol for Deep Dive", options=_sym_options or selected_symbols, index=_def_idx, key="tab4_chart_sym_select")
+        with ch_c2:
+            chart_tf_mode = st.radio(
+                "Chart Timeframe",
+                options=["Daily (Last 220 Bars)", "Intraday (~300 Bars)"],
+                horizontal=True,
+                key="tab4_chart_tf_mode",
             )
-            st.plotly_chart(fig, width="stretch")
+        with ch_c3:
+            show_30w_ribbon = st.checkbox("📈 30W SMA Ribbon", value=True, key="tab4_show_30w_ribbon")
+            show_bbkc_overlay = st.checkbox("💥 BB/KC Squeeze", value=True, key="tab4_show_bbkc")
+        with ch_c4:
+            show_darvas_overlay = st.checkbox("📦 Darvas Box", value=True, key="tab4_show_darvas")
+            show_stage3_overlay = st.checkbox("📉 50 EMA Stage 3", value=True, key="tab4_show_stage3")
+        with ch_c5:
+            load_full_5y = st.toggle("📅 Load Full 5Y", value=False, key="tab4_load_full_5y", help="Lazily loads full 5-year daily history from local Parquet / yfinance.")
+        with ch_c6:
+            st.write("")
+            if st.button("💤 Snooze", key="tab4_snooze_btn", width="stretch", help="Snooze ticker from Leaderboard until tomorrow or state upgrade."):
+                _s_set = set(st.session_state.get("snoozed_today", set()))
+                _s_meta = dict(st.session_state.get("snoozed_today_meta", {}))
+                _cur_row = all_df[all_df["Symbol"] == chart_sym].iloc[0] if (not all_df.empty and chart_sym in all_df["Symbol"].values) else pd.Series(dtype=object)
+                _s_set.add(chart_sym)
+                _s_meta[chart_sym] = {
+                    "date": datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d"),
+                    "darvas_state": str(_cur_row.get("Darvas_State_D", "FORMING")),
+                    "master_state": str(_cur_row.get("Master_Structural_State", "")),
+                    "score": float(_cur_row.get("Master_Confluence_Score", 0.0) or 0.0),
+                }
+                st.session_state["snoozed_today"] = _s_set
+                st.session_state["snoozed_today_meta"] = _s_meta
+                st.toast(f"💤 Snoozed {chart_sym} for today.")
+                st.rerun()
 
-            if not stock_lookup.empty:
-                s_row = stock_lookup.iloc[0]
-                st.markdown(f"""
-                <div style="background: rgba(255, 213, 79, 0.08); border: 1px solid #FFD54F; border-radius: 6px; padding: 10px 14px; margin-top: 10px;">
-                    <span style="font-weight: 700; color: #FFD54F;">📐 Fibonacci Retracement & Confluence ({s_row.get('Swing_Type_1H', 'Neutral')}):</span> &nbsp;
-                    <b>1H Swing:</b> ₹{s_row.get('Swing_Low_1H')} - ₹{s_row.get('Swing_High_1H')} &nbsp;|&nbsp;
-                    <b>Golden Pocket (0.618):</b> ₹{s_row.get('Fib_0618_1H')} &nbsp;|&nbsp;
-                    <span style="color: #00E5FF; font-weight: 700;">Ext Target 1 (1.272):</span> ₹{s_row.get('Ext_Target_1')} &nbsp;|&nbsp;
-                    <span style="color: #00E676; font-weight: 700;">Ext Target 2 (1.618):</span> ₹{s_row.get('Ext_Target_2')} &nbsp;|&nbsp;
-                    <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} ({s_row.get('Cluster_Bias', 'None')}) &nbsp;|&nbsp;
-                    <b>VP Confluence:</b> {s_row.get('Confluence_Node_Type', 'None')}
-                </div>
-                """, unsafe_allow_html=True)
-                if "BB_KC_State_D" in s_row:
-                    st.markdown(f"""
-                    <div style="background: rgba(0, 229, 255, 0.08); border: 1px solid #00E5FF; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
-                        <span style="font-weight: 700; color: #00E5FF;">💥 BB/KC Squeeze & Momentum State:</span> &nbsp;
-                        <b>Daily:</b> {s_row.get('BB_KC_State_Summary', 'N/A')} &nbsp;|&nbsp;
-                        <b>Mom:</b> {s_row.get('BB_KC_Mom_D', 0.0)} ({s_row.get('BB_KC_Mom_Color_D', 'N/A')}) &nbsp;|&nbsp;
-                        <b>Alert:</b> {s_row.get('BB_KC_Alert_D') or 'None'} &nbsp;|&nbsp;
-                        <b>Squeeze SL:</b> {f"₹{s_row.get('BB_KC_SL_D')}" if pd.notna(s_row.get('BB_KC_SL_D')) and s_row.get('BB_KC_SL_D') is not None else 'N/A'} &nbsp;|&nbsp;
-                        <b>1H:</b> {s_row.get('BB_KC_State_1H', 'N/A')} &nbsp;|&nbsp;
-                        <b>15m:</b> {s_row.get('BB_KC_State_15m', 'N/A')} &nbsp;|&nbsp;
-                        <b>Confluence Anchors:</b> {s_row.get('BB_KC_Confluence_Anchors', 'None')}
-                    </div>
-                    """, unsafe_allow_html=True)
-                if "Darvas_State_D" in s_row:
-                    st.markdown(f"""
-                    <div style="background: rgba(22, 163, 74, 0.08); border: 1px solid #16a34a; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
-                        <span style="font-weight: 700; color: #4ade80;">📦 Darvas Structural & Master Confluence:</span> &nbsp;
-                        <b>Master Score:</b> {s_row.get('Master_Confluence_Score', 0)}/100 ({s_row.get('Master_Direction', 'NEUTRAL')}) &nbsp;|&nbsp;
-                        <b>Stack (D):</b> {s_row.get('Darvas_Stack_State_D', 'NONE')} &nbsp;|&nbsp;
-                        <b>Upgrade Signal:</b> {s_row.get('Darvas_Upgrade_Signal_D', 'NONE')} &nbsp;|&nbsp;
-                        <b>Upgrade SL/Tgt:</b> ₹{s_row.get('Darvas_Trap_SL_D')} / ₹{s_row.get('Darvas_Trap_Target_D')} &nbsp;|&nbsp;
-                        <b>Summary:</b> {s_row.get('Darvas_State_Summary', 'FORMING')}
-                    </div>
-                    """, unsafe_allow_html=True)
-        else:
-            st.info("Waiting for chart candles to populate.")
-    except Exception as e:
-        st.error(f"Error rendering chart: {e}")
+        try:
+            chart_s0_row = None
+            if not all_df.empty and chart_sym in all_df["Symbol"].values:
+                chart_s0_row = all_df[all_df["Symbol"] == chart_sym].iloc[0]
+                # Blueprint Sec 1: Single Horizontal Guardrail Pill Strip (replaces stacked warnings)
+                dual_30w_sma_gatekeeper_engine.render_stage0_deep_dive_warnings(chart_s0_row)
+
+                # Blueprint Sec 1: Rubber-Band Extension Gauge (-4.5x ATR to +4.5x ATR)
+                _stk_atr_m = chart_s0_row.get("Stock_30W_ATR_Mult", np.nan)
+                _sec_atr_m = chart_s0_row.get("Sector_30W_ATR_Mult", np.nan)
+                _p_sec_lbl = str(chart_s0_row.get("Parent_Sector", "Sector") or "Sector").replace("NIFTY_", "").replace("_", " ").title()
+                if pd.notna(_stk_atr_m) or pd.notna(_sec_atr_m):
+                    _fig_rb = dual_30w_sma_gatekeeper_engine.build_rubber_band_gauge_figure(
+                        stock_atr_mult=_stk_atr_m,
+                        sector_atr_mult=_sec_atr_m,
+                        stock_label=chart_sym,
+                        sector_label=_p_sec_lbl,
+                        stock_dist_pct=chart_s0_row.get("Stock_30W_Dist%"),
+                        sector_dist_pct=chart_s0_row.get("Sector_30W_Dist%"),
+                    )
+                    st.plotly_chart(_fig_rb, key="rubber_band_gauge_chart", width="stretch")
+
+            with st.skeleton(height=640):
+                # Lazy On-Demand Single-Ticker OHLCV Loading (Blueprint Sec 2 & 3)
+                df_chart_raw = st.session_state.get("intraday_cache_v2", {}).get(chart_sym)
+                if not chart_tf_mode.startswith("Daily"):
+                    if df_chart_raw is None or df_chart_raw.empty:
+                        df_chart_raw = parquet_store_engine.load_ticker_history_lazy(
+                            chart_sym,
+                            parquet_path=parquet_store_engine.INTRA_MULTI_PARQUET,
+                            max_bars=400,
+                            engine="polars",
+                            allow_1d_fallback=False,
+                        )
+                    if df_chart_raw is None or df_chart_raw.empty:
+                        t_sym = f"{chart_sym}.NS"
+                        df_chart_raw = yf.download(t_sym, period="5d", interval=timeframe, progress=False)
+                        df_chart_raw = screener_v2_engine._slice_ticker_frame(df_chart_raw, t_sym, single_ticker_universe=True)
+
+                df_daily_raw = parquet_store_engine.load_ticker_history_lazy(
+                    chart_sym,
+                    parquet_path=parquet_store_engine.DAILY_MULTI_PARQUET,
+                    engine="polars",
+                )
+                if df_daily_raw is None or df_daily_raw.empty:
+                    df_daily_raw = st.session_state.get("daily_cache_v2", {}).get(chart_sym)
+                _min_daily_bars = 900 if load_full_5y else 320
+                if df_daily_raw is None or df_daily_raw.empty or (chart_tf_mode.startswith("Daily") and len(df_daily_raw) < _min_daily_bars):
+                    _fetch_period = "5y" if load_full_5y else "2y"
+                    _dl_d = yf.download(f"{chart_sym}.NS", period=_fetch_period, interval="1d", auto_adjust=True, progress=False)
+                    _dl_d = screener_v2_engine._slice_ticker_frame(_dl_d, f"{chart_sym}.NS", single_ticker_universe=True)
+                    if _dl_d is not None and not _dl_d.empty:
+                        df_daily_raw = _dl_d
+
+                if chart_tf_mode.startswith("Daily"):
+                    if df_daily_raw is not None and not df_daily_raw.empty:
+                        bbkc_full = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
+                            df_daily_raw,
+                            min_squeeze_bars=bb_kc_min_bars,
+                            require_kc_close=bb_kc_require_kc,
+                        ) if show_bbkc_overlay else df_daily_raw.copy()
+                        if show_darvas_overlay:
+                            darvas_full_d = darvas_box_engine.enrich_darvas_upgrades(
+                                darvas_box_engine.compute_darvas_box(
+                                    df_daily_raw,
+                                    confirm_bars=darvas_confirm_bars,
+                                    vol_mult=darvas_vol_mult,
+                                    max_box_height_pct=darvas_max_box_pct,
+                                )
+                            )
+                            for d_col in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal"):
+                                if d_col in darvas_full_d.columns:
+                                    bbkc_full[d_col] = darvas_full_d[d_col]
+                        if show_stage3_overlay:
+                            s3_full_d = stage3_52w_high_50ema_short_engine.scan_52w_high_50ema_short(df_daily_raw)
+                            for s3_col in ("ema_20", "ema_50", "ema_100", "ema_200", "fresh_50ema_breakdown", "retest_50ema_short"):
+                                if s3_col in s3_full_d.columns:
+                                    bbkc_full[s3_col] = s3_full_d[s3_col]
+                        # Blueprint Sec 4: Chart Window Slicing (last 220 daily bars unless Load Full 5Y enabled)
+                        c_plot = bbkc_full.copy() if load_full_5y else bbkc_full.tail(220).copy()
+                        is_intraday_plot = False
+                    else:
+                        c_plot = pd.DataFrame()
+                        is_intraday_plot = False
+                    chart_mtf = calculate_mtf_v2(df_chart_raw) if (df_chart_raw is not None and not df_chart_raw.empty) else None
+                else:
+                    if df_chart_raw is not None and not df_chart_raw.empty:
+                        chart_mtf = calculate_mtf_v2(df_chart_raw)
+                        bbkc_intra = bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(
+                            df_chart_raw,
+                            min_squeeze_bars=bb_kc_min_bars,
+                            require_kc_close=bb_kc_require_kc,
+                        ) if show_bbkc_overlay else None
+                        c_today = chart_mtf["curr_15m_df"].tail(300)
+                        if not c_today.empty and bbkc_intra is not None and not bbkc_intra.empty:
+                            bbkc_cols = [
+                                c for c in [
+                                    "BB_Upper", "BB_Lower", "KC_Upper", "KC_Lower",
+                                    "dot_color", "mom", "mom_color", "mom_hex",
+                                    "squeeze_on", "squeeze_bars", "market_state", "alert_trigger",
+                                ] if c in bbkc_intra.columns
+                            ]
+                            c_plot = c_today.join(bbkc_intra[bbkc_cols], how="left")
+                        else:
+                            c_plot = c_today.copy()
+                        if show_darvas_overlay and not c_today.empty:
+                            darvas_intra = darvas_box_engine.enrich_darvas_upgrades(
+                                darvas_box_engine.compute_darvas_box(
+                                    df_chart_raw,
+                                    confirm_bars=darvas_confirm_bars,
+                                    vol_mult=darvas_vol_mult,
+                                    max_box_height_pct=darvas_box_engine.DEFAULT_MAX_BOX_HEIGHT_1H,
+                                )
+                            )
+                            if not darvas_intra.empty:
+                                d_join_cols = [c for c in ("darvas_top", "darvas_bottom", "darvas_state", "darvas_stack_state", "darvas_upgrade_signal") if c in darvas_intra.columns]
+                                c_plot = c_plot.join(darvas_intra[d_join_cols], how="left")
+                        is_intraday_plot = True
+                    else:
+                        c_plot = pd.DataFrame()
+                        chart_mtf = None
+                        is_intraday_plot = True
+
+                if not c_plot.empty:
+                    has_osc = show_bbkc_overlay and ("mom" in c_plot.columns) and ("dot_color" in c_plot.columns)
+                    if has_osc:
+                        fig = make_subplots(
+                            rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                            row_heights=[0.56, 0.16, 0.28],
+                        )
+                    else:
+                        fig = make_subplots(
+                            rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                            row_heights=[0.75, 0.25],
+                        )
+
+                    # Candlesticks
+                    fig.add_trace(go.Candlestick(
+                        x=c_plot.index,
+                        open=c_plot["Open"],
+                        high=c_plot["High"],
+                        low=c_plot["Low"],
+                        close=c_plot["Close"],
+                        name="Daily Price" if not is_intraday_plot else f"{timeframe} Price",
+                        increasing_line_color="#00E676",
+                        decreasing_line_color="#FF5252"
+                    ), row=1, col=1)
+
+                    # Blueprint Sec 1: Slope-Colored 30W SMA & ±1.5% Chop-Zone Ribbon
+                    if show_30w_ribbon and not is_intraday_plot and df_daily_raw is not None and not df_daily_raw.empty:
+                        dual_30w_sma_gatekeeper_engine.add_slope_colored_30w_sma_ribbon(
+                            fig,
+                            df_daily_full=df_daily_raw,
+                            plot_index=c_plot.index,
+                            slope_lookback_weeks=4,
+                            slope_threshold_pct=float(stage0_cfg.get("slope_threshold_pct", 0.25)),
+                            chop_band_pct=1.5,
+                            row=1,
+                            col=1,
+                        )
+
+                    # BB Upper / Lower & KC Upper / Lower Envelope Overlays
+                    if has_osc and "BB_Upper" in c_plot.columns:
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index, y=c_plot["BB_Upper"], name="BB Upper (2.0σ)",
+                            line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
+                        ), row=1, col=1)
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index, y=c_plot["BB_Lower"], name="BB Lower (2.0σ)",
+                            line=dict(color="#FF7043", width=1.1, dash="dot"), opacity=0.85
+                        ), row=1, col=1)
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index, y=c_plot["KC_Upper"], name="KC Upper (1.5×ATR)",
+                            line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
+                        ), row=1, col=1)
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index, y=c_plot["KC_Lower"], name="KC Lower (1.5×ATR)",
+                            line=dict(color="#00E5FF", width=1.2, dash="dash"), opacity=0.85
+                        ), row=1, col=1)
+
+                    # Darvas Box Shaded Step-Line Overlay (Section 5.1)
+                    if show_darvas_overlay and "darvas_top" in c_plot.columns:
+                        darvas_box_engine.add_darvas_overlay(fig, c_plot, row=1, col=1)
+
+                    # Stage 3 50/100/200 EMA & Mode A/B Breakdown Overlay (Daily Chart)
+                    if show_stage3_overlay and not is_intraday_plot and "ema_50" in c_plot.columns:
+                        for col_e, lbl_e, col_hex in (
+                            ("ema_20", "EMA 20", "#38BDF8"),
+                            ("ema_50", "EMA 50 (Stage 3)", "#FACC15"),
+                            ("ema_100", "EMA 100 (T1)", "#A78BFA"),
+                            ("ema_200", "EMA 200 (T2)", "#FB7185"),
+                        ):
+                            if col_e in c_plot.columns:
+                                fig.add_trace(go.Scatter(
+                                    x=c_plot.index, y=c_plot[col_e], name=lbl_e,
+                                    mode="lines", line=dict(color=col_hex, width=1.4), opacity=0.85,
+                                ), row=1, col=1)
+                        if "fresh_50ema_breakdown" in c_plot.columns:
+                            ma_bars = c_plot[c_plot["fresh_50ema_breakdown"] == True]
+                            if not ma_bars.empty:
+                                fig.add_trace(go.Scatter(
+                                    x=ma_bars.index, y=ma_bars["High"] * 1.008,
+                                    name="Stage 3 Mode A Breakdown",
+                                    mode="markers", marker=dict(symbol="triangle-down", size=11, color="#EF4444"),
+                                ), row=1, col=1)
+                        if "retest_50ema_short" in c_plot.columns:
+                            mb_bars = c_plot[c_plot["retest_50ema_short"] == True]
+                            if not mb_bars.empty:
+                                fig.add_trace(go.Scatter(
+                                    x=mb_bars.index, y=mb_bars["High"] * 1.008,
+                                    name="Stage 3 Mode B Retest",
+                                    mode="markers", marker=dict(symbol="diamond", size=10, color="#F59E0B"),
+                                ), row=1, col=1)
+
+                    # Daily Anchored VWAP & MTF Lines (Intraday mode)
+                    if is_intraday_plot and "VWAP" in c_plot.columns:
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index,
+                            y=c_plot["VWAP"],
+                            name="Daily VWAP (09:15 Anchor)",
+                            line=dict(color="#29B6F6", width=2)
+                        ), row=1, col=1)
+
+                    if chart_mtf is not None:
+                        if not np.isnan(chart_mtf["pdh"]):
+                            fig.add_hline(y=chart_mtf["pdh"], line=dict(color="#66BB6A", dash="dash"), annotation_text="PDH", row=1, col=1)
+                        if not np.isnan(chart_mtf["pdl"]):
+                            fig.add_hline(y=chart_mtf["pdl"], line=dict(color="#EF5350", dash="dash"), annotation_text="PDL", row=1, col=1)
+                        if is_intraday_plot:
+                            if not np.isnan(chart_mtf["ib_high"]):
+                                fig.add_hline(y=chart_mtf["ib_high"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB High", row=1, col=1)
+                            if not np.isnan(chart_mtf["ib_low"]):
+                                fig.add_hline(y=chart_mtf["ib_low"], line=dict(color="#AB47BC", dash="dot"), annotation_text="1H IB Low", row=1, col=1)
+                            if not np.isnan(chart_mtf["ib_close"]):
+                                fig.add_hline(y=chart_mtf["ib_close"], line=dict(color="#FFD54F", dash="dashdot"), annotation_text="10:15 1H Close", row=1, col=1)
+
+                    # Fibonacci & Target Extensions Overlay
+                    stock_lookup = all_df[all_df["Symbol"] == chart_sym]
+                    if not stock_lookup.empty:
+                        s_row = stock_lookup.iloc[0]
+                        f_618 = s_row.get("Fib_0618_1H", np.nan)
+                        e_t1 = s_row.get("Ext_Target_1", np.nan)
+                        e_t2 = s_row.get("Ext_Target_2", np.nan)
+
+                        if not np.isnan(f_618) and f_618 > 0:
+                            fig.add_hline(y=f_618, line=dict(color="#FFD54F", width=1.5, dash="dash"), annotation_text=f"Fib 0.618 (₹{f_618:.2f})", row=1, col=1)
+                        if not np.isnan(e_t1) and e_t1 > 0:
+                            fig.add_hline(y=e_t1, line=dict(color="#00E5FF", width=1.5, dash="dot"), annotation_text=f"Ext T1 1.272 (₹{e_t1:.2f})", row=1, col=1)
+                        if not np.isnan(e_t2) and e_t2 > 0:
+                            fig.add_hline(y=e_t2, line=dict(color="#00E676", width=1.5, dash="dot"), annotation_text=f"Ext T2 1.618 (₹{e_t2:.2f})", row=1, col=1)
+
+                    # Volume Bar
+                    fig.add_trace(go.Bar(
+                        x=c_plot.index,
+                        y=c_plot["Volume"],
+                        name="Volume",
+                        marker_color="#455A64"
+                    ), row=2, col=1)
+
+                    # Row 3: LazyBear 4-Color Momentum Histogram + Black/Grey Zero-Line Squeeze Dots
+                    if has_osc:
+                        bar_colors = c_plot["mom_hex"].fillna("#1B5E20").tolist()
+                        fig.add_trace(go.Bar(
+                            x=c_plot.index,
+                            y=c_plot["mom"].fillna(0.0),
+                            name="Momentum (LinReg 20)",
+                            marker_color=bar_colors,
+                        ), row=3, col=1)
+                        dot_colors = [
+                            "#000000" if d == "BLACK" else "#9E9E9E"
+                            for d in c_plot["dot_color"].fillna("GREY").tolist()
+                        ]
+                        dot_lines = [
+                            "#FFD54F" if d == "BLACK" else "#424242"
+                            for d in c_plot["dot_color"].fillna("GREY").tolist()
+                        ]
+                        fig.add_trace(go.Scatter(
+                            x=c_plot.index,
+                            y=[0.0] * len(c_plot),
+                            mode="markers",
+                            name="Squeeze Dots (Black=ON, Grey=OFF)",
+                            marker=dict(size=8, color=dot_colors, line=dict(width=1.4, color=dot_lines)),
+                            hovertext=[
+                                f"{d} | Bars: {int(sb)} | State: {ms}"
+                                for d, sb, ms in zip(
+                                    c_plot["dot_color"].fillna("GREY"),
+                                    c_plot["squeeze_bars"].fillna(0),
+                                    c_plot["market_state"].fillna("NEUTRAL"),
+                                )
+                            ],
+                        ), row=3, col=1)
+                        fig.add_hline(y=0.0, line=dict(color="#64748B", width=0.8), row=3, col=1)
+
+                    _mode_lbl = "Daily Full 5Y" if (not is_intraday_plot and load_full_5y) else chart_tf_mode
+                    fig.update_layout(
+                        title=f"{chart_sym} - Screener V2.0 Confluence & 30W Ribbon ({_mode_lbl})",
+                        template="plotly_dark",
+                        height=700 if has_osc else 580,
+                        margin=dict(l=20, r=20, t=40, b=20),
+                        xaxis_rangeslider_visible=False
+                    )
+                    st.plotly_chart(fig, key="deep_dive_main_chart", width="stretch")
+
+                    if not stock_lookup.empty:
+                        s_row = stock_lookup.iloc[0]
+                        st.markdown(f"""
+                        <div style="background: rgba(255, 213, 79, 0.08); border: 1px solid #FFD54F; border-radius: 6px; padding: 10px 14px; margin-top: 10px;">
+                            <span style="font-weight: 700; color: #FFD54F;">📐 Fibonacci Retracement & Confluence ({s_row.get('Swing_Type_1H', 'Neutral')}):</span> &nbsp;
+                            <b>1H Swing:</b> ₹{s_row.get('Swing_Low_1H')} - ₹{s_row.get('Swing_High_1H')} &nbsp;|&nbsp;
+                            <b>Golden Pocket (0.618):</b> ₹{s_row.get('Fib_0618_1H')} &nbsp;|&nbsp;
+                            <span style="color: #00E5FF; font-weight: 700;">Ext Target 1 (1.272):</span> ₹{s_row.get('Ext_Target_1')} &nbsp;|&nbsp;
+                            <span style="color: #00E676; font-weight: 700;">Ext Target 2 (1.618):</span> ₹{s_row.get('Ext_Target_2')} &nbsp;|&nbsp;
+                            <b>Cluster:</b> {s_row.get('Cluster_Labels', 'None')} ({s_row.get('Cluster_Bias', 'None')}) &nbsp;|&nbsp;
+                            <b>VP Confluence:</b> {s_row.get('Confluence_Node_Type', 'None')}
+                        </div>
+                        """, unsafe_allow_html=True)
+                        if "BB_KC_State_D" in s_row:
+                            st.markdown(f"""
+                            <div style="background: rgba(0, 229, 255, 0.08); border: 1px solid #00E5FF; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
+                                <span style="font-weight: 700; color: #00E5FF;">💥 BB/KC Squeeze & Momentum State:</span> &nbsp;
+                                <b>Daily:</b> {s_row.get('BB_KC_State_Summary', 'N/A')} &nbsp;|&nbsp;
+                                <b>Mom:</b> {s_row.get('BB_KC_Mom_D', 0.0)} ({s_row.get('BB_KC_Mom_Color_D', 'N/A')}) &nbsp;|&nbsp;
+                                <b>Alert:</b> {s_row.get('BB_KC_Alert_D') or 'None'} &nbsp;|&nbsp;
+                                <b>Squeeze SL:</b> {f"₹{s_row.get('BB_KC_SL_D')}" if pd.notna(s_row.get('BB_KC_SL_D')) and s_row.get('BB_KC_SL_D') is not None else 'N/A'} &nbsp;|&nbsp;
+                                <b>1H:</b> {s_row.get('BB_KC_State_1H', 'N/A')} &nbsp;|&nbsp;
+                                <b>15m:</b> {s_row.get('BB_KC_State_15m', 'N/A')} &nbsp;|&nbsp;
+                                <b>Confluence Anchors:</b> {s_row.get('BB_KC_Confluence_Anchors', 'None')}
+                            </div>
+                            """, unsafe_allow_html=True)
+                        if "Darvas_State_D" in s_row:
+                            st.markdown(f"""
+                            <div style="background: rgba(22, 163, 74, 0.08); border: 1px solid #16a34a; border-radius: 6px; padding: 10px 14px; margin-top: 8px;">
+                                <span style="font-weight: 700; color: #4ade80;">📦 Darvas Structural & Master Confluence:</span> &nbsp;
+                                <b>Master Score:</b> {s_row.get('Master_Confluence_Score', 0)}/100 ({s_row.get('Master_Direction', 'NEUTRAL')}) &nbsp;|&nbsp;
+                                <b>Stack (D):</b> {s_row.get('Darvas_Stack_State_D', 'NONE')} &nbsp;|&nbsp;
+                                <b>Upgrade Signal:</b> {s_row.get('Darvas_Upgrade_Signal_D', 'NONE')} &nbsp;|&nbsp;
+                                <b>Upgrade SL/Tgt:</b> ₹{s_row.get('Darvas_Trap_SL_D')} / ₹{s_row.get('Darvas_Trap_Target_D')} &nbsp;|&nbsp;
+                                <b>Summary:</b> {s_row.get('Darvas_State_Summary', 'FORMING')}
+                            </div>
+                            """, unsafe_allow_html=True)
+                else:
+                    st.info("Waiting for chart candles to populate.")
+        except Exception as e:
+            st.error(f"Error rendering chart: {e}")
 
 
 # =====================================================================

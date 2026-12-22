@@ -121,6 +121,7 @@ def evaluate_sector_30w_gates(
                 "regime": "INSUFFICIENT_DATA",
                 "sma_30w": np.nan,
                 "dist_pct": np.nan,
+                "atr_mult": np.nan,
                 "slope": "FLAT",
                 "slope_pct": np.nan,
                 "status_label": "Insufficient (<30W)",
@@ -134,6 +135,7 @@ def evaluate_sector_30w_gates(
                 "regime": "INSUFFICIENT_DATA",
                 "sma_30w": np.nan,
                 "dist_pct": np.nan,
+                "atr_mult": np.nan,
                 "slope": "FLAT",
                 "slope_pct": np.nan,
                 "status_label": "N/A",
@@ -141,6 +143,10 @@ def evaluate_sector_30w_gates(
             continue
 
         dist_pct = ((curr_price - curr_ma) / curr_ma) * 100.0
+        # Daily close-to-close ATR proxy (~1.35 * mean(|ΔClose|, 14)) for index/sector extension scale
+        sec_abs_chg = valid_px.diff().abs().ewm(span=14, adjust=False).mean().iloc[-1]
+        sec_atr_proxy = float(sec_abs_chg) * 1.35 if pd.notna(sec_abs_chg) and float(sec_abs_chg) > 0 else np.nan
+        sec_atr_mult = round((curr_price - curr_ma) / sec_atr_proxy, 2) if pd.notna(sec_atr_proxy) and sec_atr_proxy > 0 else np.nan
         ma_slope, slope_pct = _classify_slope(valid_ma, slope_lookback_weeks, slope_threshold_pct)
 
         if curr_price > curr_ma and (not require_slope or ma_slope == "RISING"):
@@ -156,6 +162,7 @@ def evaluate_sector_30w_gates(
             "regime": regime,
             "sma_30w": round(curr_ma, 2),
             "dist_pct": round(dist_pct, 2),
+            "atr_mult": sec_atr_mult,
             "slope": ma_slope,
             "slope_pct": slope_pct,
             "status_label": f"{pos_lbl} ({dist_pct:+.1f}% | {slope_str})",
@@ -291,6 +298,7 @@ def evaluate_smart_screening_filters(
     default_out: Dict[str, Any] = {
         "weeks_since_30w_cross": 0,
         "freshness_tag": "INSUFFICIENT_DATA",
+        "atr_14": np.nan,
         "atr_pct": np.nan,
         "atr_sweet_spot": False,
         "atr_avoid": False,
@@ -352,6 +360,7 @@ def evaluate_smart_screening_filters(
         last_close = float(work["Close"].iloc[-1])
         atr_pct = round((atr_14 / last_close) * 100.0, 2) if last_close > 0 and np.isfinite(atr_14) else np.nan
     else:
+        atr_14 = np.nan
         atr_pct = np.nan
     atr_ok = bool(pd.notna(atr_pct) and 1.5 <= atr_pct <= 4.5)
     atr_avoid = bool(pd.notna(atr_pct) and (atr_pct < 1.2 or atr_pct > 5.5))
@@ -376,6 +385,7 @@ def evaluate_smart_screening_filters(
     return {
         "weeks_since_30w_cross": int(weeks_since_cross),
         "freshness_tag": freshness_tag,
+        "atr_14": round(atr_14, 2) if pd.notna(atr_14) else np.nan,
         "atr_pct": atr_pct,
         "atr_sweet_spot": atr_ok,
         "atr_avoid": atr_avoid,
@@ -604,6 +614,7 @@ def check_stage0_stock_gate(
     sec_info = (sector_gates or {}).get(parent_sec, {})
     sec_regime = str(sec_info.get("regime", "INSUFFICIENT_DATA")).upper()
     sec_dist = sec_info.get("dist_pct", np.nan)
+    sec_atr_mult = sec_info.get("atr_mult", np.nan)
     sec_quad = (sector_quadrants or {}).get(parent_sec, "")
     matrix = classify_sector_30w_rotation_matrix(
         sec_regime, sec_quad, bypass_30w_early_dist=bypass_30w_early_dist
@@ -618,11 +629,14 @@ def check_stage0_stock_gate(
                 "parent_sector": parent_sec,
                 "sector_30w_regime": sec_regime,
                 "sector_30w_dist_pct": sec_dist,
+                "sector_30w_atr_mult": sec_atr_mult,
                 "stage0_verdict": matrix["macro_verdict"],
                 "regime": "SKIPPED_0A",
                 "aligned_regime": "SKIPPED_0A",
                 "stock_30w_sma": np.nan,
                 "stock_30w_dist_pct": np.nan,
+                "stock_30w_atr_mult": np.nan,
+                "atr_14": np.nan,
                 "slope": "N/A",
                 "stock_30w_slope_pct": np.nan,
                 "is_extended": False,
@@ -650,11 +664,14 @@ def check_stage0_stock_gate(
                 "parent_sector": parent_sec,
                 "sector_30w_regime": sec_regime,
                 "sector_30w_dist_pct": sec_dist,
+                "sector_30w_atr_mult": sec_atr_mult,
                 "stage0_verdict": matrix["macro_verdict"],
                 "regime": "SKIPPED_0A",
                 "aligned_regime": "SKIPPED_0A",
                 "stock_30w_sma": np.nan,
                 "stock_30w_dist_pct": np.nan,
+                "stock_30w_atr_mult": np.nan,
+                "atr_14": np.nan,
                 "slope": "N/A",
                 "stock_30w_slope_pct": np.nan,
                 "is_extended": False,
@@ -682,11 +699,14 @@ def check_stage0_stock_gate(
                 "parent_sector": parent_sec,
                 "sector_30w_regime": sec_regime,
                 "sector_30w_dist_pct": sec_dist,
+                "sector_30w_atr_mult": sec_atr_mult,
                 "stage0_verdict": matrix["macro_verdict"],
                 "regime": "SKIPPED_0A",
                 "aligned_regime": "SKIPPED_0A",
                 "stock_30w_sma": np.nan,
                 "stock_30w_dist_pct": np.nan,
+                "stock_30w_atr_mult": np.nan,
+                "atr_14": np.nan,
                 "slope": "N/A",
                 "stock_30w_slope_pct": np.nan,
                 "is_extended": False,
@@ -754,12 +774,30 @@ def check_stage0_stock_gate(
         live_ltp=live_ltp,
     )
 
+    sma_val = st_res.get("stock_30w_sma", np.nan)
+    atr_14_val = smart.get("atr_14", np.nan)
+    px_ref = np.nan
+    if live_ltp is not None and pd.notna(live_ltp) and float(live_ltp) > 0:
+        px_ref = float(live_ltp)
+    elif df_daily is not None and isinstance(df_daily, pd.DataFrame) and not df_daily.empty and "Close" in df_daily.columns:
+        try:
+            px_ref = float(pd.to_numeric(df_daily["Close"], errors="coerce").dropna().iloc[-1])
+        except Exception:
+            px_ref = np.nan
+    stock_atr_mult = (
+        round((px_ref - float(sma_val)) / float(atr_14_val), 2)
+        if pd.notna(px_ref) and pd.notna(sma_val) and pd.notna(atr_14_val) and float(atr_14_val) > 0
+        else np.nan
+    )
+
     return {
         "passed": bool(passed),
         "skip_stage": "NONE" if passed else "STAGE_0B",
         "parent_sector": parent_sec,
         "sector_30w_regime": sec_regime,
         "sector_30w_dist_pct": sec_dist,
+        "sector_30w_atr_mult": sec_atr_mult,
+        "stock_30w_atr_mult": stock_atr_mult,
         "stage0_verdict": matrix["macro_verdict"],
         "early_dist_override": early_dist_override,
         **st_res,
@@ -788,6 +826,7 @@ def save_sector_gates_parquet(
             "regime": str(info.get("regime", "INSUFFICIENT_DATA")),
             "sma_30w": info.get("sma_30w", np.nan),
             "dist_pct": info.get("dist_pct", np.nan),
+            "atr_mult": info.get("atr_mult", np.nan),
             "slope": str(info.get("slope", "FLAT")),
             "slope_pct": info.get("slope_pct", np.nan),
             "status_label": str(info.get("status_label", "N/A")),
@@ -839,6 +878,7 @@ def load_sector_gates_parquet(
                 "regime": str(r["regime"]),
                 "sma_30w": float(r["sma_30w"]) if pd.notna(r["sma_30w"]) else np.nan,
                 "dist_pct": float(r["dist_pct"]) if pd.notna(r["dist_pct"]) else np.nan,
+                "atr_mult": float(r["atr_mult"]) if ("atr_mult" in r and pd.notna(r["atr_mult"])) else np.nan,
                 "slope": str(r["slope"]),
                 "slope_pct": float(r["slope_pct"]) if ("slope_pct" in r and pd.notna(r["slope_pct"])) else np.nan,
                 "status_label": str(r["status_label"]),
@@ -1266,6 +1306,71 @@ def render_stage0_sidebar_controls(key_prefix: str = "stage0") -> Dict[str, Any]
     }
 
 
+def render_live_breadth_throttle_pill(
+    breadth_info: Optional[Dict[str, Any]],
+    override_key: str = "breadth_throttle_override",
+) -> bool:
+    """Screener V2 Blueprint Sec 1: Pinned top header status pill with active throttle rules + 1-click Override Popover."""
+    if not breadth_info or pd.isna(breadth_info.get("fno_breadth_pct", np.nan)):
+        return False
+    import html
+    import streamlit as st
+
+    b_pct = float(breadth_info["fno_breadth_pct"])
+    above_cnt = int(breadth_info.get("above_30w_count", 0))
+    total_cnt = int(breadth_info.get("valid_count", 0))
+    b_reg = str(breadth_info.get("breadth_regime", "NEUTRAL_SELECTIVE"))
+    is_override = bool(st.session_state.get(override_key, False))
+
+    if b_pct > 65.0:
+        tier_label, color, bg, border, rule_txt = (
+            "Risk-On", "#10B981", "rgba(16, 185, 129, 0.12)", "#10B981", "Full-size longs permitted"
+        )
+    elif b_pct < 35.0:
+        tier_label, color, bg, border, rule_txt = (
+            "Defensive", "#EF4444", "rgba(239, 68, 68, 0.12)", "#EF4444",
+            "Auto-Throttle Active: Longs require Score ≥ 80 (Shorts favored)"
+            if not is_override else "⚠️ Manual Override ACTIVE: Long ≥ 80 gate bypassed"
+        )
+    else:
+        tier_label, color, bg, border, rule_txt = (
+            "Selective", "#F59E0B", "rgba(245, 158, 11, 0.12)", "#F59E0B", "Selective longs / standard sizing"
+        )
+
+    c_pulse, c_pop = st.columns([4.2, 1.3])
+    with c_pulse:
+        ov_tag = " &bull; <span style='color:#FBBF24;'>OVERRIDE ON</span>" if (b_pct < 35.0 and is_override) else ""
+        st.markdown(
+            f"""
+            <div style="background:{bg}; border:1px solid {border}; border-radius:8px; padding:9px 14px;
+                        display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div style="font-size:0.93rem; font-weight:700; color:#EAECEF;">
+                    📡 Breadth: <span style="color:{color};">{b_pct:.1f}% ({tier_label})</span>
+                    <span style="font-size:0.82rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>
+                </div>
+                <div style="font-size:0.82rem; color:#CBD5E1; font-weight:600;">{html.escape(rule_txt)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with c_pop:
+        pop_lbl = f"🎛️ Breadth: {b_pct:.0f}% ({'Override' if is_override else tier_label})"
+        with st.popover(pop_lbl, width="stretch", on_change="rerun"):
+            st.markdown(f"**F&O Universe > 30W SMA:** `{b_pct:.1f}%` ({above_cnt}/{total_cnt})")
+            st.markdown(f"**Regime:** `{b_reg}`")
+            st.markdown(
+                "- **> 65% (Risk-On):** Full-size longs permitted\n"
+                "- **35%–65% (Selective):** Standard selective sizing\n"
+                "- **< 35% (Defensive):** Longs require **Score ≥ 80**"
+            )
+            st.toggle(
+                "Override Throttle",
+                key=override_key,
+                help="Bypass the Longs ≥ 80 confluence throttle on sharp market reversals.",
+            )
+    return bool(st.session_state.get(override_key, False))
+
+
 def render_market_pulse_banner(breadth_info: Optional[Dict[str, Any]]) -> None:
     """Spec Section 8: Render top Market Pulse Header showing live fno_breadth_pct and regime threshold."""
     if not breadth_info or pd.isna(breadth_info.get("fno_breadth_pct", np.nan)):
@@ -1298,35 +1403,293 @@ def render_market_pulse_banner(breadth_info: Optional[Dict[str, Any]]) -> None:
     )
 
 
-def render_stage0_deep_dive_warnings(row: Any) -> None:
-    """Spec Sections 7.1 & 8: Render Amber warning banner for UNCONFIRMED weekly crosses and CHOP_ZONE badge."""
+def render_guardrail_pill_strip(row: Any) -> None:
+    """Screener V2 Blueprint Sec 1: Compact horizontal pill strip above charts with hover tooltips."""
     if row is None:
         return
+    import html
     import streamlit as st
 
-    warning_msg = row.get("Weekly_Confirm_Warning") if hasattr(row, "get") else None
-    w_status = str(row.get("Weekly_Confirm_Status", "")) if hasattr(row, "get") else ""
-    is_chop = bool(row.get("Is_Chop_Zone", False)) if hasattr(row, "get") else False
-    freshness = str(row.get("Freshness_Tag", "")) if hasattr(row, "get") else ""
-    weeks_cross = row.get("Weeks_Since_30W_Cross", 0) if hasattr(row, "get") else 0
-    atr_p = row.get("ATR%_14D", np.nan) if hasattr(row, "get") else np.nan
-    ud_r = row.get("UD_Vol_Ratio_50D", np.nan) if hasattr(row, "get") else np.nan
+    def _get(k: str, default: Any = None) -> Any:
+        try:
+            return row.get(k, default) if hasattr(row, "get") else default
+        except Exception:
+            return default
 
-    badges: List[str] = []
-    if w_status:
-        badges.append(f"Weekly Lock: **{w_status}**")
+    warning_msg = _get("Weekly_Confirm_Warning")
+    w_status = str(_get("Weekly_Confirm_Status", "") or "")
+    is_chop = bool(_get("Is_Chop_Zone", False))
+    size_cap = _get("Stage0_Size_Cap", 1.0)
+    is_ext = bool(_get("Is_Extended", False))
+    sec_dist = _get("Sector_30W_Dist%", np.nan)
+    sec_reg = str(_get("Sector_30W_Regime", "") or "")
+    stk_dist = _get("Stock_30W_Dist%", np.nan)
+    stk_atr_m = _get("Stock_30W_ATR_Mult", np.nan)
+    sec_atr_m = _get("Sector_30W_ATR_Mult", np.nan)
+    freshness = str(_get("Freshness_Tag", "") or "")
+    weeks_cross = _get("Weeks_Since_30W_Cross", 0)
+    atr_p = _get("ATR%_14D", np.nan)
+    ud_r = _get("UD_Vol_Ratio_50D", np.nan)
+
+    pills: List[Tuple[str, str, str, str, str]] = []  # (label, tooltip, text_color, bg, border)
+
+    if w_status.startswith("UNCONFIRMED"):
+        tip = str(warning_msg) if (warning_msg and str(warning_msg) not in ("None", "nan")) else "Mid-week cross not yet confirmed on Friday close (-10 Confluence Score)."
+        pills.append((f"⚠️ Unconfirmed Cross (-10)", tip, "#FCD34D", "rgba(245, 158, 11, 0.16)", "#F59E0B"))
+    elif w_status.startswith("CONFIRMED"):
+        tip = f"Weekly confirmation locked: {w_status}"
+        c_fg, c_bg, c_bd = ("#34D399", "rgba(16, 185, 129, 0.14)", "#10B981") if "BULL" in w_status else ("#FB7185", "rgba(244, 63, 94, 0.14)", "#F43F5E")
+        pills.append((f"🔒 {w_status}", tip, c_fg, c_bg, c_bd))
+
+    if pd.notna(size_cap) and float(size_cap) < 1.0:
+        pills.append((
+            f"⚖️ {int(round(float(size_cap) * 100))}% Pilot Size",
+            "Position risk automatically throttled to 50% until Friday weekly confirmation lock.",
+            "#93C5FD", "rgba(59, 130, 246, 0.16)", "#3B82F6",
+        ))
+
     if is_chop:
-        badges.append("`⚠️ CHOP_ZONE` (Whipsaw / within ±1.5% of 30W SMA)")
+        pills.append((
+            "⚠️ Chop Zone",
+            "Price is within ±1.5% of the 30W SMA or had ≥ 2 whipsaw flips in the last 4 completed weeks.",
+            "#FDBA74", "rgba(249, 115, 22, 0.16)", "#F97316",
+        ))
+
+    if pd.notna(sec_dist) and abs(float(sec_dist)) >= 12.0:
+        sec_tip = f"Sector 30W Regime: {sec_reg} | Distance: {float(sec_dist):+.2f}%"
+        if pd.notna(sec_atr_m):
+            sec_tip += f" ({float(sec_atr_m):+.2f}× ATR)"
+        pills.append(("📡 Sector Extended", sec_tip, "#FDE047", "rgba(234, 179, 8, 0.14)", "#EAB308"))
+
+    if is_ext or (pd.notna(stk_atr_m) and abs(float(stk_atr_m)) >= 2.0):
+        stk_tip = f"Stock Distance from 30W SMA: {float(stk_dist):+.2f}%" if pd.notna(stk_dist) else "Extended from 30W SMA"
+        if pd.notna(stk_atr_m):
+            stk_tip += f" ({float(stk_atr_m):+.2f}× ATR)"
+        lbl = f"🚀 Extended ({float(stk_atr_m):+.1f}× ATR)" if pd.notna(stk_atr_m) else "🚀 Stock Extended"
+        pills.append((lbl, stk_tip, "#FDA4AF", "rgba(244, 63, 94, 0.15)", "#F43F5E"))
+
     if freshness and freshness not in ("N/A", "INSUFFICIENT_DATA", ""):
-        badges.append(f"Stage Age: **{int(weeks_cross) if pd.notna(weeks_cross) else 0}w (`{freshness}`)**")
-    if pd.notna(atr_p):
-        badges.append(f"ATR%: **{float(atr_p):.2f}%**")
-    if pd.notna(ud_r):
-        badges.append(f"50D U/D Vol: **{float(ud_r):.2f}x**")
+        wk_n = int(weeks_cross) if pd.notna(weeks_cross) else 0
+        f_col = "#34D399" if freshness == "FRESH" else ("#CBD5E1" if freshness == "MID_STAGE" else "#FCD34D")
+        pills.append((f"⏱️ Stage {wk_n}w ({freshness})", f"{wk_n} weeks since last 30W SMA cross.", f_col, "rgba(148, 163, 184, 0.12)", "#475569"))
 
-    if warning_msg and str(warning_msg) not in ("None", "nan"):
-        st.warning(f"⚠️ **Mid-Week 30W Confirmation Warning ({w_status}):** {warning_msg}")
-    if is_chop:
-        st.warning("⚠️ **CHOP_ZONE:** Price is within ±1.5% of the 30W SMA or has ≥2 whipsaw flips in the last 4 completed weeks.")
-    if badges:
-        st.caption("🛡️ Stage 0 Telemetry: " + " | ".join(badges))
+    if pd.notna(atr_p):
+        pills.append((f"📏 ATR {float(atr_p):.2f}%", "14-Day ATR% (Sweet-Spot: 1.5%–4.5%).", "#CBD5E1", "rgba(148, 163, 184, 0.10)", "#334155"))
+
+    if pd.notna(ud_r):
+        pills.append((f"📊 U/D Vol {float(ud_r):.2f}×", "50-Day Up-Volume / Down-Volume Accumulation Ratio.", "#CBD5E1", "rgba(148, 163, 184, 0.10)", "#334155"))
+
+    if not pills:
+        return
+
+    badge_html = "".join(
+        f'<span title="{html.escape(tip)}" style="display:inline-flex; align-items:center; gap:4px; '
+        f'background:{bg}; color:{fg}; border:1px solid {bd}; border-radius:999px; '
+        f'padding:3px 10px; font-size:0.78rem; font-weight:700; cursor:help; white-space:nowrap;">'
+        f'{html.escape(lbl)}</span>'
+        for lbl, tip, fg, bg, bd in pills
+    )
+    st.markdown(
+        f'<div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:4px 0 8px 0;">{badge_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_stage0_deep_dive_warnings(row: Any) -> None:
+    """Spec Sections 7.1 & 8 + Blueprint Sec 1: Compact guardrail pill strip keeping charts above the fold."""
+    render_guardrail_pill_strip(row)
+
+
+def build_rubber_band_gauge_figure(
+    stock_atr_mult: Optional[float],
+    sector_atr_mult: Optional[float] = None,
+    stock_label: str = "Stock",
+    sector_label: str = "Sector",
+    stock_dist_pct: Optional[float] = None,
+    sector_dist_pct: Optional[float] = None,
+):
+    """Screener V2 Blueprint Sec 1: Horizontal Rubber-Band Extension Gauge (-4.5x ATR to +4.5x ATR)."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    zones = [
+        (-4.5, -3.5, "rgba(239, 68, 68, 0.22)", "Capitulation"),
+        (-3.5, -2.0, "rgba(249, 115, 22, 0.16)", "Ext Down"),
+        (-2.0, -0.5, "rgba(244, 63, 94, 0.12)", "Prime Short"),
+        (-0.5, 0.5, "rgba(148, 163, 184, 0.22)", "Chop"),
+        (0.5, 2.0, "rgba(16, 185, 129, 0.14)", "Prime Long"),
+        (2.0, 3.5, "rgba(249, 115, 22, 0.16)", "Ext Up"),
+        (3.5, 4.5, "rgba(239, 68, 68, 0.22)", "Climax"),
+    ]
+    for x0, x1, fill_c, z_lbl in zones:
+        fig.add_vrect(
+            x0=x0, x1=x1, fillcolor=fill_c, line_width=0, layer="below",
+            annotation_text=z_lbl, annotation_position="top left",
+            annotation_font=dict(size=9, color="#94A3B8"),
+        )
+    fig.add_vline(x=0.0, line=dict(color="#64748B", width=1.2, dash="dot"))
+    fig.add_trace(go.Scatter(
+        x=[-4.5, 4.5], y=[0, 0], mode="lines",
+        line=dict(color="#334155", width=2), hoverinfo="skip", showlegend=False,
+    ))
+
+    if sector_atr_mult is not None and pd.notna(sector_atr_mult):
+        raw_sec = float(sector_atr_mult)
+        plot_sec = max(-4.42, min(4.42, raw_sec))
+        s_tip = f"{sector_label}: {raw_sec:+.2f}× ATR from 30W SMA"
+        if sector_dist_pct is not None and pd.notna(sector_dist_pct):
+            s_tip += f" ({float(sector_dist_pct):+.1f}%)"
+        fig.add_trace(go.Scatter(
+            x=[plot_sec], y=[0], mode="markers", name=f"{sector_label} ({raw_sec:+.2f}×)",
+            marker=dict(symbol="diamond-open", size=14, color="#38BDF8", line=dict(width=2.5, color="#38BDF8")),
+            hovertext=[s_tip], hoverinfo="text",
+        ))
+
+    if stock_atr_mult is not None and pd.notna(stock_atr_mult):
+        raw_stk = float(stock_atr_mult)
+        plot_stk = max(-4.42, min(4.42, raw_stk))
+        dot_c = "#10B981" if 0.5 <= raw_stk <= 2.0 else ("#FB7185" if -2.0 <= raw_stk <= -0.5 else ("#94A3B8" if abs(raw_stk) < 0.5 else "#F59E0B"))
+        st_tip = f"{stock_label}: {raw_stk:+.2f}× ATR from 30W SMA"
+        if stock_dist_pct is not None and pd.notna(stock_dist_pct):
+            st_tip += f" ({float(stock_dist_pct):+.1f}%)"
+        fig.add_trace(go.Scatter(
+            x=[plot_stk], y=[0], mode="markers", name=f"{stock_label} ({raw_stk:+.2f}×)",
+            marker=dict(symbol="circle", size=14, color=dot_c, line=dict(width=1.8, color="#F8FAFC")),
+            hovertext=[st_tip], hoverinfo="text",
+        ))
+
+    fig.update_layout(
+        template="plotly_dark",
+        height=115,
+        margin=dict(l=14, r=14, t=22, b=24),
+        xaxis=dict(
+            range=[-4.55, 4.55],
+            tickvals=[-4.5, -3.5, -2.0, -0.5, 0.0, 0.5, 2.0, 3.5, 4.5],
+            ticktext=["-4.5×", "-3.5×", "-2×", "-0.5×", "30W", "+0.5×", "+2×", "+3.5×", "+4.5×"],
+            showgrid=False, zeroline=False, fixedrange=True,
+        ),
+        yaxis=dict(visible=False, range=[-1, 1], fixedrange=True),
+        legend=dict(orientation="h", yanchor="bottom", y=-0.38, xanchor="center", x=0.5, font=dict(size=10)),
+        paper_bgcolor="rgba(15, 23, 42, 0.55)",
+        plot_bgcolor="rgba(15, 23, 42, 0.20)",
+    )
+    return fig
+
+
+def compute_daily_30w_sma_ribbon_df(
+    df_daily: Optional[pd.DataFrame],
+    ma_weeks: int = DEFAULT_MA_WEEKS,
+    slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
+    slope_threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
+    chop_band_pct: float = DEFAULT_CHOP_BAND_PCT,
+) -> pd.DataFrame:
+    """Compute Daily-aligned 30W SMA, 4-week % slope regime (`RISING`/`FALLING`/`FLAT`), and ±1.5% ribbon."""
+    if df_daily is None or not isinstance(df_daily, pd.DataFrame) or df_daily.empty or "Close" not in df_daily.columns:
+        return pd.DataFrame()
+    closes = _ensure_datetime_series(df_daily["Close"])
+    if closes.empty:
+        return pd.DataFrame()
+
+    weekly = closes.resample("W-FRI").last()
+    sma_30w = weekly.rolling(window=int(ma_weeks)).mean()
+    prior_w = sma_30w.shift(int(slope_lookback_weeks))
+    slope_4w = ((sma_30w - prior_w) / prior_w.replace(0, np.nan)) * 100.0
+    thr = float(slope_threshold_pct)
+    slope_state = np.where(
+        slope_4w >= thr, "RISING", np.where(slope_4w <= -thr, "FALLING", "FLAT")
+    )
+    w_frame = pd.DataFrame({
+        "sma_30w": sma_30w,
+        "slope_4w_pct": slope_4w,
+        "slope_state": np.where(sma_30w.notna(), slope_state, None),
+    })
+
+    daily_idx = closes.index
+    aligned = w_frame.reindex(daily_idx.union(w_frame.index)).sort_index().ffill().reindex(daily_idx)
+    band = float(chop_band_pct) / 100.0
+    aligned["chop_upper"] = aligned["sma_30w"] * (1.0 + band)
+    aligned["chop_lower"] = aligned["sma_30w"] * (1.0 - band)
+    return aligned
+
+
+def add_slope_colored_30w_sma_ribbon(
+    fig: Any,
+    df_daily_full: Optional[pd.DataFrame],
+    plot_index: Any,
+    ma_weeks: int = DEFAULT_MA_WEEKS,
+    slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
+    slope_threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
+    chop_band_pct: float = DEFAULT_CHOP_BAND_PCT,
+    row: int = 1,
+    col: int = 1,
+) -> Any:
+    """Screener V2 Blueprint Sec 1: Overlay Slope-Colored 30W SMA (Emerald/Coral/Grey) + ±1.5% Chop Ribbon."""
+    import plotly.graph_objects as go
+
+    ribbon_full = compute_daily_30w_sma_ribbon_df(
+        df_daily_full,
+        ma_weeks=ma_weeks,
+        slope_lookback_weeks=slope_lookback_weeks,
+        slope_threshold_pct=slope_threshold_pct,
+        chop_band_pct=chop_band_pct,
+    )
+    if ribbon_full.empty:
+        return fig
+
+    try:
+        idx_norm = pd.to_datetime(plot_index)
+        if getattr(idx_norm, "tz", None) is not None:
+            idx_norm = idx_norm.tz_localize(None)
+        rib = ribbon_full.reindex(ribbon_full.index.union(idx_norm)).sort_index().ffill().reindex(idx_norm)
+    except Exception:
+        rib = ribbon_full.tail(len(plot_index))
+
+    if rib["sma_30w"].dropna().empty:
+        return fig
+
+    trace_kw = (
+        {"row": row, "col": col}
+        if (row is not None and col is not None and getattr(fig, "_grid_ref", None) is not None)
+        else {}
+    )
+
+    # Translucent grey ±1.5% Chop-Zone band around 30W SMA
+    fig.add_trace(
+        go.Scatter(
+            x=plot_index, y=rib["chop_upper"], name=f"30W Chop Band (+{chop_band_pct:.1f}%)",
+            mode="lines", line=dict(color="rgba(148, 163, 184, 0.30)", width=0.8, dash="dot"),
+            showlegend=False, hoverinfo="skip",
+        ),
+        **trace_kw,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plot_index, y=rib["chop_lower"], name=f"30W Chop Band (±{chop_band_pct:.1f}%)",
+            mode="lines", line=dict(color="rgba(148, 163, 184, 0.30)", width=0.8, dash="dot"),
+            fill="tonexty", fillcolor="rgba(148, 163, 184, 0.14)", hoverinfo="skip",
+        ),
+        **trace_kw,
+    )
+
+    state_colors = {
+        "RISING": ("30W SMA (RISING)", "#10B981"),
+        "FALLING": ("30W SMA (FALLING)", "#FB7185"),
+        "FLAT": (f"30W SMA (FLAT ±{slope_threshold_pct:.2f}%)", "#94A3B8"),
+    }
+    st_vals = rib["slope_state"].fillna("FLAT").astype(str)
+    sma_vals = rib["sma_30w"]
+    for st_key, (lbl, hex_c) in state_colors.items():
+        # Include 1 adjacent point across regime transitions so line segments remain continuous
+        mask = st_vals == st_key
+        if not mask.any():
+            continue
+        adj_mask = mask | mask.shift(1, fill_value=False) | mask.shift(-1, fill_value=False)
+        y_seg = sma_vals.where(adj_mask, np.nan)
+        fig.add_trace(
+            go.Scatter(
+                x=plot_index, y=y_seg, name=lbl,
+                mode="lines", line=dict(color=hex_c, width=2.4), connectgaps=False,
+            ),
+            **trace_kw,
+        )
+    return fig

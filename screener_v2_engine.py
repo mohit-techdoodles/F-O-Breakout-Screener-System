@@ -1106,6 +1106,8 @@ def fetch_universe_data_v2(
 
     stage0_skipped_0a = 0
     stage0_skipped_0b = 0
+    stage0a_excluded: List[Dict[str, Any]] = []
+    stage0b_excluded: List[Dict[str, Any]] = []
 
     records = []
     intraday_cache = {}
@@ -1133,6 +1135,13 @@ def fetch_universe_data_v2(
             )
             if quick_0a.get("skip_stage") == "STAGE_0A":
                 stage0_skipped_0a += 1
+                stage0a_excluded.append({
+                    "Symbol": sym,
+                    "Parent_Sector": quick_0a.get("parent_sector", "UNKNOWN"),
+                    "Sector_30W_Regime": quick_0a.get("sector_30w_regime", "N/A"),
+                    "Sector_30W_Dist%": quick_0a.get("sector_30w_dist_pct", np.nan),
+                    "Reason": f"Sector 30W Regime ({quick_0a.get('sector_30w_regime', 'N/A')}) misaligned with {stage0_primary_regime}",
+                })
                 continue
 
         # Slice intraday
@@ -1178,8 +1187,23 @@ def fetch_universe_data_v2(
         if stage0_active and not stage0_info["passed"]:
             if stage0_info["skip_stage"] == "STAGE_0A":
                 stage0_skipped_0a += 1
+                stage0a_excluded.append({
+                    "Symbol": sym,
+                    "Parent_Sector": stage0_info.get("parent_sector", "UNKNOWN"),
+                    "Sector_30W_Regime": stage0_info.get("sector_30w_regime", "N/A"),
+                    "Sector_30W_Dist%": stage0_info.get("sector_30w_dist_pct", np.nan),
+                    "Reason": f"Sector 30W Regime ({stage0_info.get('sector_30w_regime', 'N/A')}) misaligned",
+                })
             else:
                 stage0_skipped_0b += 1
+                stage0b_excluded.append({
+                    "Symbol": sym,
+                    "Parent_Sector": stage0_info.get("parent_sector", "UNKNOWN"),
+                    "Stock_30W_Regime": stage0_info.get("regime", "NEUTRAL"),
+                    "Stock_30W_Dist%": stage0_info.get("stock_30w_dist_pct", np.nan),
+                    "Stock_30W_Slope%": stage0_info.get("stock_30w_slope_pct", np.nan),
+                    "Reason": f"Stock {stage0_info.get('regime', 'NEUTRAL')} (Dist: {stage0_info.get('stock_30w_dist_pct')}% | Slope: {stage0_info.get('slope')})",
+                })
             continue
 
         # Volume Profile for Previous Day
@@ -1703,12 +1727,15 @@ def fetch_universe_data_v2(
             "Aligned_Regime": stage0_info["aligned_regime"],
             "Stock_30W_SMA": stage0_info["stock_30w_sma"],
             "Stock_30W_Dist%": stage0_info["stock_30w_dist_pct"],
+            "Stock_ATR_14": stage0_info.get("atr_14", np.nan),
+            "Stock_30W_ATR_Mult": stage0_info.get("stock_30w_atr_mult", np.nan),
             "Stock_30W_Slope": stage0_info["slope"],
             "Stock_30W_Slope%": stage0_info["stock_30w_slope_pct"],
             "Is_Extended": stage0_info["is_extended"],
             "Extended_Flag": stage0_info["extended_flag"],
             "Sector_30W_Regime": stage0_info["sector_30w_regime"],
             "Sector_30W_Dist%": stage0_info["sector_30w_dist_pct"],
+            "Sector_30W_ATR_Mult": stage0_info.get("sector_30w_atr_mult", np.nan),
             "Stage0_Matrix_Verdict": stage0_info["stage0_verdict"],
             "Stage0_Early_Dist_Override": stage0_info["early_dist_override"],
             "Weekly_Confirm_Status": stage0_info["weekly_confirm_status"],
@@ -1730,9 +1757,14 @@ def fetch_universe_data_v2(
         return pd.DataFrame(), {
             "live_date": live_date_str,
             "total_scanned": 0,
+            "total_universe_count": len(yf_tickers),
             "stage0_active": stage0_active,
             "stage0_skipped_0a": stage0_skipped_0a,
             "stage0_skipped_0b": stage0_skipped_0b,
+            "stage0a_passed_count": max(0, len(yf_tickers) - stage0_skipped_0a),
+            "stage0b_passed_count": 0,
+            "stage0a_excluded": stage0a_excluded,
+            "stage0b_excluded": stage0b_excluded,
             "market_breadth": market_breadth_info,
             "fno_breadth_pct": market_breadth_info.get("fno_breadth_pct", np.nan),
             "breadth_regime": market_breadth_info.get("breadth_regime", "UNKNOWN"),
@@ -1744,9 +1776,14 @@ def fetch_universe_data_v2(
     meta = {
         "live_date": live_date_str,
         "total_scanned": len(df_out),
+        "total_universe_count": len(yf_tickers),
         "stage0_active": stage0_active,
         "stage0_skipped_0a": stage0_skipped_0a,
         "stage0_skipped_0b": stage0_skipped_0b,
+        "stage0a_passed_count": max(0, len(yf_tickers) - stage0_skipped_0a),
+        "stage0b_passed_count": len(df_out),
+        "stage0a_excluded": stage0a_excluded,
+        "stage0b_excluded": stage0b_excluded,
         "market_breadth": market_breadth_info,
         "fno_breadth_pct": market_breadth_info.get("fno_breadth_pct", np.nan),
         "breadth_regime": market_breadth_info.get("breadth_regime", "UNKNOWN"),

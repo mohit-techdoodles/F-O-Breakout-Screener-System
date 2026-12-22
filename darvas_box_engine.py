@@ -18,17 +18,109 @@ Implements:
   - Zero look-ahead `t+1 Open` historical backtest helper.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+
+try:
+    from numba import njit as _numba_njit
+    HAS_NUMBA = True
+except Exception:  # pragma: no cover - fallback when numba is unavailable
+    HAS_NUMBA = False
+
+    def _numba_njit(*_args, **_kwargs):
+        def _wrap(fn):
+            return fn
+        return _wrap
 
 DEFAULT_CONFIRM_BARS: int = 3
 DEFAULT_VOL_MULT: float = 1.5
 DEFAULT_MAX_BOX_HEIGHT_DAILY: float = 8.0
 DEFAULT_MAX_BOX_HEIGHT_1H: float = 2.5
 DEFAULT_COILING_DIST_PCT: float = 1.5
+
+
+@_numba_njit(cache=True)
+def compute_darvas_state_numba(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    confirm_bars: int = 3,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compiled non-repainting Darvas Box state machine operating on NumPy arrays.
+
+    State codes: `0=SEARCH`, `1=LOCKED (INSIDE_BOX)`, `2=BREAKOUT`, `-2=BREAKDOWN`.
+    """
+    n = len(close)
+    box_top = np.full(n, np.nan)
+    box_bot = np.full(n, np.nan)
+    state = np.zeros(n, dtype=np.int8)
+    if n <= 1:
+        return box_top, box_bot, state
+
+    cand_hi = high[0]
+    hi_bars = 0
+    cand_lo = low[0]
+    lo_bars = 0
+    phase = 0  # 0=SEEK_TOP, 1=SEEK_BOT, 2=LOCKED
+    active_top = np.nan
+    active_bot = np.nan
+
+    for i in range(1, n):
+        h = high[i]
+        l = low[i]
+        c = close[i]
+
+        if phase == 0:
+            if h > cand_hi:
+                cand_hi = h
+                hi_bars = 0
+            else:
+                hi_bars += 1
+                if hi_bars >= confirm_bars:
+                    active_top = cand_hi
+                    cand_lo = l
+                    lo_bars = 0
+                    phase = 1
+        elif phase == 1:
+            if h > active_top:
+                cand_hi = h
+                hi_bars = 0
+                active_top = np.nan
+                active_bot = np.nan
+                phase = 0
+            elif l < cand_lo:
+                cand_lo = l
+                lo_bars = 0
+            else:
+                lo_bars += 1
+                if lo_bars >= confirm_bars:
+                    active_bot = cand_lo
+                    phase = 2
+
+        if phase == 2:
+            box_top[i] = active_top
+            box_bot[i] = active_bot
+            if c > active_top:
+                state[i] = 2
+                active_top = np.nan
+                active_bot = np.nan
+                cand_hi = h
+                hi_bars = 0
+                phase = 0
+            elif c < active_bot:
+                state[i] = -2
+                active_top = np.nan
+                active_bot = np.nan
+                cand_hi = h
+                hi_bars = 0
+                phase = 0
+            else:
+                state[i] = 1
+
+    return box_top, box_bot, state
 
 
 def _standardize_ohlcv(df: Optional[pd.DataFrame]) -> pd.DataFrame:
@@ -103,119 +195,58 @@ def compute_darvas_box(
     vm = max(0.5, float(vol_mult))
     n = len(out)
 
-    box_top = np.full(n, np.nan, dtype=float)
-    box_bottom = np.full(n, np.nan, dtype=float)
-    box_state = ["FORMING"] * n
-    height_pct_arr = np.full(n, np.nan, dtype=float)
-    dist_top_arr = np.full(n, np.nan, dtype=float)
-    tight_ok_arr = np.zeros(n, dtype=bool)
-    coiling_arr = np.zeros(n, dtype=bool)
-    sl_arr = np.full(n, np.nan, dtype=float)
-    t1_arr = np.full(n, np.nan, dtype=float)
-    t2_arr = np.full(n, np.nan, dtype=float)
-
     highs = out["High"].values.astype(float)
     lows = out["Low"].values.astype(float)
     closes = out["Close"].values.astype(float)
     vols = out["Volume"].values.astype(float)
     vol_sma = pd.Series(vols, index=out.index).rolling(20, min_periods=1).mean().values
 
-    curr_top = np.nan
-    curr_bot = np.nan
-    top_cand = highs[0]
-    top_count = 0
-    bot_cand = np.nan
-    bot_count = 0
-    state = "SEEK_TOP"
+    box_top, box_bottom, state_codes = compute_darvas_state_numba(highs, lows, closes, cb)
 
-    for i in range(1, n):
-        h = highs[i]
-        l = lows[i]
-        c = closes[i]
-        v = vols[i]
-        v_avg = vol_sma[i]
+    locked_mask = state_codes != 0
+    rng = np.where(locked_mask, np.maximum(0.0, box_top - box_bottom), np.nan)
+    h_pct = np.where(locked_mask & (box_bottom > 0), ((box_top - box_bottom) / box_bottom) * 100.0, np.nan)
+    d_top = np.where(locked_mask & (closes > 0), ((box_top - closes) / closes) * 100.0, np.nan)
+    height_pct_arr = np.round(h_pct, 2)
+    dist_top_arr = np.round(d_top, 2)
 
-        if state == "SEEK_TOP":
-            if h > top_cand:
-                top_cand = h
-                top_count = 0
-            else:
-                top_count += 1
-                if top_count >= cb:
-                    curr_top = top_cand
-                    bot_cand = l
-                    bot_count = 0
-                    state = "SEEK_BOT"
+    if max_box_height_pct is None:
+        tight_ok_arr = locked_mask.copy()
+    else:
+        tight_ok_arr = locked_mask & np.isfinite(h_pct) & (h_pct <= float(max_box_height_pct))
 
-        elif state == "SEEK_BOT":
-            if h > curr_top:
-                top_cand = h
-                top_count = 0
-                curr_top = np.nan
-                curr_bot = np.nan
-                bot_cand = np.nan
-                bot_count = 0
-                state = "SEEK_TOP"
-            elif l < bot_cand:
-                bot_cand = l
-                bot_count = 0
-            else:
-                bot_count += 1
-                if bot_count >= cb:
-                    curr_bot = bot_cand
-                    state = "LOCKED"
+    vol_ok = np.isfinite(vol_sma) & (vol_sma > 0) & (vols >= vm * vol_sma)
+    is_bo = state_codes == 2
+    is_bd = state_codes == -2
+    is_in = state_codes == 1
 
-        if state == "LOCKED":
-            # Assign only once bottom locks (never backfilled onto earlier bars -> non-repainting)
-            box_top[i] = curr_top
-            box_bottom[i] = curr_bot
-            h_pct = ((curr_top - curr_bot) / curr_bot * 100.0) if curr_bot > 0 else np.nan
-            height_pct_arr[i] = round(h_pct, 2) if pd.notna(h_pct) else np.nan
-            d_top = ((curr_top - c) / c * 100.0) if c > 0 else np.nan
-            dist_top_arr[i] = round(d_top, 2) if pd.notna(d_top) else np.nan
-            is_tight = True if max_box_height_pct is None else (pd.notna(h_pct) and h_pct <= float(max_box_height_pct))
-            tight_ok_arr[i] = bool(is_tight)
+    box_state = np.full(n, "FORMING", dtype=object)
+    box_state[is_in] = "INSIDE_BOX"
+    box_state[is_bo & vol_ok] = "BREAKOUT"
+    box_state[is_bo & (~vol_ok)] = "BREAKOUT_LOW_VOL"
+    box_state[is_bd & vol_ok] = "BREAKDOWN"
+    box_state[is_bd & (~vol_ok)] = "BREAKDOWN_LOW_VOL"
 
-            vol_ok = bool(pd.notna(v_avg) and v_avg > 0 and v >= vm * v_avg)
-            rng = max(0.0, curr_top - curr_bot)
-            if c > curr_top:
-                box_state[i] = "BREAKOUT" if vol_ok else "BREAKOUT_LOW_VOL"
-                sl_arr[i] = curr_bot
-                t1_arr[i] = round(curr_bot + 1.272 * rng, 2)
-                t2_arr[i] = round(curr_bot + 1.618 * rng, 2)
-                top_cand = h
-                top_count = 0
-                curr_top = np.nan
-                curr_bot = np.nan
-                bot_cand = np.nan
-                bot_count = 0
-                state = "SEEK_TOP"
-            elif c < curr_bot:
-                box_state[i] = "BREAKDOWN" if vol_ok else "BREAKDOWN_LOW_VOL"
-                sl_arr[i] = curr_top
-                t1_arr[i] = round(curr_top - 1.272 * rng, 2)
-                t2_arr[i] = round(curr_top - 1.618 * rng, 2)
-                top_cand = h
-                top_count = 0
-                curr_top = np.nan
-                curr_bot = np.nan
-                bot_cand = np.nan
-                bot_count = 0
-                state = "SEEK_TOP"
-            else:
-                box_state[i] = "INSIDE_BOX"
-                sl_arr[i] = curr_bot
-                t1_arr[i] = round(curr_bot + 1.272 * rng, 2)
-                t2_arr[i] = round(curr_bot + 1.618 * rng, 2)
-                coiling_arr[i] = bool(pd.notna(d_top) and 0.0 <= d_top <= DEFAULT_COILING_DIST_PCT)
+    coiling_arr = is_in & np.isfinite(d_top) & (d_top >= 0.0) & (d_top <= DEFAULT_COILING_DIST_PCT)
+
+    sl_arr = np.full(n, np.nan, dtype=float)
+    sl_arr[is_in | is_bo] = box_bottom[is_in | is_bo]
+    sl_arr[is_bd] = box_top[is_bd]
+
+    t1_arr = np.full(n, np.nan, dtype=float)
+    t2_arr = np.full(n, np.nan, dtype=float)
+    t1_arr[is_in | is_bo] = np.round(box_bottom[is_in | is_bo] + 1.272 * rng[is_in | is_bo], 2)
+    t2_arr[is_in | is_bo] = np.round(box_bottom[is_in | is_bo] + 1.618 * rng[is_in | is_bo], 2)
+    t1_arr[is_bd] = np.round(box_top[is_bd] - 1.272 * rng[is_bd], 2)
+    t2_arr[is_bd] = np.round(box_top[is_bd] - 1.618 * rng[is_bd], 2)
 
     out["darvas_top"] = np.round(box_top, 2)
     out["darvas_bottom"] = np.round(box_bottom, 2)
-    out["darvas_state"] = box_state
+    out["darvas_state"] = box_state.tolist()
     out["darvas_height_pct"] = height_pct_arr
     out["dist_to_top_pct"] = dist_top_arr
-    out["darvas_tight_ok"] = tight_ok_arr
-    out["darvas_coiling"] = coiling_arr
+    out["darvas_tight_ok"] = tight_ok_arr.astype(bool)
+    out["darvas_coiling"] = coiling_arr.astype(bool)
     out["darvas_sl"] = np.round(sl_arr, 2)
     out["darvas_t1_1272"] = t1_arr
     out["darvas_t2_1618"] = t2_arr

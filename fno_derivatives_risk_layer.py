@@ -484,6 +484,7 @@ def enrich_screener_v2_with_risk_layer(
     ivp_low: float = IVP_LOW_THRESHOLD,
     ivp_high: float = IVP_HIGH_THRESHOLD,
     market_breadth_info: Optional[Dict[str, Any]] = None,
+    override_breadth_throttle: bool = False,
 ) -> pd.DataFrame:
     """
     Enriches a Screener V2 DataFrame with Confluence Scores (Freshness bonus &
@@ -549,7 +550,8 @@ def enrich_screener_v2_with_risk_layer(
             sizing_st = "PILOT_50%_UNCONFIRMED"
 
         if (
-            plan["Risk_Direction"] == "BULLISH"
+            not override_breadth_throttle
+            and plan["Risk_Direction"] == "BULLISH"
             and pd.notna(breadth_pct)
             and float(breadth_pct) < 35.0
             and float(plan["Confluence_Score"]) < max(80.0, min_long_score)
