@@ -47,6 +47,7 @@ import swing_optimization_filters
 import monday_r1_rejection_scanner
 import monday_s1_bounce_scanner
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 import dual_30w_sma_gatekeeper_engine
 importlib.reload(dual_30w_sma_gatekeeper_engine)
 
@@ -205,12 +206,13 @@ st.sidebar.caption("Page 4: Money Zone, Core Breakouts, Volume & Derivatives Cat
 with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     st.markdown("""
     * 🏛️ **[Classic Screener V1](/)**
-    * ⚙️ **[Screener V2.0](/1_Screener_V2)**
-    * 📐 **[Fibonacci Watchlist](/2_Fibonacci_Watchlist)**
-    * 🔮 **[Money Zone Watchlist (Current)](/3_Money_Zone_Watchlist)**
-    * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
-    * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
-    * 📈 **[Index Command Center](/6_Index_Tracker)**
+    * ⚙️ **[Screener V2.0](/Screener_V2)**
+    * 📐 **[Fibonacci Watchlist](/Fibonacci_Watchlist)**
+    * 🔮 **[Money Zone Watchlist (Current)](/Money_Zone_Watchlist)**
+    * 🏛️ **[Sector Relative Strength](/Sector_Relative_Strength)**
+    * 🎯 **[Monthly Pivot Watchlist](/Monthly_Pivot_Watchlist)**
+    * 📈 **[Index Command Center](/Index_Tracker)**
+    * 🧭 **[Index Fib Watchlist](/Index_Fibonacci_Watchlist)**
     """)
 
 # Stock Universe Presets
@@ -314,17 +316,26 @@ with c_ref2:
         st.cache_data.clear()
 
 # ----------------- Data Loading -----------------
-with st.spinner(f"Loading market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Money Zone)..."):
-    raw_df, base_meta = get_v2_data(
-        selected_symbols,
-        timeframe,
-        bench_key,
-        s0_regime=stage0_cfg_mz["primary_regime"],
-        s0_strict=stage0_cfg_mz["strict_align"],
-        s0_slope=stage0_cfg_mz["require_slope"],
-        s0_slope_thr=stage0_cfg_mz["slope_threshold_pct"],
-        s0_bypass=stage0_cfg_mz["bypass_early_dist"],
+ui_theme.render_top_anchor("p3-top-anchor")
+_p3_skel = st.empty()
+with _p3_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=84,
+        caption=f"Loading market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Money Zone)...",
     )
+raw_df, base_meta = get_v2_data(
+    selected_symbols,
+    timeframe,
+    bench_key,
+    s0_regime=stage0_cfg_mz["primary_regime"],
+    s0_strict=stage0_cfg_mz["strict_align"],
+    s0_slope=stage0_cfg_mz["require_slope"],
+    s0_slope_thr=stage0_cfg_mz["slope_threshold_pct"],
+    s0_bypass=stage0_cfg_mz["bypass_early_dist"],
+)
+_p3_skel.empty()
 
 if raw_df.empty:
     if base_meta.get("stage0_active") and (base_meta.get("stage0_skipped_0a", 0) + base_meta.get("stage0_skipped_0b", 0)) > 0:
@@ -754,8 +765,8 @@ st.markdown(
     f"Breakout, Volume, Derivatives & 0.70/0.75 Range Position categories**."
 )
 
-# Top Bar: Symbol Search & Category Jump Filter
-c_search, c_jump, c_view_toggle = st.columns([2, 2, 1])
+# Top Bar: Symbol Search, Category Jump, View Mode & Expand All
+c_search, c_jump, c_mode, c_view_toggle = st.columns([1.7, 1.8, 1.2, 0.9])
 with c_search:
     search_sym = st.text_input("🔍 Search Stock Symbol (e.g., RELIANCE, TCS)", "").strip().upper()
 
@@ -763,10 +774,18 @@ with c_jump:
     jump_options = ["Show All Categories"] + [f"{k}. {v['name']}" for k, v in categories_data.items()]
     selected_jump = st.selectbox("🎯 Category View Focus", jump_options, index=0)
 
+with c_mode:
+    p3_view_mode = st.selectbox(
+        "Table / Mobile View",
+        options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+        index=0,
+        key="p3_view_mode",
+    )
+
 with c_view_toggle:
     st.write("")
     st.write("")
-    expand_all = st.checkbox("Expand All Cards", value=True)
+    expand_all = st.checkbox("Expand All", value=True)
 
 # If user is searching for a specific stock, show an instant qualification badge summary!
 if search_sym:
@@ -800,31 +819,36 @@ half = (len(all_cat_nums) + 1) // 2
 row1_cats = all_cat_nums[:half]
 row2_cats = all_cat_nums[half:]
 
-kpi_row1 = st.columns(len(row1_cats))
-for idx, i in enumerate(row1_cats):
-    c_info = categories_data[i]
-    count = len(c_info["df"])
-    with kpi_row1[idx]:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-            <div class="metric-val" style="color: {'#A78BFA' if count > 0 else '#94A3B8'};">{count}</div>
-            <div class="metric-lbl" style="font-size: 0.65rem;">{c_info['name'][:18]}...</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-kpi_row2 = st.columns(len(row2_cats))
-for idx, i in enumerate(row2_cats):
-    c_info = categories_data[i]
-    count = len(c_info["df"])
-    with kpi_row2[idx]:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-            <div class="metric-val" style="color: {'#A78BFA' if count > 0 else '#94A3B8'};">{count}</div>
-            <div class="metric-lbl" style="font-size: 0.65rem;">{c_info['name'][:18]}...</div>
-        </div>
-        """, unsafe_allow_html=True)
+ui_theme.render_bento_kpi_grid(
+    [
+        {
+            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+            "value": len(categories_data[i]["df"]),
+            "sub": categories_data[i]["name"],
+            "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+            "tooltip": categories_data[i]["name"],
+        }
+        for i in row1_cats
+    ],
+    desktop_cols=len(row1_cats),
+    mobile_cols=2,
+    margin_bottom="8px",
+)
+ui_theme.render_bento_kpi_grid(
+    [
+        {
+            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+            "value": len(categories_data[i]["df"]),
+            "sub": categories_data[i]["name"],
+            "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+            "tooltip": categories_data[i]["name"],
+        }
+        for i in row2_cats
+    ],
+    desktop_cols=len(row2_cats),
+    mobile_cols=2,
+    margin_bottom="12px",
+)
 
 st.markdown("---")
 
@@ -883,23 +907,29 @@ for cat_num in categories_to_display:
         else:
             # Pick available display columns
             avail_cols = [col for col in c_info["display_cols"] if col in df_cat.columns]
-            view_sub_df = df_cat[avail_cols].copy()
-
-            # Format dictionary
-            fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
-            view_sub_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                view_sub_df,
-                source_df=df_cat,
-                currency="₹",
-                fmt_dict=fmt,
-            )
-
-            h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
-            st.dataframe(
-                view_sub_df.style.format(fmt, na_rep="N/A"),
-                width="stretch",
-                height=h_cat
-            )
+            if p3_view_mode == "📱 Signal Cards":
+                ui_theme.render_signal_cards_grid(df_cat, max_cards=25)
+                view_sub_df = df_cat[avail_cols].copy()
+            else:
+                disp_cols = (
+                    ui_theme.get_compact_table_columns("money_zone", avail_cols)
+                    if p3_view_mode == "📋 Compact (6 Cols)"
+                    else avail_cols
+                )
+                view_sub_df = df_cat[disp_cols].copy()
+                fmt = {k: v for k, v in c_info["fmt"].items() if k in view_sub_df.columns}
+                view_sub_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    view_sub_df,
+                    source_df=df_cat,
+                    currency="₹",
+                    fmt_dict=fmt,
+                )
+                h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
+                st.dataframe(
+                    view_sub_df.style.format(fmt, na_rep="N/A"),
+                    width="stretch",
+                    height=h_cat
+                )
 
             # Export button per category
             cat_csv = view_sub_df.to_csv(index=False).encode("utf-8")
@@ -954,3 +984,5 @@ if master_records:
         st.write(f"Total qualified instances across all Money Zone categories: **{len(master_df)} records** across **{master_df['Symbol'].nunique()} unique stocks**.")
 else:
     st.info("No stocks qualified across any category to export.")
+
+ui_theme.render_mobile_back_to_top_fab("p3-top-anchor", label="↑ Top")

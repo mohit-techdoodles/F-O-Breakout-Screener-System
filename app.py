@@ -51,6 +51,7 @@ from screener_v2_engine import ensure_decimal_columns
 import dual_30w_sma_gatekeeper_engine
 importlib.reload(dual_30w_sma_gatekeeper_engine)
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 def get_width_kw(fn):
@@ -446,12 +447,21 @@ if refresh_clicked:
 if hard_reset:
     st.cache_data.clear()
 
-with st.spinner(f"Fetching market data for {len(selected_symbols)} F&O stocks..."):
-    master_df, base_meta = get_cached_raw_data(selected_symbols, timeframe)
-    if "intraday_cache" in base_meta:
-        st.session_state["intraday_cache_v1"] = base_meta["intraday_cache"]
-    if "daily_cache" in base_meta:
-        st.session_state["daily_cache_v1"] = base_meta["daily_cache"]
+ui_theme.render_top_anchor("sv1-top-anchor")
+_v1_skel = st.empty()
+with _v1_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=84,
+        caption=f"Fetching market data for {len(selected_symbols)} F&O stocks...",
+    )
+master_df, base_meta = get_cached_raw_data(selected_symbols, timeframe)
+_v1_skel.empty()
+if "intraday_cache" in base_meta:
+    st.session_state["intraday_cache_v1"] = base_meta["intraday_cache"]
+if "daily_cache" in base_meta:
+    st.session_state["daily_cache_v1"] = base_meta["daily_cache"]
 
 if master_df.empty:
     st.warning("⚠️ No data was returned. Please verify your connection or refresh.")
@@ -517,114 +527,50 @@ mtf_bull_df = all_df[all_df["MTF_Bullish"]].sort_values(by="Dist_VWAP%", ascendi
 mtf_bear_df = all_df[all_df["MTF_Bearish"]].sort_values(by="Dist_VWAP%", ascending=True).copy()
 mtf_total_count = len(mtf_bull_df) + len(mtf_bear_df)
 
-# Top Metric Cards Row
-m1, m2, m3, m4, m5, m6 = st.columns(6)
-with m1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Total Scanned</div>
-        <div class="metric-val" style="color: #64B5F6;">{meta.get('total_scanned', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Bullish Breakouts</div>
-        <div class="metric-val" style="color: #00E676;">{meta.get('bullish_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Bearish Breakdowns</div>
-        <div class="metric-val" style="color: #FF5252;">{meta.get('bearish_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">BB Squeezing (Coil)</div>
-        <div class="metric-val" style="color: #AB47BC;">{len(squeeze_df)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m5:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Tomorrow Narrow CPR</div>
-        <div class="metric-val" style="color: #FFB300;">{meta.get('next_narrow_cpr_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m6:
-    ref_d = meta.get('ref_date', 'N/A')
-    live_d = meta.get('live_date', 'N/A')
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Active Session</div>
-        <div class="metric-val" style="font-size: 13px; color: #FFF; padding-top: 6px;">
-            Ref: {ref_d}<br>
-            <span style="color: #00E676; font-size: 12px;">Live: {live_d}</span>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-st.markdown("<br>", unsafe_allow_html=True)
+# Top Metric Cards Row (Responsive Bento Grid)
+ref_d = meta.get("ref_date", "N/A")
+live_d = meta.get("live_date", "N/A")
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "Total Scanned", "value": meta.get("total_scanned", 0), "color": "#64B5F6"},
+        {"label": "Bullish Breakouts", "value": meta.get("bullish_count", 0), "color": "#00E676"},
+        {"label": "Bearish Breakdowns", "value": meta.get("bearish_count", 0), "color": "#FF5252"},
+        {"label": "BB Squeezing (Coil)", "value": len(squeeze_df), "color": "#AB47BC"},
+        {"label": "Tomorrow Narrow CPR", "value": meta.get("next_narrow_cpr_count", 0), "color": "#FFB300"},
+        {"label": "Active Session", "value": live_d, "sub": f"Ref: {ref_d}", "color": "#00E676", "val_style": "font-size: 1.05rem;"},
+    ],
+    desktop_cols=6,
+    mobile_cols=2,
+    margin_bottom="12px",
+)
 
 # Secondary Metric Cards (Quantitative, MTF & Fibonacci Overview)
-q1, q2, q3, q4, q5, q6 = st.columns(6)
-with q1:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #00E676;">
-        <div class="metric-lbl">🎯 MTF Bullish (1H > PDH)</div>
-        <div class="metric-val" style="color: #00E676; font-size: 20px;">{meta.get('mtf_bull_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "🎯 MTF Bullish (1H > PDH)", "value": meta.get("mtf_bull_count", 0), "color": "#00E676", "accent": "#00E676"},
+        {"label": "🎯 MTF Bearish (1H < PDL)", "value": meta.get("mtf_bear_count", 0), "color": "#FF5252", "accent": "#FF5252"},
+        {"label": "🔥 High RVOL (≥ 1.5x)", "value": meta.get("rvol_pass_count", 0), "color": "#FFA726", "accent": "#FFA726"},
+        {"label": "⚡ Prior BBW Contracted", "value": meta.get("bbw_contract_count", 0), "color": "#29B6F6", "accent": "#29B6F6"},
+        {"label": "📦 NR7 Coiled (Today)", "value": meta.get("nr7_count", 0), "color": "#AB47BC", "accent": "#AB47BC"},
+        {"label": "⭐ Golden Pocket (0.618)", "value": meta.get("fib_gp_confluence_count", 0), "color": "#FFD54F", "accent": "#FFD54F"},
+    ],
+    desktop_cols=6,
+    mobile_cols=2,
+    margin_bottom="14px",
+)
 
-with q2:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #FF5252;">
-        <div class="metric-lbl">🎯 MTF Bearish (1H < PDL)</div>
-        <div class="metric-val" style="color: #FF5252; font-size: 20px;">{meta.get('mtf_bear_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with q3:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #FFA726;">
-        <div class="metric-lbl">🔥 High RVOL (≥ 1.5x)</div>
-        <div class="metric-val" style="color: #FFA726; font-size: 20px;">{meta.get('rvol_pass_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with q4:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #29B6F6;">
-        <div class="metric-lbl">⚡ Prior BBW Contracted</div>
-        <div class="metric-val" style="color: #29B6F6; font-size: 20px;">{meta.get('bbw_contract_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with q5:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #AB47BC;">
-        <div class="metric-lbl">📦 NR7 Coiled (Today)</div>
-        <div class="metric-val" style="color: #AB47BC; font-size: 20px;">{meta.get('nr7_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with q6:
-    st.markdown(f"""
-    <div class="metric-card" style="border-left: 3px solid #FFD54F;">
-        <div class="metric-lbl">⭐ Golden Pocket (0.618)</div>
-        <div class="metric-val" style="color: #FFD54F; font-size: 20px;">{meta.get('fib_gp_confluence_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-st.markdown("<br>", unsafe_allow_html=True)
+_s0_app_lbls = {
+    "Aligned_Regime": "30W Regime",
+    "Stock_30W_SMA": "30W SMA (₹)",
+    "Stock_30W_Dist%": "30W Dist %",
+}
+sv1_view_mode = st.selectbox(
+    "Table / Mobile View",
+    options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+    index=0,
+    key="sv1_view_mode",
+    help="Switch between full tables, 6-column compact tables, or responsive Signal Cards on mobile.",
+)
 
 # Main Navigation Tabs
 tab1, tab2, tab_mtf, tab_fib, tab3, tab4, tab5, tab6, tab7 = st.tabs([
@@ -751,12 +697,23 @@ with tab1:
             )
         
         h_bull = min(500, max(260, 55 + len(display_bull) * 36))
-        st.dataframe(
-            styler,
-            **get_width_kw(st.dataframe),
-            height=h_bull,
-            hide_index=True
-        )
+        if sv1_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(bull_df, max_cards=25)
+        elif sv1_view_mode == "📋 Compact (6 Cols)":
+            _b_cols = [c for c in ["Symbol", "LTP (₹)", "Day Chg %", "30W Regime", "MTF Signal", "Target 1 [-0.272] (₹)"] if c in display_bull.columns]
+            st.dataframe(
+                display_bull[_b_cols].style.format({k: v for k, v in _bull_fmt.items() if k in _b_cols}, na_rep="N/A"),
+                **get_width_kw(st.dataframe),
+                height=h_bull,
+                hide_index=True
+            )
+        else:
+            st.dataframe(
+                styler,
+                **get_width_kw(st.dataframe),
+                height=h_bull,
+                hide_index=True
+            )
 
 
 # ----------------- TAB 2: BEARISH BREAKDOWNS -----------------
@@ -1138,14 +1095,22 @@ with tab_fib:
 
 # ----------------- TAB 3: TOMORROW'S CPR, MONDAY R1/S1 & 3-WEEK FOLLOW-THROUGH BACKTEST -----------------
 with tab3:
-    tab3_sub1, tab3_sub2, tab3_sub3, tab3_sub4 = st.tabs([
+    _sv1_mz_opts = [
         f"🌅 Part I: Tomorrow's CPR Watchlist ({meta.get('next_narrow_cpr_count', 0)})",
         "🔴 Part II: Monday Weekly R1 1st-Hour Rejection (Bearish Confluence)",
         "🟢 Part III: Monday Weekly S1 1st-Hour Support Bounce (Bullish Confluence)",
-        "📊 Part IV: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
-    ])
+        "📊 Part IV: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard",
+    ]
+    _sv1_mz_active = st.segmented_control(
+        "Tomorrow & Monday View",
+        options=_sv1_mz_opts,
+        default=_sv1_mz_opts[0],
+        required=True,
+        key="sv1_mz_sub_seg",
+        label_visibility="collapsed",
+    ) or _sv1_mz_opts[0]
 
-    with tab3_sub1:
+    if _sv1_mz_active == _sv1_mz_opts[0]:
         st.subheader(f"🌅 Tomorrow's CPR & Camarilla Watchlist (Planning for {meta.get('live_date', 'Next Session')})")
         st.markdown(f"""
         > **Post-Market Determinism:**  
@@ -1250,7 +1215,7 @@ with tab3:
                 mime="text/csv"
             )
 
-    with tab3_sub2:
+    elif _sv1_mz_active == _sv1_mz_opts[1]:
         st.subheader("🔴 Monday Weekly R1 1st-Hour Rejection & Resistance Confluence Scanner")
         st.caption(r"Module: `Monday_R1_Rejection_Scanner` | Detects opening-hour (09:15-10:15 AM IST) bearish rejections at Weekly R1 and clusters 8 secondary resistance levels (PWH, PDH, Cam H3/H4, Monthly PP/R1, 100/200 EMAs) within a $\le 0.75\%$ band.")
 
@@ -1358,7 +1323,7 @@ with tab3:
             - **Confluence Condition:** $|V - \text{Weekly\_R1}| / \text{Weekly\_R1} \le 0.75\%$. Setups are ranked by `confluence_count` descending.
             """)
 
-    with tab3_sub3:
+    elif _sv1_mz_active == _sv1_mz_opts[2]:
         st.subheader("🟢 Monday Weekly S1 1st-Hour Support Bounce & Confluence Scanner")
         st.caption("Module: `Monday_S1_Bounce_Scanner` | Detects opening-hour (09:15-10:15 AM IST) bullish bounces at Weekly S1 and clusters 8 secondary support levels (PWL, PDL, Cam L3/L4, Monthly PP/S1, 100/200 EMAs) within a $\\le 0.75\\%$ band.")
 
@@ -1466,7 +1431,7 @@ with tab3:
             - **Confluence Condition:** $|V - \text{Weekly\_S1}| / \text{Weekly\_S1} \le 0.75\%$. Setups are ranked by `confluence_count` descending so the tightest institutional support clusters appear first.
             """)
 
-    with tab3_sub4:
+    else:
         st.subheader("📊 Monday 1st-Hour Red Candle & 3-Week Short Follow-Through Backtest Leaderboard")
         st.caption("Module: `Monday_1H_Red_FollowThrough_Backtest` | Evaluates 2-year historical performance (~100 Mondays) of Monday 10:15 AM short entries across Week 1 (same week), Week 2, and Week 3. Decouples intraday signal detection from forward tracking.")
 
@@ -1653,13 +1618,17 @@ with tab5:
     elif not squeeze_df.empty:
         default_chart_sym = squeeze_df["Symbol"].iloc[0]
 
-    chart_col, _ = st.columns([2, 1])
+    chart_col, chart_cmp_col = st.columns([2, 1])
     with chart_col:
         chart_sym = st.selectbox(
             "Select Stock to Inspect", 
             options=all_df["Symbol"].tolist(),
             index=all_df["Symbol"].tolist().index(default_chart_sym) if default_chart_sym in all_df["Symbol"].tolist() else 0
         )
+    with chart_cmp_col:
+        st.write("")
+        st.write("")
+        sv1_compact_chart = st.toggle("📱 Compact Chart", value=False, key="sv1_compact_chart")
 
     # Fetch single stock candle data using in-memory cache (< 5ms)
     intra_cached = st.session_state.get("intraday_cache_v1", {}).get(chart_sym)
@@ -1683,7 +1652,9 @@ with tab5:
             mtf=chart_data.get("mtf"),
             fib=chart_data.get("fib")
         )
-        st.plotly_chart(fig, **get_width_kw(st.plotly_chart))
+        if sv1_compact_chart:
+            fig.update_layout(height=420, margin=dict(l=14, r=14, t=42, b=24))
+        st.plotly_chart(fig, **get_width_kw(st.plotly_chart), config=ui_theme.get_mobile_chart_config(sv1_compact_chart))
         
         # Summary details below chart
         c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -1853,12 +1824,23 @@ with tab6:
     )
 
     h_all = min(560, max(300, 55 + len(display_all) * 36))
-    st.dataframe(
-        display_all.style.format(_all_fmt, na_rep="N/A"),
-        **get_width_kw(st.dataframe),
-        height=h_all,
-        hide_index=True
-    )
+    if sv1_view_mode == "📱 Signal Cards":
+        ui_theme.render_signal_cards_grid(filter_df, max_cards=30)
+    elif sv1_view_mode == "📋 Compact (6 Cols)":
+        _a_cols = [c for c in ["Symbol", "LTP", "Chg%", "Aligned_Regime", "Signal", "MTF_Signal"] if c in display_all.columns]
+        st.dataframe(
+            display_all[_a_cols].style.format({k: v for k, v in _all_fmt.items() if k in _a_cols}, na_rep="N/A"),
+            **get_width_kw(st.dataframe),
+            height=h_all,
+            hide_index=True
+        )
+    else:
+        st.dataframe(
+            display_all.style.format(_all_fmt, na_rep="N/A"),
+            **get_width_kw(st.dataframe),
+            height=h_all,
+            hide_index=True
+        )
 
     # Download CSV
     csv_bytes = filter_df.to_csv(index=False).encode('utf-8')
@@ -2032,3 +2014,5 @@ if auto_refresh != "Off":
     delay = 30 if "30" in auto_refresh else (60 if "60" in auto_refresh else 120)
     time.sleep(delay)
     st.rerun()
+
+ui_theme.render_mobile_back_to_top_fab("sv1-top-anchor", label="↑ Top")

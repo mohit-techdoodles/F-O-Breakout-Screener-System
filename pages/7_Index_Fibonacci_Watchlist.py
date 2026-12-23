@@ -36,6 +36,7 @@ from index_fib_watchlist_engine import (
 )
 from fib_confluence_winrate import fetch_2y_data_for_symbols, precompute_prior_day_maps_for_cache
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 # ----------------- Page Config -----------------
@@ -183,13 +184,13 @@ render_app_launcher_sidebar()
 with st.sidebar.expander("🧭 Quick Page Navigation", expanded=False):
     st.markdown("""
     * 🏛️ **[Classic Screener V1](/)**
-    * ⚙️ **[Screener V2.0](/1_Screener_V2)**
-    * 📐 **[Stock Fibonacci Watchlist](/2_Fibonacci_Watchlist)**
-    * 🔮 **[Money Zone Watchlist](/3_Money_Zone_Watchlist)**
-    * 🏛️ **[Sector Relative Strength](/4_Sector_Relative_Strength)**
-    * 🎯 **[Monthly Pivot Watchlist](/5_Monthly_Pivot_Watchlist)**
-    * 📈 **[Index Command Center](/6_Index_Tracker)**
-    * 📐 **[Index Fib Watchlist (Current)](/7_Index_Fibonacci_Watchlist)**
+    * ⚙️ **[Screener V2.0](/Screener_V2)**
+    * 📐 **[Stock Fibonacci Watchlist](/Fibonacci_Watchlist)**
+    * 🔮 **[Money Zone Watchlist](/Money_Zone_Watchlist)**
+    * 🏛️ **[Sector Relative Strength](/Sector_Relative_Strength)**
+    * 🎯 **[Monthly Pivot Watchlist](/Monthly_Pivot_Watchlist)**
+    * 📈 **[Index Command Center](/Index_Tracker)**
+    * 📐 **[Index Fib Watchlist (Current)](/Index_Fibonacci_Watchlist)**
     """)
 
 st.sidebar.subheader("📋 Index Universe Scope")
@@ -225,6 +226,12 @@ bench_map = {
 }
 bench_key = bench_map[benchmark_choice]
 stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="p7_stage0")
+p7_fast_live_only = st.sidebar.toggle(
+    "⚡ Fast Live Mode (Skip 730d Backtest)",
+    value=False,
+    key="p7_fast_live_only",
+    help="Instant progressive load: skips 2-year 1H Option 1 backtest download when you only need live index Fib levels.",
+)
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -329,15 +336,24 @@ with c_ref2:
         st.cache_data.clear()
 
 
-with st.spinner(f"Loading market data for {len(selected_index_keys)} NSE Equity Indices across all 13 categories (Stage 0 30W Gate)..."):
-    raw_df, base_meta = get_evaluated_indices_cached(
-        tuple(selected_index_keys),
-        timeframe,
-        bench_key,
-        s0_regime=stage0_cfg["primary_regime"],
-        s0_slope=stage0_cfg["require_slope"],
-        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
+_p7_skel_live = st.empty()
+with _p7_skel_live.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=84,
+        caption=f"Loading live market data for {len(selected_index_keys)} NSE Equity Indices (Stage 0 30W Gate)...",
     )
+raw_df, base_meta = get_evaluated_indices_cached(
+    tuple(selected_index_keys),
+    timeframe,
+    bench_key,
+    s0_regime=stage0_cfg["primary_regime"],
+    s0_slope=stage0_cfg["require_slope"],
+    s0_slope_thr=stage0_cfg["slope_threshold_pct"],
+)
+_p7_skel_live.empty()
+ui_theme.render_top_anchor("p7-top-anchor")
 
 if raw_df.empty:
     if base_meta.get("stage0_active") and base_meta.get("stage0_skipped", 0) > 0:
@@ -388,15 +404,25 @@ for c_num, c_mask in raw_masks.items():
         all_qual_keys_set.update(sub["Index_Key"].tolist())
 
 qual_keys_all = tuple(sorted(all_qual_keys_set))
-if qual_keys_all:
-    with st.spinner(f"Running 2-Year (730d 1H + Daily) Option 1 backtest across {len(qual_keys_all)} qualified NSE indices..."):
-        hist_2y_cache = get_index_2y_hist_cached(qual_keys_all)
-        precomputed_maps = precompute_index_prior_day_maps(hist_2y_cache)
-        bench_3y_df = get_benchmark_3y_cached(bench_key)
+if qual_keys_all and not p7_fast_live_only:
+    _p7_skel_bt = st.empty()
+    with _p7_skel_bt.container():
+        ui_theme.render_skeleton_cards(
+            count=4,
+            cols=2,
+            height_px=76,
+            caption=f"Running 2-Year (730d 1H + Daily) Option 1 backtest across {len(qual_keys_all)} qualified NSE indices...",
+        )
+    hist_2y_cache = get_index_2y_hist_cached(qual_keys_all)
+    precomputed_maps = precompute_index_prior_day_maps(hist_2y_cache)
+    bench_3y_df = get_benchmark_3y_cached(bench_key)
+    _p7_skel_bt.empty()
 else:
     hist_2y_cache = {}
     precomputed_maps = {}
     bench_3y_df = pd.DataFrame()
+    if p7_fast_live_only and qual_keys_all:
+        st.caption("⚡ **Fast Live Mode Active:** 730d 1H Backtest skipped for instant load (benchmark fallback shown).")
 
 _COMMON_WINRATE_COLS = [
     "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)",
@@ -732,33 +758,28 @@ def _render_tab1_index_categories():
             st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the 13 strict setup criteria today.")
 
     st.markdown("### 📊 Live Category Summary Ribbon")
-    kpi_row1 = st.columns(7, gap="medium")
-    for i in range(1, 8):
-        c_info = categories_data[i]
-        count = len(c_info["df"])
-        with kpi_row1[i - 1]:
-            st.markdown(f"""
-            <div class="metric-card" title="{c_info['name']}">
-                <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-                <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
-                <div class="metric-sub-lbl">{c_info['name']}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    st.markdown('<div style="height: 8px;"></div>', unsafe_allow_html=True)
-
-    kpi_row2 = st.columns(6, gap="medium")
-    for i in range(8, 14):
-        c_info = categories_data[i]
-        count = len(c_info["df"])
-        with kpi_row2[i - 8]:
-            st.markdown(f"""
-            <div class="metric-card" title="{c_info['name']}">
-                <div class="metric-lbl">#{c_info['num']} {c_info['icon']}</div>
-                <div class="metric-val" style="color: {'#10B981' if count > 0 else '#94A3B8'};">{count}</div>
-                <div class="metric-sub-lbl">{c_info['name']}</div>
-            </div>
-            """, unsafe_allow_html=True)
+    ribbon_row1 = [
+        {
+            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+            "value": len(categories_data[i]["df"]),
+            "sub": categories_data[i]["name"],
+            "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+            "tooltip": categories_data[i]["name"],
+        }
+        for i in range(1, 8)
+    ]
+    ribbon_row2 = [
+        {
+            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+            "value": len(categories_data[i]["df"]),
+            "sub": categories_data[i]["name"],
+            "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+            "tooltip": categories_data[i]["name"],
+        }
+        for i in range(8, 14)
+    ]
+    ui_theme.render_bento_kpi_grid(ribbon_row1, desktop_cols=7, mobile_cols=2, margin_bottom="8px")
+    ui_theme.render_bento_kpi_grid(ribbon_row2, desktop_cols=6, mobile_cols=2, margin_bottom="12px")
 
     st.markdown("---")
 
@@ -906,16 +927,24 @@ def _render_tab2_sector_top3():
         "**Free-Float Market Cap (`floatShares × LTP`)**, paired with live **Fibonacci Status** & **730d Target 1 / Target 2 (₹)**."
     )
 
-    with st.spinner("⏳ Computing Sector Top 3 Free-Float Heavyweights, Stage 0 30W Gate & 730d Targets..."):
-        df_top3 = get_sector_top3_enriched_cached(
-            timeframe,
-            bench_key,
-            s0_regime=stage0_cfg["primary_regime"],
-            s0_strict=stage0_cfg["strict_align"],
-            s0_slope=stage0_cfg["require_slope"],
-            s0_slope_thr=stage0_cfg["slope_threshold_pct"],
-            s0_bypass=stage0_cfg["bypass_early_dist"],
+    _p7_top3_skel = st.empty()
+    with _p7_top3_skel.container():
+        ui_theme.render_skeleton_cards(
+            count=4,
+            cols=2,
+            height_px=82,
+            caption="Computing Sector Top 3 Free-Float Heavyweights, Stage 0 30W Gate & 730d Targets...",
         )
+    df_top3 = get_sector_top3_enriched_cached(
+        timeframe,
+        bench_key,
+        s0_regime=stage0_cfg["primary_regime"],
+        s0_strict=stage0_cfg["strict_align"],
+        s0_slope=stage0_cfg["require_slope"],
+        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
+        s0_bypass=stage0_cfg["bypass_early_dist"],
+    )
+    _p7_top3_skel.empty()
 
     if df_top3.empty:
         st.warning("Unable to compute Sector Top 3 Heavyweights right now. Please click Refresh Data.")
@@ -934,31 +963,17 @@ def _render_tab2_sector_top3():
     if stk_search:
         view_df = view_df[view_df["Symbol"].str.upper().str.contains(stk_search, na=False)]
 
-    # Summary KPIs
-    k1, k2, k3 = st.columns(3, gap="medium")
-    with k1:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">Sectors Covered</div>
-            <div class="metric-val" style="color: #60A5FA;">{view_df['Sector_Name'].nunique()}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with k2:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">Top-3 Heavyweight Slots</div>
-            <div class="metric-val" style="color: #10B981;">{len(view_df)}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with k3:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">Unique Constituent Stocks</div>
-            <div class="metric-val" style="color: #F59E0B;">{view_df['Symbol'].nunique()}</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
+    # Summary KPIs (Responsive Bento Grid)
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "Sectors Covered", "value": int(view_df["Sector_Name"].nunique()), "color": "#60A5FA"},
+            {"label": "Top-3 Heavyweight Slots", "value": int(len(view_df)), "color": "#10B981"},
+            {"label": "Unique Constituent Stocks", "value": int(view_df["Symbol"].nunique()), "color": "#F59E0B"},
+        ],
+        desktop_cols=3,
+        mobile_cols=2,
+        margin_bottom="12px",
+    )
 
     if view_df.empty:
         st.info("No heavyweight stocks match your current filter.")
@@ -1016,13 +1031,22 @@ def _render_tab2_sector_top3():
     )
 
 
-tab_idx, tab_top3 = st.tabs([
+_p7_sections = [
     "📐 Index 13-Category Fib Watchlist",
-    "🏛️ Sector Top 3 Heavyweights"
-])
+    "🏛️ Sector Top 3 Heavyweights",
+]
+_p7_active = st.segmented_control(
+    "Page 7 View",
+    options=_p7_sections,
+    default=_p7_sections[0],
+    required=True,
+    key="p7_main_seg",
+    label_visibility="collapsed",
+) or _p7_sections[0]
 
-with tab_idx:
+if _p7_active == _p7_sections[0]:
     _render_tab1_index_categories()
-
-with tab_top3:
+else:
     _render_tab2_sector_top3()
+
+ui_theme.render_mobile_back_to_top_fab("p7-top-anchor", label="↑ Top")

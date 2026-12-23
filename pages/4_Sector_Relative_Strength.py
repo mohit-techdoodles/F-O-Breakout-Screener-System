@@ -42,6 +42,7 @@ from sector_rotation_engine import (
     run_sector_rotation_pipeline,
 )
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 # ----------------- Page Configuration -----------------
@@ -203,19 +204,36 @@ def get_sector_rotation_cached(
     )
 
 
-with st.spinner("Synchronizing EOD data for Nifty 750 and 13 NSE Sectoral Indices..."):
-    try:
-        aligned_closes = get_aligned_data_cached(bench_ticker, is_weekly)
-        results = compute_relative_strength(aligned_closes, cfg=cfg)
-        ranking_df = results["ranking_table"]
-        rs_ratio_df = results["rs_ratio"]
-        signal_ma_df = results["signal_ma"]
-        mansfield_rs_df = results["mansfield_rs"]
-        excess_returns_dict = results["excess_returns"]
-        latest_date = results["latest_date"]
-    except Exception as e:
-        st.error(f"❌ Error loading Sector RS pipeline: {e}")
-        st.stop()
+ui_theme.render_top_anchor("p4-top-anchor")
+p4_compact_charts = st.sidebar.toggle(
+    "📱 Compact Charts",
+    value=False,
+    key="p4_compact_charts",
+    help="Mobile-friendly chart height & touch-safe zoom without floating Plotly toolbar.",
+)
+
+_p4_skel = st.empty()
+with _p4_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=84,
+        caption="Synchronizing EOD data for Nifty 750 and 13 NSE Sectoral Indices...",
+    )
+try:
+    aligned_closes = get_aligned_data_cached(bench_ticker, is_weekly)
+    results = compute_relative_strength(aligned_closes, cfg=cfg)
+    ranking_df = results["ranking_table"]
+    rs_ratio_df = results["rs_ratio"]
+    signal_ma_df = results["signal_ma"]
+    mansfield_rs_df = results["mansfield_rs"]
+    excess_returns_dict = results["excess_returns"]
+    latest_date = results["latest_date"]
+except Exception as e:
+    _p4_skel.empty()
+    st.error(f"❌ Error loading Sector RS pipeline: {e}")
+    st.stop()
+_p4_skel.empty()
 
 
 # ----------------- Header Banner -----------------
@@ -241,66 +259,25 @@ outperforming_count = int((ranking_df["mansfield_rs"] > 0).sum())
 above_ma_count = int(ranking_df["above_signal_ma"].sum())
 lagging_count = int((ranking_df["mansfield_rs"] < 0).sum())
 
-m1, m2, m3, m4, m5, m6 = st.columns(6)
-with m1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">🥇 #1 Sector Leader</div>
-        <div class="metric-val" style="color: #00E676;">{top_sector}</div>
-        <div style="font-size: 0.75rem; color: #81C784;">Composite: +{top_score:.2f}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">🥈 #2 Sector Momentum</div>
-        <div class="metric-val" style="color: #64B5F6;">{runner_up}</div>
-        <div style="font-size: 0.75rem; color: #90CAF9;">Composite: +{runner_score:.2f}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">🚀 Mansfield RS > 0</div>
-        <div class="metric-val" style="color: #FFD54F;">{outperforming_count} <span style="font-size: 1rem; color: #787B86;">/ {len(ranking_df)}</span></div>
-        <div style="font-size: 0.75rem; color: #FFE082;">Outperforming broad market</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">⚡ Above 50-Day Signal MA</div>
-        <div class="metric-val" style="color: #00E5FF;">{above_ma_count} <span style="font-size: 1rem; color: #787B86;">/ {len(ranking_df)}</span></div>
-        <div style="font-size: 0.75rem; color: #80D8FF;">Positive RS slope trend</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m5:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">🔻 Lagging Sectors</div>
-        <div class="metric-val" style="color: #FF5252;">{lagging_count} <span style="font-size: 1rem; color: #787B86;">/ {len(ranking_df)}</span></div>
-        <div style="font-size: 0.75rem; color: #FF8A80;">Mansfield RS &lt; 0.0</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with m6:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">📊 History Aligned</div>
-        <div class="metric-val" style="color: #AB47BC;">{len(aligned_closes)}</div>
-        <div style="font-size: 0.75rem; color: #CE93D8;">Synchronized sessions</div>
-    </div>
-    """, unsafe_allow_html=True)
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "🥇 #1 Sector Leader", "value": top_sector, "sub": f"Composite: +{top_score:.2f}", "color": "#00E676"},
+        {"label": "🥈 #2 Sector Momentum", "value": runner_up, "sub": f"Composite: +{runner_score:.2f}", "color": "#64B5F6"},
+        {"label": "🚀 Mansfield RS > 0", "value": f"{outperforming_count} / {len(ranking_df)}", "sub": "Outperforming broad market", "color": "#FFD54F"},
+        {"label": "⚡ Above 50-Day Signal MA", "value": f"{above_ma_count} / {len(ranking_df)}", "sub": "Positive RS slope trend", "color": "#00E5FF"},
+        {"label": "🔻 Lagging Sectors", "value": f"{lagging_count} / {len(ranking_df)}", "sub": "Mansfield RS < 0.0", "color": "#FF5252"},
+        {"label": "📊 History Aligned", "value": len(aligned_closes), "sub": "Synchronized sessions", "color": "#AB47BC"},
+    ],
+    desktop_cols=6,
+    mobile_cols=2,
+    margin_bottom="14px",
+)
 
 
 # =====================================================================
 # MAIN VIEW: RANKING TABLE & VISUAL ANALYTICS
 # =====================================================================
-tab_tbl, tab_rrg, tab_mrs, tab_ratio, tab_excess, tab_stocks, tab_upload, tab_spec = st.tabs([
+_p4_sections = [
     "📋 Sector RS Ranking Table",
     "🔄 4-Quadrant Rotation (RRG)",
     "📈 Mansfield RS (Zero-Line)",
@@ -308,11 +285,19 @@ tab_tbl, tab_rrg, tab_mrs, tab_ratio, tab_excess, tab_stocks, tab_upload, tab_sp
     "📊 Multi-Horizon Excess Returns",
     "🔍 F&O Stock-to-Sector Matrix",
     "📁 CSV Ingestion (Bhavcopy)",
-    "📖 Architecture & Rules"
-])
+    "📖 Architecture & Rules",
+]
+_p4_active = st.segmented_control(
+    "Sector RS Section",
+    options=_p4_sections,
+    default=_p4_sections[0],
+    required=True,
+    key="p4_main_seg",
+    label_visibility="collapsed",
+) or _p4_sections[0]
 
 # ----------------- TAB 1: SECTOR RS RANKING TABLE -----------------
-with tab_tbl:
+if _p4_active == _p4_sections[0]:
     st.markdown("#### 📋 Primary Screener Artifact: `sector_rs_ranking.csv`")
     st.caption("Normalized cross-sector comparison ranked by weighted Composite RS Score. Mansfield RS > 0 indicates institutional outperformance relative to Nifty 750.")
 
@@ -385,45 +370,59 @@ with tab_tbl:
 
 
 # ----------------- TAB 2: 4-QUADRANT SECTOR ROTATION (RRG) -----------------
-with tab_rrg:
+elif _p4_active == _p4_sections[1]:
     st.markdown("#### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth")
     st.caption(
         "RRG-style rotational analytics centered at (100, 100) using RS-Ratio (Relative Trend) vs. RS-Momentum (Velocity). "
         "Paired with 10-day Rank Delta and Internal Sector Breadth (% constituents > 20-Day EMA). Media uses a custom equal-weight F&O proxy (SUNTV, PVRINOX)."
     )
 
-    with st.spinner("Computing 4-Quadrant Sector Rotation & F&O Constituent Breadth (cached daily in parquet)..."):
-        try:
-            rot_res = get_sector_rotation_cached(
-                bench_ticker,
-                rot_window,
-                rot_smooth,
-                rot_rank_lb,
-                rot_ema_period,
-                rot_bull_breadth,
-                rot_bear_breadth,
-                rot_include_ext,
-            )
-            rot_summary_df = rot_res["summary_df"]
-            rot_history = rot_res["history_dict"]
-        except Exception as e:
-            rot_summary_df = pd.DataFrame()
-            rot_history = {"ratio": pd.DataFrame(), "momentum": pd.DataFrame()}
-            st.error(f"❌ Error running Sector Rotation Engine: {e}")
+    _p4_rot_skel = st.empty()
+    with _p4_rot_skel.container():
+        ui_theme.render_skeleton_cards(
+            count=4,
+            cols=2,
+            height_px=80,
+            caption="Computing 4-Quadrant Sector Rotation & F&O Constituent Breadth...",
+        )
+    try:
+        rot_res = get_sector_rotation_cached(
+            bench_ticker,
+            rot_window,
+            rot_smooth,
+            rot_rank_lb,
+            rot_ema_period,
+            rot_bull_breadth,
+            rot_bear_breadth,
+            rot_include_ext,
+        )
+        rot_summary_df = rot_res["summary_df"]
+        rot_history = rot_res["history_dict"]
+    except Exception as e:
+        rot_summary_df = pd.DataFrame()
+        rot_history = {"ratio": pd.DataFrame(), "momentum": pd.DataFrame()}
+        st.error(f"❌ Error running Sector Rotation Engine: {e}")
+    _p4_rot_skel.empty()
 
     if not rot_summary_df.empty:
-        # Quadrant KPI Strip
+        # Quadrant KPI Strip (Responsive Bento Grid)
         q_counts = rot_summary_df["Quadrant"].value_counts().to_dict()
         bull_gate_n = int(rot_summary_df["Bullish_Gate_Pass"].sum())
         bear_gate_n = int(rot_summary_df["Bearish_Gate_Pass"].sum())
 
-        qk1, qk2, qk3, qk4, qk5, qk6 = st.columns(6)
-        qk1.metric("🌱 Improving", f"{q_counts.get('Improving', 0)}", "Early Accumulation")
-        qk2.metric("🚀 Leading", f"{q_counts.get('Leading', 0)}", "Markup / Expansion")
-        qk3.metric("⚠️ Weakening", f"{q_counts.get('Weakening', 0)}", "Early Distribution")
-        qk4.metric("🔻 Lagging", f"{q_counts.get('Lagging', 0)}", "Markdown / Short")
-        qk5.metric("🟢 Bullish Gate Pass", f"{bull_gate_n}", f"Breadth > {rot_bull_breadth:.0f}%")
-        qk6.metric("🔴 Bearish Gate Pass", f"{bear_gate_n}", f"Breadth < {rot_bear_breadth:.0f}%")
+        ui_theme.render_bento_kpi_grid(
+            [
+                {"label": "🌱 Improving", "value": q_counts.get("Improving", 0), "sub": "Early Accumulation", "color": "#29B6F6"},
+                {"label": "🚀 Leading", "value": q_counts.get("Leading", 0), "sub": "Markup / Expansion", "color": "#00E676"},
+                {"label": "⚠️ Weakening", "value": q_counts.get("Weakening", 0), "sub": "Early Distribution", "color": "#FFD54F"},
+                {"label": "🔻 Lagging", "value": q_counts.get("Lagging", 0), "sub": "Markdown / Short", "color": "#FF5252"},
+                {"label": "🟢 Bullish Gate Pass", "value": bull_gate_n, "sub": f"Breadth > {rot_bull_breadth:.0f}%", "color": "#10B981"},
+                {"label": "🔴 Bearish Gate Pass", "value": bear_gate_n, "sub": f"Breadth < {rot_bear_breadth:.0f}%", "color": "#FB7185"},
+            ],
+            desktop_cols=6,
+            mobile_cols=2,
+            margin_bottom="12px",
+        )
 
         # Plotly 4-Quadrant Scatter Plot with N-day Trailing Tails
         ratio_hist = rot_history.get("ratio", pd.DataFrame())
@@ -534,10 +533,10 @@ with tab_rrg:
                 xaxis=dict(range=[x_min, x_max], zeroline=False, gridcolor="#1E222D"),
                 yaxis=dict(range=[y_min, y_max], zeroline=False, gridcolor="#1E222D"),
                 template="plotly_dark",
-                height=620,
-                margin=dict(l=40, r=30, t=55, b=40),
+                height=420 if p4_compact_charts else 620,
+                margin=dict(l=20, r=15, t=48, b=30) if p4_compact_charts else dict(l=40, r=30, t=55, b=40),
             )
-            st.plotly_chart(fig_rrg, width="stretch")
+            st.plotly_chart(fig_rrg, width="stretch", config=ui_theme.get_mobile_chart_config(p4_compact_charts))
 
         st.markdown("##### 📊 Sector Rotation Velocity & Internal Breadth Matrix")
         disp_cols = [
@@ -573,7 +572,7 @@ with tab_rrg:
 
 
 # ----------------- TAB 3: MANSFIELD RS CHART (ZERO-LINE) -----------------
-with tab_mrs:
+elif _p4_active == _p4_sections[2]:
     st.markdown("#### 📈 Mansfield Relative Strength (Zero-Line Centered Comparison)")
     st.caption("Standardizes sectors regardless of absolute point scales. Green bars indicate institutional leadership (> 0); Red bars indicate structural lag (< 0).")
 
@@ -596,10 +595,10 @@ with tab_mrs:
         template="plotly_dark",
         xaxis_title="Mansfield RS Score (Zero-Centered)",
         yaxis_title="Sector",
-        height=480,
-        margin=dict(l=20, r=40, t=50, b=30)
+        height=380 if p4_compact_charts else 480,
+        margin=dict(l=16, r=24, t=45, b=25) if p4_compact_charts else dict(l=20, r=40, t=50, b=30)
     )
-    st.plotly_chart(fig_bar, width="stretch")
+    st.plotly_chart(fig_bar, width="stretch", config=ui_theme.get_mobile_chart_config(p4_compact_charts))
 
     # Multi-sector historical timeline chart
     st.markdown("##### ⏱️ Historical Mansfield RS Trajectory (Rolling Rotation)")
@@ -624,14 +623,14 @@ with tab_mrs:
             template="plotly_dark",
             xaxis_title="Date",
             yaxis_title="Mansfield RS",
-            height=400,
-            margin=dict(l=20, r=20, t=40, b=30)
+            height=330 if p4_compact_charts else 400,
+            margin=dict(l=16, r=16, t=40, b=25)
         )
-        st.plotly_chart(fig_ts, width="stretch")
+        st.plotly_chart(fig_ts, width="stretch", config=ui_theme.get_mobile_chart_config(p4_compact_charts))
 
 
 # ----------------- TAB 3: SIMPLE RS RATIO & 50 SMA -----------------
-with tab_ratio:
+elif _p4_active == _p4_sections[3]:
     st.markdown("#### 🎯 Simple RS Ratio ($S_t / B_t$) vs. 50-Period Signal MA")
     st.caption("Section 3.1: Upward crossover of Simple RS Ratio above its 50-day moving average indicates emerging sector leadership.")
 
@@ -671,14 +670,14 @@ with tab_ratio:
     fig_ratio.update_layout(
         title=f"{sec_pick} Simple RS Ratio vs 50-Day Moving Average ({bench_choice})",
         template="plotly_dark",
-        height=520,
-        margin=dict(l=20, r=20, t=50, b=30)
+        height=390 if p4_compact_charts else 520,
+        margin=dict(l=16, r=16, t=45, b=25)
     )
-    st.plotly_chart(fig_ratio, width="stretch")
+    st.plotly_chart(fig_ratio, width="stretch", config=ui_theme.get_mobile_chart_config(p4_compact_charts))
 
 
 # ----------------- TAB 4: MULTI-HORIZON EXCESS RETURNS -----------------
-with tab_excess:
+elif _p4_active == _p4_sections[4]:
     st.markdown("#### 📊 Multi-Horizon Percentage Excess Return Matrix")
     st.caption("Section 3.3: Percentage return over k sessions minus Nifty 750 return: [(St / St-k - 1) - (Bt / Bt-k - 1)] * 100.")
 
@@ -696,14 +695,22 @@ with tab_excess:
     fig_heat.update_layout(
         title="Excess Return Heatmap vs. Nifty 750 (1M, 3M, 6M, 12M Horizons)",
         template="plotly_dark",
-        height=500,
-        margin=dict(l=20, r=20, t=50, b=30)
+        height=390 if p4_compact_charts else 500,
+        margin=dict(l=16, r=16, t=45, b=25)
     )
-    st.plotly_chart(fig_heat, width="stretch")
+    st.plotly_chart(fig_heat, width="stretch", config=ui_theme.get_mobile_chart_config(p4_compact_charts))
 
 
 # ----------------- TAB 6: F&O STOCK-TO-SECTOR MATRIX -----------------
-with tab_stocks:
+elif _p4_active == _p4_sections[5]:
+    try:
+        rot_res = get_sector_rotation_cached(
+            bench_ticker, rot_window, rot_smooth, rot_rank_lb,
+            rot_ema_period, rot_bull_breadth, rot_bear_breadth, rot_include_ext,
+        )
+        rot_summary_df = rot_res.get("summary_df", pd.DataFrame())
+    except Exception:
+        rot_summary_df = pd.DataFrame()
     st.markdown("#### 🔍 Stock-to-Sector Relative Strength Alignment")
     st.caption("Pair breakout setups with sector leadership tailwinds. High-conviction trades occur when both the stock and its sector outperform Nifty 750.")
 
@@ -832,7 +839,7 @@ with tab_stocks:
 
 
 # ----------------- TAB 6: CSV INGESTION (BHAVCOPY) -----------------
-with tab_upload:
+elif _p4_active == _p4_sections[6]:
     st.markdown("#### 📁 Ingest Official Historical CSV Files")
     st.caption("Section 2.1: Upload wide-format EOD closing files from `niftyindices.com` or NSE index Bhavcopy archives.")
 
@@ -852,7 +859,7 @@ with tab_upload:
 
 
 # ----------------- TAB 7: ARCHITECTURE & RULES -----------------
-with tab_spec:
+else:
     st.markdown(r"""
     ### 🏛️ Sector Relative Strength Technical Architecture Guide
 
@@ -876,3 +883,5 @@ with tab_spec:
     The primary screener artifact exports the typed schema:
     `rank`, `sector`, `rs_ratio`, `above_signal_ma`, `mansfield_rs`, `excess_*d_pct`, `composite_rs_score`.
     """)
+
+ui_theme.render_mobile_back_to_top_fab("p4-top-anchor", label="↑ Top")

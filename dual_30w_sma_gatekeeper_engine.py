@@ -1257,18 +1257,22 @@ def evaluate_index_30w_row(
     }
 
 
-def render_stage0_sidebar_controls(key_prefix: str = "stage0") -> Dict[str, Any]:
+def render_stage0_sidebar_controls(key_prefix: str = "stage0", on_regime_change: Optional[Any] = None) -> Dict[str, Any]:
     """Shared Streamlit sidebar controls for Stage 0 Dual 30-Week SMA Gatekeeper across all screeners."""
     import streamlit as st
 
     st.sidebar.markdown("---")
     st.sidebar.subheader("🛡️ Stage 0: Dual 30-Week SMA Gatekeeper")
+    _sb_kw: Dict[str, Any] = {}
+    if on_regime_change is not None:
+        _sb_kw["on_change"] = on_regime_change
     primary_regime = st.sidebar.selectbox(
         "Primary Regime (30W SMA)",
         options=PRIMARY_REGIME_OPTIONS,
         index=0,
         key=f"{key_prefix}_primary_regime",
         help="Stage 0 Gatekeeper: enforces Stage 2 (Close > 30W SMA) / Stage 4 (Close < 30W SMA) before running secondary setups.",
+        **_sb_kw,
     )
     strict_align = st.sidebar.checkbox(
         "Strict Sector + Stock 30W Alignment",
@@ -1337,18 +1341,18 @@ def render_live_breadth_throttle_pill(
             "Selective", "#F59E0B", "rgba(245, 158, 11, 0.12)", "#F59E0B", "Selective longs / standard sizing"
         )
 
-    c_pulse, c_pop = st.columns([4.2, 1.3])
+    c_pulse, c_pop = st.columns([4.2, 1.3], gap="small")
     with c_pulse:
         ov_tag = " &bull; <span style='color:#FBBF24;'>OVERRIDE ON</span>" if (b_pct < 35.0 and is_override) else ""
         st.markdown(
             f"""
-            <div style="background:{bg}; border:1px solid {border}; border-radius:8px; padding:9px 14px;
-                        display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div style="font-size:0.93rem; font-weight:700; color:#EAECEF;">
-                    📡 Breadth: <span style="color:{color};">{b_pct:.1f}% ({tier_label})</span>
-                    <span style="font-size:0.82rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>
+            <div style="background:{bg}; border:1px solid {border}; border-radius:10px; padding:10px 14px; margin-bottom:6px;
+                        display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 12px;">
+                <div style="font-size:0.92rem; font-weight:700; color:#EAECEF; line-height:1.35;">
+                    📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span>
+                    <span style="font-size:0.80rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>
                 </div>
-                <div style="font-size:0.82rem; color:#CBD5E1; font-weight:600;">{html.escape(rule_txt)}</div>
+                <div style="font-size:0.80rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(rule_txt)}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1507,25 +1511,26 @@ def build_rubber_band_gauge_figure(
     sector_label: str = "Sector",
     stock_dist_pct: Optional[float] = None,
     sector_dist_pct: Optional[float] = None,
+    compact: bool = False,
 ):
     """Screener V2 Blueprint Sec 1: Horizontal Rubber-Band Extension Gauge (-4.5x ATR to +4.5x ATR)."""
     import plotly.graph_objects as go
 
     fig = go.Figure()
     zones = [
-        (-4.5, -3.5, "rgba(239, 68, 68, 0.22)", "Capitulation"),
-        (-3.5, -2.0, "rgba(249, 115, 22, 0.16)", "Ext Down"),
-        (-2.0, -0.5, "rgba(244, 63, 94, 0.12)", "Prime Short"),
+        (-4.5, -3.5, "rgba(239, 68, 68, 0.22)", "Cap" if compact else "Capitulation"),
+        (-3.5, -2.0, "rgba(249, 115, 22, 0.16)", "Ext -" if compact else "Ext Down"),
+        (-2.0, -0.5, "rgba(244, 63, 94, 0.12)", "Short" if compact else "Prime Short"),
         (-0.5, 0.5, "rgba(148, 163, 184, 0.22)", "Chop"),
-        (0.5, 2.0, "rgba(16, 185, 129, 0.14)", "Prime Long"),
-        (2.0, 3.5, "rgba(249, 115, 22, 0.16)", "Ext Up"),
+        (0.5, 2.0, "rgba(16, 185, 129, 0.14)", "Long" if compact else "Prime Long"),
+        (2.0, 3.5, "rgba(249, 115, 22, 0.16)", "Ext +" if compact else "Ext Up"),
         (3.5, 4.5, "rgba(239, 68, 68, 0.22)", "Climax"),
     ]
     for x0, x1, fill_c, z_lbl in zones:
         fig.add_vrect(
             x0=x0, x1=x1, fillcolor=fill_c, line_width=0, layer="below",
             annotation_text=z_lbl, annotation_position="top left",
-            annotation_font=dict(size=9, color="#94A3B8"),
+            annotation_font=dict(size=8 if compact else 9, color="#94A3B8"),
         )
     fig.add_vline(x=0.0, line=dict(color="#64748B", width=1.2, dash="dot"))
     fig.add_trace(go.Scatter(
@@ -1541,7 +1546,7 @@ def build_rubber_band_gauge_figure(
             s_tip += f" ({float(sector_dist_pct):+.1f}%)"
         fig.add_trace(go.Scatter(
             x=[plot_sec], y=[0], mode="markers", name=f"{sector_label} ({raw_sec:+.2f}×)",
-            marker=dict(symbol="diamond-open", size=14, color="#38BDF8", line=dict(width=2.5, color="#38BDF8")),
+            marker=dict(symbol="diamond-open", size=13 if compact else 14, color="#38BDF8", line=dict(width=2.4, color="#38BDF8")),
             hovertext=[s_tip], hoverinfo="text",
         ))
 
@@ -1554,22 +1559,25 @@ def build_rubber_band_gauge_figure(
             st_tip += f" ({float(stock_dist_pct):+.1f}%)"
         fig.add_trace(go.Scatter(
             x=[plot_stk], y=[0], mode="markers", name=f"{stock_label} ({raw_stk:+.2f}×)",
-            marker=dict(symbol="circle", size=14, color=dot_c, line=dict(width=1.8, color="#F8FAFC")),
+            marker=dict(symbol="circle", size=13 if compact else 14, color=dot_c, line=dict(width=1.8, color="#F8FAFC")),
             hovertext=[st_tip], hoverinfo="text",
         ))
 
+    x_ticks = [-4.5, -2.0, 0.0, 2.0, 4.5] if compact else [-4.5, -3.5, -2.0, -0.5, 0.0, 0.5, 2.0, 3.5, 4.5]
+    x_text = ["-4.5×", "-2×", "30W", "+2×", "+4.5×"] if compact else ["-4.5×", "-3.5×", "-2×", "-0.5×", "30W", "+0.5×", "+2×", "+3.5×", "+4.5×"]
     fig.update_layout(
         template="plotly_dark",
-        height=115,
-        margin=dict(l=14, r=14, t=22, b=24),
+        height=105 if compact else 115,
+        margin=dict(l=8 if compact else 14, r=8 if compact else 14, t=20, b=22),
         xaxis=dict(
             range=[-4.55, 4.55],
-            tickvals=[-4.5, -3.5, -2.0, -0.5, 0.0, 0.5, 2.0, 3.5, 4.5],
-            ticktext=["-4.5×", "-3.5×", "-2×", "-0.5×", "30W", "+0.5×", "+2×", "+3.5×", "+4.5×"],
+            tickvals=x_ticks,
+            ticktext=x_text,
+            tickfont=dict(size=9 if compact else 10),
             showgrid=False, zeroline=False, fixedrange=True,
         ),
         yaxis=dict(visible=False, range=[-1, 1], fixedrange=True),
-        legend=dict(orientation="h", yanchor="bottom", y=-0.38, xanchor="center", x=0.5, font=dict(size=10)),
+        legend=dict(orientation="h", yanchor="bottom", y=-0.42 if compact else -0.38, xanchor="center", x=0.5, font=dict(size=9.5 if compact else 10)),
         paper_bgcolor="rgba(15, 23, 42, 0.55)",
         plot_bgcolor="rgba(15, 23, 42, 0.20)",
     )

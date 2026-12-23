@@ -37,6 +37,7 @@ import master_confluence_dedup
 import parquet_store_engine
 import stage3_52w_high_50ema_short_engine
 import dual_30w_sma_gatekeeper_engine
+import ui_theme
 
 importlib.reload(fo_stocks)
 importlib.reload(fibonacci_screener_v2)
@@ -265,6 +266,96 @@ with st.container():
 
 st.markdown("---")
 
+# ----------------- Canonical State & Mobile Quick Triage Bar -----------------
+_UNIV_PRESET_OPTS = ["Top 30 Liquid F&O", "Nifty 50", "Bank Nifty", "Full F&O Universe (180+)", "Custom Selection"]
+_REGIME_PRESET_OPTS = list(dual_30w_sma_gatekeeper_engine.PRIMARY_REGIME_OPTIONS)
+_VIEW_MODE_OPTS = ["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"]
+
+st.session_state.setdefault("sv2_universe_choice", _UNIV_PRESET_OPTS[0])
+st.session_state.setdefault("sv2_stage0_primary_regime", _REGIME_PRESET_OPTS[0])
+st.session_state.setdefault("triage_universe_select", st.session_state["sv2_universe_choice"])
+st.session_state.setdefault("triage_regime_select", st.session_state["sv2_stage0_primary_regime"])
+st.session_state.setdefault("sv2_view_mode", _VIEW_MODE_OPTS[0])
+st.session_state.setdefault("sv2_watchlist_first", False)
+st.session_state.setdefault("sv2_wl_strict_filter", False)
+st.session_state.setdefault("sv2_mobile_preset", False)
+
+
+def _sync_mobile_preset():
+    is_m = bool(st.session_state.get("sv2_mobile_preset", False))
+    st.session_state["sv2_view_mode"] = _VIEW_MODE_OPTS[2] if is_m else _VIEW_MODE_OPTS[0]
+    st.session_state["tab4_compact_chart"] = is_m
+
+
+def _sync_triage_univ():
+    st.session_state["sv2_universe_choice"] = st.session_state["triage_universe_select"]
+
+
+def _sync_sb_univ():
+    st.session_state["triage_universe_select"] = st.session_state["sv2_universe_choice"]
+
+
+def _sync_triage_regime():
+    st.session_state["sv2_stage0_primary_regime"] = st.session_state["triage_regime_select"]
+
+
+def _sync_sb_regime():
+    st.session_state["triage_regime_select"] = st.session_state["sv2_stage0_primary_regime"]
+
+
+def _trigger_triage_refresh():
+    st.cache_data.clear()
+    st.session_state.pop("backtest_hourly_cache", None)
+    st.session_state["force_live_rescan_once"] = True
+
+
+ui_theme.render_top_anchor("sv2-top-anchor")
+
+with st.container():
+    st.markdown('<span class="sv2-triage-marker"></span>', unsafe_allow_html=True)
+    _qt1, _qt2, _qt3, _qt4, _qt5, _qt6 = st.columns([1.15, 1.25, 1.20, 0.95, 0.95, 0.70], gap="small")
+    with _qt1:
+        st.selectbox(
+            "Universe",
+            options=_UNIV_PRESET_OPTS,
+            key="triage_universe_select",
+            on_change=_sync_triage_univ,
+            help="Quick Universe switcher (synced with Sidebar).",
+        )
+    with _qt2:
+        st.selectbox(
+            "30W Gate",
+            options=_REGIME_PRESET_OPTS,
+            key="triage_regime_select",
+            on_change=_sync_triage_regime,
+            help="Quick Stage 0 30W SMA Regime switcher (synced with Sidebar).",
+        )
+    with _qt3:
+        st.selectbox(
+            "Table / Mobile View",
+            options=_VIEW_MODE_OPTS,
+            key="sv2_view_mode",
+            help="Switch between full tables, 6-column compact tables (zero mobile horizontal scroll), or Signal Trade Cards.",
+        )
+    with _qt4:
+        st.write("")
+        st.toggle(
+            "⭐ Watchlist First",
+            key="sv2_watchlist_first",
+            help="Pin your saved Telegram/Email watchlist at the top for fast mobile/desktop triage.",
+        )
+    with _qt5:
+        st.write("")
+        st.toggle(
+            "📱 Mobile Mode",
+            key="sv2_mobile_preset",
+            on_change=_sync_mobile_preset,
+            help="1-tap preset: switches all tables to Signal Cards and Deep Dive charts to touch-safe Compact Chart mode.",
+        )
+    with _qt6:
+        st.write("")
+        st.button("🔄 Refresh", key="triage_refresh_btn", on_click=_trigger_triage_refresh, width="stretch")
+
 # ----------------- Sidebar Controls -----------------
 st.sidebar.title("🎛️ Screener V2.0 Settings")
 
@@ -282,8 +373,10 @@ st.sidebar.markdown("---")
 st.sidebar.subheader("📋 Stock Universe")
 universe_choice = st.sidebar.selectbox(
     "Select Universe Preset",
-    ["Top 30 Liquid F&O", "Nifty 50", "Bank Nifty", "Full F&O Universe (180+)", "Custom Selection"],
-    index=0
+    _UNIV_PRESET_OPTS,
+    index=0,
+    key="sv2_universe_choice",
+    on_change=_sync_sb_univ,
 )
 
 all_fo = get_fo_universe()
@@ -482,7 +575,10 @@ range_pos_choice = st.sidebar.selectbox(
     help="Filters stocks closing at the upper extremes of the day's high-low range (Close - Low) / (High - Low) >= 0.70 or 0.75 for both Spot and Futures with NSE tick precision (.70, .75)."
 )
 
-stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(key_prefix="sv2_stage0")
+stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(
+    key_prefix="sv2_stage0",
+    on_regime_change=_sync_sb_regime,
+)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("6. Top-Down Sector Rotation Gatekeeper")
@@ -1117,39 +1213,73 @@ if (
         _snap_loaded = True
 
 if not _snap_loaded:
-    with st.spinner(f"Scanning market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Architecture V2.0)..."):
-        raw_df, base_meta = get_v2_data(
-            selected_symbols,
-            timeframe,
-            bench_key,
-            min_sq_bars=bb_kc_min_bars,
-            req_kc=bb_kc_require_kc,
-            d_cb=darvas_confirm_bars,
-            d_vm=darvas_vol_mult,
-            d_max_h=darvas_max_box_pct,
-            s0_regime=stage0_cfg["primary_regime"],
-            s0_strict=stage0_cfg["strict_align"],
-            s0_slope=stage0_cfg["require_slope"],
-            s0_slope_thr=stage0_cfg["slope_threshold_pct"],
-            s0_bypass=stage0_cfg["bypass_early_dist"],
+    _scan_skel = st.empty()
+    with _scan_skel.container():
+        ui_theme.render_skeleton_cards(
+            count=6,
+            cols=3,
+            height_px=86,
+            caption=f"Scanning market data for {len(selected_symbols)} F&O symbols (Stage 0 30W Gate + Architecture V2.0)...",
         )
-        base_meta["snapshot_mode"] = False
-        if "intraday_cache" in base_meta:
-            st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
-        if "daily_cache" in base_meta:
-            st.session_state["daily_cache_v2"] = base_meta["daily_cache"]
+    raw_df, base_meta = get_v2_data(
+        selected_symbols,
+        timeframe,
+        bench_key,
+        min_sq_bars=bb_kc_min_bars,
+        req_kc=bb_kc_require_kc,
+        d_cb=darvas_confirm_bars,
+        d_vm=darvas_vol_mult,
+        d_max_h=darvas_max_box_pct,
+        s0_regime=stage0_cfg["primary_regime"],
+        s0_strict=stage0_cfg["strict_align"],
+        s0_slope=stage0_cfg["require_slope"],
+        s0_slope_thr=stage0_cfg["slope_threshold_pct"],
+        s0_bypass=stage0_cfg["bypass_early_dist"],
+    )
+    _scan_skel.empty()
+    base_meta["snapshot_mode"] = False
+    if "intraday_cache" in base_meta:
+        st.session_state["intraday_cache_v2"] = base_meta["intraday_cache"]
+    if "daily_cache" in base_meta:
+        st.session_state["daily_cache_v2"] = base_meta["daily_cache"]
+
+def _cb_set_stage0_off():
+    st.session_state["sv2_stage0_primary_regime"] = "Off (Show All Stocks)"
+    st.session_state["triage_regime_select"] = "Off (Show All Stocks)"
+
+
+def _cb_relax_strict_align():
+    st.session_state["sv2_stage0_strict_align"] = False
+
+
+def _cb_disable_slope_gate():
+    st.session_state["sv2_stage0_require_slope"] = False
+
 
 if raw_df.empty:
     if base_meta.get("stage0_active") and (base_meta.get("stage0_skipped_0a", 0) + base_meta.get("stage0_skipped_0b", 0)) > 0:
-        st.warning(
-            f"🛡️ **Stage 0 Dual 30-Week SMA Gatekeeper ({stage0_cfg['primary_regime']}):** "
-            f"Filtered out all **{len(selected_symbols)}** symbols "
-            f"(Stage 0A Sector skips: `{base_meta.get('stage0_skipped_0a', 0)}`, "
-            f"Stage 0B Stock skips: `{base_meta.get('stage0_skipped_0b', 0)}`). "
-            "Switch **Primary Regime (30W SMA)** to `Off (Show All Stocks)` or uncheck Strict Alignment in the sidebar to view unfiltered stocks."
+        ui_theme.render_empty_state_card(
+            title=f"All {len(selected_symbols)} symbols filtered by Stage 0 ({stage0_cfg['primary_regime']})",
+            message=(
+                f"Stage 0A Sector skips: <b>{base_meta.get('stage0_skipped_0a', 0)}</b> &bull; "
+                f"Stage 0B Stock skips: <b>{base_meta.get('stage0_skipped_0b', 0)}</b>.<br>"
+                "Use a quick action below to relax the 30-Week SMA gate and view candidates."
+            ),
+            icon="🛡️",
         )
+        _rec1, _rec2, _rec3 = st.columns(3)
+        with _rec1:
+            st.button("🔓 Switch 30W Gate Off", key="btn_rec_s0_off", on_click=_cb_set_stage0_off, width="stretch")
+        with _rec2:
+            st.button("🧩 Uncheck Strict Sector Align", key="btn_rec_s0_unstrict", on_click=_cb_relax_strict_align, width="stretch")
+        with _rec3:
+            st.button("📐 Disable 4W Slope Filter", key="btn_rec_s0_noslope", on_click=_cb_disable_slope_gate, width="stretch")
     else:
-        st.warning("⚠️ No data was returned. Please verify network connectivity or market symbols.")
+        ui_theme.render_empty_state_card(
+            title="No Market Data Returned",
+            message="Please check market connectivity or switch Universe preset in the sidebar.",
+            icon="⚠️",
+        )
     st.stop()
 
 if base_meta.get("stage0_active"):
@@ -1307,131 +1437,120 @@ dual_30w_sma_gatekeeper_engine.render_live_breadth_throttle_pill(
     override_key="breadth_throttle_override",
 )
 
-# ----------------- Top Metric Cards Row -----------------
-m1, m2, m3, m4, m5, m6 = st.columns(6)
-with m1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Total Scanned</div>
-        <div class="metric-val" style="color: #64B5F6;">{stats.get('total_scanned', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+# ----------------- Top Metric Cards Row (Responsive Bento Grid) -----------------
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "Total Scanned", "value": stats.get("total_scanned", 0), "color": "#64B5F6"},
+        {"label": "Bullish Breakouts", "value": stats.get("bullish_count", 0), "color": "#00E676"},
+        {"label": "Bearish Breakdowns", "value": stats.get("bearish_count", 0), "color": "#FF5252"},
+        {"label": "MTF Confluences", "value": stats.get("mtf_confluence_count", 0), "color": "#AB47BC"},
+        {"label": "RVOL ≥ 1.5x", "value": stats.get("rvol_count", 0), "color": "#FF9800"},
+        {"label": "Monday Money Zone", "value": stats.get("forward_mz_count", 0), "color": "#00E5FF"},
+    ],
+    desktop_cols=6,
+    mobile_cols=2,
+    margin_bottom="10px",
+)
 
-with m2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Bullish Breakouts</div>
-        <div class="metric-val" style="color: #00E676;">{stats.get('bullish_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+# ----------------- Fibonacci & Confluence KPI Row (Responsive Bento Grid) -----------------
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "MTF Fib Clusters", "value": stats.get("fib_clusters_count", 0), "color": "#FFD54F"},
+        {"label": "VP + Golden Pocket", "value": stats.get("vol_fib_count", 0), "color": "#FFB300"},
+        {"label": "15m Wick Rejection", "value": stats.get("fib_rejection_count", 0), "color": "#26A69A"},
+        {"label": "Golden Pivots", "value": stats.get("golden_pivot_count", 0), "color": "#66BB6A"},
+        {"label": "Camarilla Traps", "value": stats.get("camarilla_trap_count", 0), "color": "#FF7043"},
+        {"label": "Weekly CPR & Fib Exp", "value": stats.get("weekly_cpr_fib_count", 0), "color": "#AB47BC"},
+    ],
+    desktop_cols=6,
+    mobile_cols=2,
+    margin_bottom="10px",
+)
 
-with m3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Bearish Breakdowns</div>
-        <div class="metric-val" style="color: #FF5252;">{stats.get('bearish_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+# ----------------- Swing Optimization KPI Row (Responsive Bento Grid) -----------------
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "⭐ High-Conviction Swings", "value": stats.get("swing_high_conviction_count", 0), "color": "#FFD54F"},
+        {"label": "⚡ Coiled Springs (NR7/BB)", "value": stats.get("coiled_spring_count", 0), "color": "#00E5FF"},
+        {"label": "🚀 RS Outperforming", "value": stats.get("rs_outperforming_count", 0), "color": "#00E676"},
+        {"label": "📈 2D Long Buildup (OI ≥ 5%)", "value": stats.get("long_buildup_2d_count", 0), "color": "#AB47BC"},
+    ],
+    desktop_cols=4,
+    mobile_cols=2,
+    margin_bottom="14px",
+)
 
-with m4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">MTF Confluences</div>
-        <div class="metric-val" style="color: #AB47BC;">{stats.get('mtf_confluence_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+@st.dialog("📈 Quick Deep Dive & Guardrails", width="large")
+def _render_quick_inspect_dialog(sym: str, df_source: pd.DataFrame, s0_cfg: Dict[str, Any]):
+    """Tap-to-Inspect Quick Deep Dive modal without switching across tabs."""
+    row_s = None
+    if df_source is not None and not df_source.empty and "Symbol" in df_source.columns and sym in df_source["Symbol"].values:
+        row_s = df_source[df_source["Symbol"] == sym].iloc[0]
+        dual_30w_sma_gatekeeper_engine.render_stage0_deep_dive_warnings(row_s)
+        _stk_atr_m = row_s.get("Stock_30W_ATR_Mult", np.nan)
+        _sec_atr_m = row_s.get("Sector_30W_ATR_Mult", np.nan)
+        _p_sec_lbl = str(row_s.get("Parent_Sector", "Sector") or "Sector").replace("NIFTY_", "").replace("_", " ").title()
+        if pd.notna(_stk_atr_m) or pd.notna(_sec_atr_m):
+            _fig_dlg_rb = dual_30w_sma_gatekeeper_engine.build_rubber_band_gauge_figure(
+                stock_atr_mult=_stk_atr_m,
+                sector_atr_mult=_sec_atr_m,
+                stock_label=sym,
+                sector_label=_p_sec_lbl,
+                stock_dist_pct=row_s.get("Stock_30W_Dist%"),
+                sector_dist_pct=row_s.get("Sector_30W_Dist%"),
+                compact=True,
+            )
+            st.plotly_chart(_fig_dlg_rb, key=f"dlg_rb_gauge_{sym}", width="stretch", config={"displayModeBar": False, "scrollZoom": False})
 
-with m5:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">RVOL ≥ 1.5x (Volume)</div>
-        <div class="metric-val" style="color: #FF9800;">{stats.get('rvol_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+    df_d = parquet_store_engine.load_ticker_history_lazy(sym, parquet_path=parquet_store_engine.DAILY_MULTI_PARQUET, engine="polars")
+    if df_d is None or df_d.empty:
+        df_d = st.session_state.get("daily_cache_v2", {}).get(sym)
+    if df_d is not None and not df_d.empty:
+        c_slice = df_d.tail(180).copy()
+        fig_d = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.76, 0.24])
+        fig_d.add_trace(go.Candlestick(
+            x=c_slice.index, open=c_slice["Open"], high=c_slice["High"], low=c_slice["Low"], close=c_slice["Close"],
+            name=sym, increasing_line_color="#00E676", decreasing_line_color="#FF5252",
+        ), row=1, col=1)
+        dual_30w_sma_gatekeeper_engine.add_slope_colored_30w_sma_ribbon(
+            fig_d, df_daily_full=df_d, plot_index=c_slice.index,
+            slope_lookback_weeks=4, slope_threshold_pct=float(s0_cfg.get("slope_threshold_pct", 0.25)),
+            chop_band_pct=1.5, row=1, col=1,
+        )
+        fig_d.add_trace(go.Bar(x=c_slice.index, y=c_slice["Volume"], name="Volume", marker_color="#455A64"), row=2, col=1)
+        fig_d.update_layout(
+            title=f"{sym} • Daily 180-Bar + 30W Ribbon",
+            template="plotly_dark",
+            height=430,
+            margin=dict(l=8, r=8, t=34, b=12),
+            xaxis_rangeslider_visible=False,
+            dragmode=False,
+            legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="center", x=0.5, font=dict(size=9)),
+        )
+        st.plotly_chart(fig_d, key=f"dlg_chart_{sym}", width="stretch", config={"displayModeBar": False, "scrollZoom": False})
+    else:
+        st.info("Daily OHLCV unavailable in local cache; open Tab 4 (Interactive Chart) to download on-demand.")
 
-with m6:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Monday Money Zone</div>
-        <div class="metric-val" style="color: #00E5FF;">{stats.get('forward_mz_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+    _dc1, _dc2 = st.columns(2)
+    with _dc1:
+        if st.button(f"💤 Snooze {sym} Today", key=f"dlg_snooze_{sym}", width="stretch"):
+            _s_set = set(st.session_state.get("snoozed_today", set()))
+            _s_meta = dict(st.session_state.get("snoozed_today_meta", {}))
+            _s_set.add(sym)
+            _s_meta[sym] = {
+                "date": datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d"),
+                "darvas_state": str(row_s.get("Darvas_State_D", "FORMING")) if row_s is not None else "FORMING",
+                "master_state": str(row_s.get("Master_Structural_State", "")) if row_s is not None else "",
+                "score": float(row_s.get("Master_Confluence_Score", 0.0) or 0.0) if row_s is not None else 0.0,
+            }
+            st.session_state["snoozed_today"] = _s_set
+            st.session_state["snoozed_today_meta"] = _s_meta
+            st.rerun()
+    with _dc2:
+        if st.button("🎯 Set Active for Tab 4 Chart", key=f"dlg_focus_{sym}", width="stretch"):
+            st.session_state["selected_ticker"] = sym
+            st.toast(f"Selected {sym} for Tab 4 Interactive Chart.")
 
-# ----------------- Fibonacci & Confluence KPI Row -----------------
-f1, f2, f3, f4, f5, f6 = st.columns(6)
-with f1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">MTF Fib Clusters</div>
-        <div class="metric-val" style="color: #FFD54F;">{stats.get('fib_clusters_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with f2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">VP + Golden Pocket</div>
-        <div class="metric-val" style="color: #FFB300;">{stats.get('vol_fib_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with f3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">15m Wick Rejection</div>
-        <div class="metric-val" style="color: #26A69A;">{stats.get('fib_rejection_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with f4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Golden Pivots</div>
-        <div class="metric-val" style="color: #66BB6A;">{stats.get('golden_pivot_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with f5:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Camarilla Traps</div>
-        <div class="metric-val" style="color: #FF7043;">{stats.get('camarilla_trap_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with f6:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Weekly CPR & Fib Exp</div>
-        <div class="metric-val" style="color: #AB47BC;">{stats.get('weekly_cpr_fib_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-# ----------------- Swing Optimization KPI Row -----------------
-sw_col1, sw_col2, sw_col3, sw_col4 = st.columns(4)
-with sw_col1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">⭐ High-Conviction Swings</div>
-        <div class="metric-val" style="color: #FFD54F;">{stats.get('swing_high_conviction_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with sw_col2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">⚡ Coiled Springs (NR7/BB)</div>
-        <div class="metric-val" style="color: #00E5FF;">{stats.get('coiled_spring_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with sw_col3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">🚀 RS Outperforming</div>
-        <div class="metric-val" style="color: #00E676;">{stats.get('rs_outperforming_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with sw_col4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">📈 2D Long Buildup (OI ≥ 5%)</div>
-        <div class="metric-val" style="color: #AB47BC;">{stats.get('long_buildup_2d_count', 0)}</div>
-    </div>
-    """, unsafe_allow_html=True)
 
 # ----------------- Gatekeeper Funnel Micro-Bar & Top 5 Leaderboard (Parallel Fragment) -----------------
 @st.fragment(parallel=True)
@@ -1497,7 +1616,7 @@ def render_funnel_and_leaderboard_fragment(df_full: pd.DataFrame, meta_info: Dic
             st.info("All Stage 0 aligned stocks currently qualify with Score ≥ 65.")
 
     st.markdown("#### 🏆 Master Confluence Top 5 Setups Leaderboard (Score ≥ 65)")
-    st.caption("Click any row to focus Deep Dive Chart & Guardrails. Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10).")
+    view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
     if not top5_master_df.empty:
         lb_cols = [
             "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
@@ -1508,24 +1627,138 @@ def render_funnel_and_leaderboard_fragment(df_full: pd.DataFrame, meta_info: Dic
             "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
         ]
         avail_lb_cols = [c for c in lb_cols if c in top5_master_df.columns]
-        lb_event = st.dataframe(
-            top5_master_df[avail_lb_cols],
-            key="confluence_leaderboard_grid",
-            on_select="rerun",
-            selection_mode="single-row",
-            width="stretch",
-            height=225,
-            hide_index=True,
-        )
-        if getattr(lb_event, "selection", None) and lb_event.selection.rows:
-            sel_idx = lb_event.selection.rows[0]
-            if 0 <= sel_idx < len(top5_master_df):
-                st.session_state["selected_ticker"] = str(top5_master_df.iloc[sel_idx]["Symbol"])
+        if view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(top5_master_df, max_cards=5, selected_sym=st.session_state.get("selected_ticker"))
+            _btn_cols = st.columns(min(5, len(top5_master_df)), gap="small")
+            for idx_b, (_, r_b) in enumerate(top5_master_df.iterrows()):
+                sym_b = str(r_b["Symbol"])
+                with _btn_cols[idx_b]:
+                    if st.button(f"📈 {sym_b}", key=f"lb_card_insp_{sym_b}", width="stretch"):
+                        st.session_state["selected_ticker"] = sym_b
+                        st.session_state["inspect_dialog_sym"] = sym_b
+                        st.rerun(scope="app")
+        else:
+            disp_lb_cols = (
+                ui_theme.get_compact_table_columns("leaderboard", avail_lb_cols)
+                if view_mode == "📋 Compact (6 Cols)"
+                else avail_lb_cols
+            )
+            st.caption("Tap any row and click Quick Inspect (or switch to Tab 4). Matrix: Structure (30) + Location (25) + Volatility (20) + Macro Flow (15) + Derivatives (10).")
+            lb_event = st.dataframe(
+                top5_master_df[disp_lb_cols],
+                key="confluence_leaderboard_grid",
+                on_select="rerun",
+                selection_mode="single-row",
+                width="stretch",
+                height=225,
+                hide_index=True,
+            )
+            if getattr(lb_event, "selection", None) and lb_event.selection.rows:
+                sel_idx = lb_event.selection.rows[0]
+                if 0 <= sel_idx < len(top5_master_df):
+                    st.session_state["selected_ticker"] = str(top5_master_df.iloc[sel_idx]["Symbol"])
+            _insp_sym = st.session_state.get("selected_ticker")
+            if not _insp_sym or _insp_sym not in top5_master_df["Symbol"].values:
+                _insp_sym = str(top5_master_df.iloc[0]["Symbol"])
+            if st.button(f"📈 Quick Inspect: {_insp_sym}", key="btn_lb_quick_inspect"):
+                st.session_state["selected_ticker"] = _insp_sym
+                st.session_state["inspect_dialog_sym"] = _insp_sym
+                st.rerun(scope="app")
     else:
-        st.info("ℹ️ No F&O symbols currently reach Master Confluence Score ≥ 65 (or all matching symbols are snoozed for today).")
+        ui_theme.render_empty_state_card(
+            title="No Top-5 Setups Reaching Confluence ≥ 65",
+            message="All aligned setups are below Score 65 or snoozed for today. Adjust Stage 0 / Snooze above to inspect candidates.",
+            icon="🏆",
+        )
 
+
+if st.session_state.get("sv2_watchlist_first", False) and not all_df.empty:
+    try:
+        _tg_wl_syms = telegram_bot_watchlist.get_watchlist_for_chat() or []
+    except Exception:
+        _tg_wl_syms = []
+    try:
+        _em_wl_syms = spot_fut_email_alerts.load_email_alert_config().get("watchlist_symbols", []) or []
+    except Exception:
+        _em_wl_syms = []
+    _default_wl = list(dict.fromkeys([*(_tg_wl_syms), *(_em_wl_syms)]))
+    if not _default_wl:
+        _default_wl = list(TOP_30_LIQUID[:5])
+
+    _wl_options = sorted(set(get_fo_universe()) | set(all_df["Symbol"].astype(str).tolist()) | set(_default_wl))
+    if "sv2_focus_watchlist_syms" not in st.session_state:
+        st.session_state["sv2_focus_watchlist_syms"] = [s for s in _default_wl if s in _wl_options]
+
+    _active_wl = [s for s in st.session_state.get("sv2_focus_watchlist_syms", []) if s in _wl_options]
+    st.markdown(
+        f'<div class="watchlist-focus-bar">'
+        f'<strong style="color:#FDE047;">⭐ Watchlist-First Focus Mode</strong> '
+        f'<span style="color:#CBD5E1; font-size:0.84rem;">({len(_active_wl)} symbol(s) pinned from Telegram/Email & Quick Focus)</span>'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    _wfc1, _wfc2, _wfc3 = st.columns([1.4, 1.4, 1.2], gap="small")
+    with _wfc1:
+        with st.popover(f"✏️ Edit Focus Watchlist ({len(_active_wl)})", width="stretch"):
+            st.multiselect(
+                "Pinned Watchlist Symbols",
+                options=_wl_options,
+                key="sv2_focus_watchlist_syms",
+                help="Syncs locally for instant triage across tables & Signal Cards.",
+            )
+    with _wfc2:
+        st.checkbox(
+            "🎯 Filter All Tabs to Watchlist Only",
+            key="sv2_wl_strict_filter",
+            help="When enabled, narrows Leaderboard and downstream strategy tabs to your watchlist symbols.",
+        )
+    with _wfc3:
+        _wl_inspect_cand = [s for s in _active_wl if s in all_df["Symbol"].values]
+        if _wl_inspect_cand and st.button(f"📈 Inspect: {_wl_inspect_cand[0]}", key="btn_wl_quick_inspect", width="stretch"):
+            st.session_state["selected_ticker"] = _wl_inspect_cand[0]
+            st.session_state["inspect_dialog_sym"] = _wl_inspect_cand[0]
+            st.rerun()
+
+    _wl_df = all_df[all_df["Symbol"].isin(_active_wl)].copy()
+    if not _wl_df.empty:
+        if "Master_Confluence_Score" in _wl_df.columns:
+            _wl_df = _wl_df.sort_values(by="Master_Confluence_Score", ascending=False)
+        _wl_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+        if _wl_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(_wl_df, max_cards=15, selected_sym=st.session_state.get("selected_ticker"))
+        else:
+            _wl_cols = [
+                "Symbol", "LTP", "Chg%", "Aligned_Regime", "Master_Confluence_Score",
+                "MTF_Signal", "Plan_Entry", "Plan_SL", "Plan_T1", "Sizing_Status",
+            ]
+            _avail_wl_cols = [c for c in _wl_cols if c in _wl_df.columns]
+            _disp_wl_cols = (
+                ui_theme.get_compact_table_columns("leaderboard", _avail_wl_cols)
+                if _wl_view_mode == "📋 Compact (6 Cols)"
+                else _avail_wl_cols
+            )
+            st.dataframe(
+                _wl_df[_disp_wl_cols],
+                key="sv2_watchlist_focus_grid",
+                width="stretch",
+                height=min(280, max(140, 48 + len(_wl_df) * 35)),
+                hide_index=True,
+            )
+    else:
+        ui_theme.render_empty_state_card(
+            title="No Pinned Watchlist Symbols in Active Scan",
+            message="Switch Universe to Full F&O (180+) or relax Stage 0 Gate to view all pinned watchlist stocks.",
+            icon="⭐",
+        )
+
+    if st.session_state.get("sv2_wl_strict_filter", False) and _active_wl:
+        all_df = _wl_df.copy()
 
 render_funnel_and_leaderboard_fragment(all_df, base_meta, len(raw_df), len(selected_symbols))
+
+if st.session_state.get("inspect_dialog_sym"):
+    _dlg_sym = st.session_state.pop("inspect_dialog_sym")
+    _render_quick_inspect_dialog(_dlg_sym, all_df, stage0_cfg)
 
 # ----------------- Main View Tabs (Lazy `.open` Execution via `on_change="rerun"`) -----------------
 tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
@@ -1571,12 +1804,22 @@ with tab1:
         "VWAP": "₹{:.2f}",
         "Dist_VWAP%": "{:+.2f}%"
     }
-    st.dataframe(
-        view_df.style.format({k: v for k, v in mtf_fmt.items() if k in view_df.columns}, na_rep="N/A"),
-        key="core_mtf_grid",
-        width="stretch",
-        height=480
-    )
+    mtf_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+    if mtf_view_mode == "📱 Signal Cards":
+        ui_theme.render_signal_cards_grid(all_df if not all_df.empty else view_df, max_cards=30, selected_sym=st.session_state.get("selected_ticker"))
+    else:
+        disp_mtf_cols = (
+            ui_theme.get_compact_table_columns("core_mtf", avail_mtf_cols)
+            if mtf_view_mode == "📋 Compact (6 Cols)"
+            else avail_mtf_cols
+        )
+        disp_mtf_df = view_df[disp_mtf_cols].copy()
+        st.dataframe(
+            disp_mtf_df.style.format({k: v for k, v in mtf_fmt.items() if k in disp_mtf_df.columns}, na_rep="N/A"),
+            key="core_mtf_grid",
+            width="stretch",
+            height=480
+        )
 
     csv_data = view_df.to_csv(index=False).encode("utf-8")
     st.download_button("📥 Export MTF Data (CSV)", csv_data, "mtf_screener_v2.csv", "text/csv")
@@ -2181,20 +2424,29 @@ with tab3:
     st.markdown("#### 2. Weekly Pivot, Money Zone Matrix & 3-Week Follow-Through Backtest")
     st.caption("Module: `Weekly_Pivot_Money_Zone` + `Monday_1H_FollowThrough_Backtest` | Forward-looking Friday-for-Monday CPR/Camarilla/Value Area watchlist & 2-year 3-week follow-through leaderboard. Live Monday R1/S1 Strict Open scanning is in **Tab 3: 📅 Monday R1 & S1 (Strict Open)**.")
 
-    mz_sub1, mz_sub4 = st.tabs([
+    _mz_seg_opts = [
         "🔮 Part I: Weekly Pivot & Money Zone Matrix (Forward Watchlist)",
-        "📊 Part II: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard"
-    ], key="mz_subtabs_v2", on_change="rerun")
+        "📊 Part II: Monday 1H Red & 3-Week Follow-Through Backtest Leaderboard",
+    ]
+    _mz_view = st.segmented_control(
+        "Money Zone View",
+        options=_mz_seg_opts,
+        default=_mz_seg_opts[0],
+        required=True,
+        key="mz_sub_seg",
+        label_visibility="collapsed",
+    ) or _mz_seg_opts[0]
 
-    with mz_sub1:
+    if _mz_view == _mz_seg_opts[0]:
         st.markdown("##### 🔮 Friday-for-Monday Forward Watchlist (Weekly CPR & Money Zone Matrix)")
         st.info("💡 **Execution Matrix:** Forward-looking calculations (run on Friday afternoons / weekends) to generate the high-conviction watchlist for the upcoming week.")
 
         mz_cols = [
-            "Symbol", "LTP", "Next_W_Pivot", "Next_W_High_CPR", "Next_W_Low_CPR", "Next_W_CPR_Width%",
+            "Symbol", "LTP", "Aligned_Regime", "Next_W_Pivot", "Next_W_High_CPR", "Next_W_Low_CPR", "Next_W_CPR_Width%",
             "Next_W_Cam_H4", "Next_W_VAH", "Next_W_VAL", "Watchlist_Setups"
         ]
-        view_mz = all_df[mz_cols].copy() if not all_df.empty else pd.DataFrame(columns=mz_cols)
+        avail_mz_cols = [c for c in mz_cols if c in all_df.columns] if not all_df.empty else mz_cols
+        view_mz = all_df[avail_mz_cols].copy() if not all_df.empty else pd.DataFrame(columns=avail_mz_cols)
         mz_fmt = {
             "LTP": "₹{:.2f}",
             "Next_W_Pivot": "₹{:.2f}",
@@ -2205,15 +2457,23 @@ with tab3:
             "Next_W_VAH": "₹{:.2f}",
             "Next_W_VAL": "₹{:.2f}"
         }
-        view_mz = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-            view_mz, source_df=all_df, currency="₹", fmt_dict=mz_fmt,
-        )
-
-        st.dataframe(
-            view_mz.style.format(mz_fmt, na_rep="N/A"),
-            width="stretch",
-            height=450
-        )
+        mz_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+        if mz_view_mode == "📱 Signal Cards" and not all_df.empty:
+            ui_theme.render_signal_cards_grid(all_df, max_cards=25, selected_sym=st.session_state.get("selected_ticker"))
+        else:
+            disp_mz_cols = (
+                ui_theme.get_compact_table_columns("money_zone", avail_mz_cols)
+                if mz_view_mode == "📋 Compact (6 Cols)"
+                else avail_mz_cols
+            )
+            view_mz_disp = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                view_mz[disp_mz_cols], source_df=all_df, currency="₹", fmt_dict=mz_fmt,
+            )
+            st.dataframe(
+                view_mz_disp.style.format({k: v for k, v in mz_fmt.items() if k in view_mz_disp.columns}, na_rep="N/A"),
+                width="stretch",
+                height=450
+            )
 
         # Strategy breakdown cards
         st.markdown("---")
@@ -2244,8 +2504,8 @@ with tab3:
             - **Execution:** LTP crosses H4 + 0.15% buffer
             """)
 
-    with mz_sub4:
-        if getattr(mz_sub4, "open", True):
+    else:
+        if True:
             st.markdown("##### 📊 Monday 1st-Hour Red Candle & 3-Week Short Follow-Through Backtest Leaderboard")
             st.caption("Module: `Monday_1H_Red_FollowThrough_Backtest` | Evaluates 2-year historical performance (~100 Mondays) of Monday 10:15 AM short entries across Week 1 (same week), Week 2, and Week 3. Decouples intraday signal detection from forward tracking.")
 
@@ -2313,35 +2573,16 @@ with tab3:
                 best_ticker = leaderboard_df.iloc[0]["Ticker"]
                 best_wr = leaderboard_df.iloc[0]["W1_Win_Rate_%"]
 
-                bk1, bk2, bk3, bk4 = st.columns(4)
-                with bk1:
-                    st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-lbl">Tested F&O Tickers</div>
-                        <div class="metric-val" style="color: #00E5FF;">{tot_tested} Stocks</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with bk2:
-                    st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-lbl">Average W1 Short Win Rate</div>
-                        <div class="metric-val" style="color: {'#00E676' if avg_w1_wr >= 50 else '#FF5252'};">{avg_w1_wr}%</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with bk3:
-                    st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-lbl">Avg W1 Close Drop (Profit)</div>
-                        <div class="metric-val" style="color: #FFD54F;">+{avg_w1_ret}% (MFE: +{avg_w1_drop}%)</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with bk4:
-                    st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-lbl">Top Consistent Winner</div>
-                        <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{best_ticker} ({best_wr}%)</div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                ui_theme.render_bento_kpi_grid(
+                    [
+                        {"label": "Tested F&O Tickers", "value": f"{tot_tested} Stocks", "color": "#00E5FF"},
+                        {"label": "Average W1 Short Win Rate", "value": f"{avg_w1_wr}%", "color": "#00E676" if avg_w1_wr >= 50 else "#FF5252"},
+                        {"label": "Avg W1 Close Drop (Profit)", "value": f"+{avg_w1_ret}% (MFE: +{avg_w1_drop}%)", "color": "#FFD54F"},
+                        {"label": "Top Consistent Winner", "value": f"{best_ticker} ({best_wr}%)", "color": "#AB47BC", "val_style": "font-size: 1.15rem;"},
+                    ],
+                    desktop_cols=4,
+                    mobile_cols=2,
+                )
 
                 # Search filter
                 search_bt = st.text_input("🔍 Search Stock in Backtest Leaderboard:", "", key="search_bt_v2").strip().upper()
@@ -2480,14 +2721,22 @@ with tab_mon_r1_s1:
 
     strict_date_arg = ist_today_date.isoformat() if strict_today_only else ""
 
-    mon_sub_daily, mon_sub_comb, mon_sub_r1, mon_sub_s1 = st.tabs([
+    _mon_seg_opts = [
         "⚡ Daily Open > Daily R1 / < Daily S1 (Monday)",
         "🧭 Weekly R1 & S1 Combined View",
         "🔴 Monday Weekly R1 Open Rejection (Short)",
         "🟢 Monday Weekly S1 Open Bounce (Long)"
-    ])
+    ]
+    _mon_view = st.segmented_control(
+        "Monday Scanner View",
+        options=_mon_seg_opts,
+        default=_mon_seg_opts[0],
+        required=True,
+        key="mon_r1_s1_seg",
+        label_visibility="collapsed",
+    ) or _mon_seg_opts[0]
 
-    with mon_sub_daily:
+    if _mon_view == _mon_seg_opts[0]:
         st.markdown("##### ⚡ New-Week Monday: Strict Daily Open > Daily R1 & Daily Open < Daily S1")
         st.caption(
             "Computes prior day (Friday) Daily Pivots ($PP_d = (PDH+PDL+PDC)/3$, $R1_d = 2PP_d - PDL$, $S1_d = 2PP_d - PDH$) "
@@ -2548,15 +2797,35 @@ with tab_mon_r1_s1:
                 "Prev_Close": "₹{:.2f}",
                 "Day_Close": "₹{:.2f}",
             }
-            view_d_mon_tbl = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                view_daily_mon[disp_cols], source_df=all_df, currency="₹", fmt_dict=d_mon_fmt,
-            )
-            st.dataframe(
-                view_d_mon_tbl.style.format(d_mon_fmt, na_rep="N/A"),
-                width="stretch",
-                height=min(520, max(240, 55 + len(view_daily_mon) * 36)),
-                hide_index=True,
-            )
+            dmon_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+            if dmon_view_mode == "📱 Signal Cards":
+                _dm_cards = view_daily_mon.copy()
+                if "LTP" not in _dm_cards.columns and "Day_Close" in _dm_cards.columns:
+                    _dm_cards["LTP"] = _dm_cards["Day_Close"]
+                if "Plan_Entry" not in _dm_cards.columns and "Daily_PP" in _dm_cards.columns:
+                    _dm_cards["Plan_Entry"] = _dm_cards["Daily_PP"]
+                if "Plan_SL" not in _dm_cards.columns and "Daily_S1" in _dm_cards.columns:
+                    _dm_cards["Plan_SL"] = _dm_cards["Daily_S1"]
+                if "Plan_T1" not in _dm_cards.columns and "Daily_R1" in _dm_cards.columns:
+                    _dm_cards["Plan_T1"] = _dm_cards["Daily_R1"]
+                if "MTF_Signal" not in _dm_cards.columns and "Signal" in _dm_cards.columns:
+                    _dm_cards["MTF_Signal"] = _dm_cards["Signal"]
+                ui_theme.render_signal_cards_grid(_dm_cards, max_cards=25, selected_sym=st.session_state.get("selected_ticker"))
+            else:
+                _dm_cols = (
+                    ui_theme.get_compact_table_columns("mon_r1_s1", disp_cols)
+                    if dmon_view_mode == "📋 Compact (6 Cols)"
+                    else disp_cols
+                )
+                view_d_mon_tbl = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    view_daily_mon[_dm_cols], source_df=all_df, currency="₹", fmt_dict=d_mon_fmt,
+                )
+                st.dataframe(
+                    view_d_mon_tbl.style.format({k: v for k, v in d_mon_fmt.items() if k in view_d_mon_tbl.columns}, na_rep="N/A"),
+                    width="stretch",
+                    height=min(520, max(240, 55 + len(view_daily_mon) * 36)),
+                    hide_index=True,
+                )
             csv_d_mon = view_daily_mon[disp_cols].to_csv(index=False).encode("utf-8")
             st.download_button(
                 "📥 Export Monday Daily Open > R1 / < S1 CSV",
@@ -2568,7 +2837,7 @@ with tab_mon_r1_s1:
         else:
             st.info("ℹ️ No F&O stocks currently match the Monday Daily Open > Daily R1 or < Daily S1 condition.")
 
-    with mon_sub_r1:
+    elif _mon_view == _mon_seg_opts[2]:
         st.markdown("##### 🔴 Monday Weekly R1 1st-Hour (09:15–10:15 AM IST) Open & Rejection Scanner")
         col_mr1, col_mr2, col_mr3 = st.columns([1, 1, 1])
         with col_mr1:
@@ -2616,37 +2885,18 @@ with tab_mon_r1_s1:
                     mr1_df, "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)"
                 )
 
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">R1 Open Rejections</div>
-                <div class="metric-val" style="color: #FF5252;">{len(mr1_df)}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k2:
-            multi_conf_count = int((mr1_df["Confluence_Count"] >= 2).sum()) if not mr1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Multi-Confluence (≥ 2)</div>
-                <div class="metric-val" style="color: #FFD54F;">{multi_conf_count}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k3:
-            mon_date_lbl_r1 = mr1_df["Monday_Date"].iloc[0] if not mr1_df.empty else ("Today" if strict_today_only else "Latest Mon")
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Evaluated Monday Date</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #00E5FF; padding-top: 8px;">{mon_date_lbl_r1}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with k4:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Strict Open >= R1</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{"ON" if gap_filter else "OFF"}</div>
-            </div>
-            """, unsafe_allow_html=True)
+        multi_conf_count = int((mr1_df["Confluence_Count"] >= 2).sum()) if not mr1_df.empty else 0
+        mon_date_lbl_r1 = mr1_df["Monday_Date"].iloc[0] if not mr1_df.empty else ("Today" if strict_today_only else "Latest Mon")
+        ui_theme.render_bento_kpi_grid(
+            [
+                {"label": "R1 Open Rejections", "value": len(mr1_df), "color": "#FF5252"},
+                {"label": "Multi-Confluence (≥ 2)", "value": multi_conf_count, "color": "#FFD54F"},
+                {"label": "Evaluated Monday Date", "value": mon_date_lbl_r1, "color": "#00E5FF", "val_style": "font-size: 1.15rem;"},
+                {"label": "Strict Open >= R1", "value": "ON" if gap_filter else "OFF", "color": "#AB47BC", "val_style": "font-size: 1.15rem;"},
+            ],
+            desktop_cols=4,
+            mobile_cols=2,
+        )
 
         if not mr1_df.empty:
             search_mr1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday R1:", "", key="search_mr1_tab3").strip().upper()
@@ -2724,7 +2974,7 @@ with tab_mon_r1_s1:
             4. **Bearish Rejection Structure:** Red candle ($C < O$) OR upper rejection wick $\ge$ real body.
             """)
 
-    with mon_sub_s1:
+    elif _mon_view == _mon_seg_opts[3]:
         st.markdown("##### 🟢 Monday Weekly S1 1st-Hour (09:15–10:15 AM IST) Open & Support Bounce Scanner")
         col_ms1, col_ms2, col_ms3 = st.columns([1, 1, 1])
         with col_ms1:
@@ -2763,37 +3013,18 @@ with tab_mon_r1_s1:
             strict_date_arg,
         )
 
-        sk1, sk2, sk3, sk4 = st.columns(4)
-        with sk1:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">S1 Open Bounces</div>
-                <div class="metric-val" style="color: #00E676;">{len(ms1_df)}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk2:
-            multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Multi-Support Confluence (≥ 2)</div>
-                <div class="metric-val" style="color: #FFD54F;">{multi_conf_s1}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk3:
-            mon_date_lbl_s1 = ms1_df["Monday_Date"].iloc[0] if not ms1_df.empty else ("Today" if strict_today_only else "Latest Mon")
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Evaluated Monday Date</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #00E5FF; padding-top: 8px;">{mon_date_lbl_s1}</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with sk4:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">Strict Open <= S1</div>
-                <div class="metric-val" style="font-size: 1.15rem; color: #AB47BC; padding-top: 8px;">{"ON" if gap_filter_s1 else "OFF"}</div>
-            </div>
-            """, unsafe_allow_html=True)
+        multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
+        mon_date_lbl_s1 = ms1_df["Monday_Date"].iloc[0] if not ms1_df.empty else ("Today" if strict_today_only else "Latest Mon")
+        ui_theme.render_bento_kpi_grid(
+            [
+                {"label": "S1 Open Bounces", "value": len(ms1_df), "color": "#00E676"},
+                {"label": "Multi-Support Confluence (≥ 2)", "value": multi_conf_s1, "color": "#FFD54F"},
+                {"label": "Evaluated Monday Date", "value": mon_date_lbl_s1, "color": "#00E5FF", "val_style": "font-size: 1.15rem;"},
+                {"label": "Strict Open <= S1", "value": "ON" if gap_filter_s1 else "OFF", "color": "#AB47BC", "val_style": "font-size: 1.15rem;"},
+            ],
+            desktop_cols=4,
+            mobile_cols=2,
+        )
 
         if not ms1_df.empty:
             search_ms1 = st.text_input("🔍 Search Symbol or Confluence Level in Monday S1 Bounces:", "", key="search_ms1_v2").strip().upper()
@@ -2867,7 +3098,13 @@ with tab_mon_r1_s1:
             4. **Bullish Reversal Structure:** Green candle ($C > O$) OR lower rejection wick $\ge$ real body.
             """)
 
-    with mon_sub_comb:
+    elif _mon_view == _mon_seg_opts[1]:
+        mr1_df = get_monday_r1_rejections_cached(
+            tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+        )
+        ms1_df = get_monday_s1_bounces_cached(
+            tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+        )
         st.markdown("##### ⚡ Unified Strict Monday Open Matrix (R1 & S1 Qualifying Stocks)")
         show_open_only_unconfirmed = st.checkbox(
             "Include All Monday Opens Near/Beyond R1 or S1 (Before 1H Rejection/Bounce Confirmation)",
@@ -2994,15 +3231,23 @@ with tab_fib:
     st.markdown("#### 📐 Advanced Fibonacci Retracement & High Beta F&O Confluence Engine")
     st.caption("Module: `Fibonacci_Screener_V2` | Implements Multi-Timeframe (MTF) clustering, Blue Sky extensions, Volume Profile confluence, and institutional price action.")
 
-    f_sub1, f_sub2, f_sub_hs, f_sub_ema, f_sub3 = st.tabs([
+    _fib_seg_opts = [
         "Part I: Advanced Fibonacci (Points 1-4)",
         "Part II: High Beta F&O Confluences (Points 5-10)",
         "Part III: 🏛️ 1H Classical Patterns: Head & Shoulders & Inverse H&S",
         "Part IV: ⚡ 100-Day EMA Rejection & Fib Confluence",
         "Full Fibonacci Screener Monitor & CSV Export"
-    ])
+    ]
+    _fib_view = st.segmented_control(
+        "Fibonacci View",
+        options=_fib_seg_opts,
+        default=_fib_seg_opts[0],
+        required=True,
+        key="fib_sub_seg",
+        label_visibility="collapsed",
+    ) or _fib_seg_opts[0]
 
-    with f_sub1:
+    if _fib_view == _fib_seg_opts[0]:
         st.markdown("##### Part I: Golden Pocket (0.618), MTF Clusters, Extensions, VP Confluence & Wick Rejections")
         p1_cols = [
             "Symbol", "LTP", "Chg%", "Swing_Type_1H", "Fib_0618_1H",
@@ -3054,7 +3299,7 @@ with tab_fib:
             height=h_p1
         )
 
-    with f_sub2:
+    elif _fib_view == _fib_seg_opts[1]:
         st.markdown("##### Part II: Golden Pivots, Camarilla Traps, Prem/Disc Oscillator & Macro Swings")
         p2_cols = [
             "Symbol", "LTP", "Chg%", "Fib_0618_1H",
@@ -3094,7 +3339,7 @@ with tab_fib:
             height=h_p2
         )
 
-    with f_sub_hs:
+    elif _fib_view == _fib_seg_opts[2]:
         st.markdown("##### Part III: 🏛️ 1-Hour Classical Price Action Patterns (Head & Shoulders & Inverse H&S)")
         st.caption("Automated quantitative detection of institutional reversal formations on 1-Hour OHLCV data. Evaluates Head prominence, shoulder symmetry, dynamic sloped necklines, volume-confirmed breakdowns/breakouts, and measured-move price targets.")
 
@@ -3237,7 +3482,7 @@ with tab_fib:
             - **Invalidation & Stop Loss:** Anchored strictly to the Right Shoulder low.
             """)
 
-    with f_sub_ema:
+    elif _fib_view == _fib_seg_opts[3]:
         st.markdown("##### Part IV: ⚡ 100-Day EMA Rejection & Fibonacci Confluence Scanner")
         st.caption("Algorithmic signal detection of standalone 100-day EMA trend pullbacks (EMA_ONLY) and high-conviction 100 EMA + Fibonacci retracement clusters (EMA_FIB_CONFLUENCE: 0.382 / 0.500 / 0.618). Timeframe: Daily (1D OHLCV).")
 
@@ -3388,7 +3633,7 @@ with tab_fib:
             - **Target 3:** $1.618$ Fibonacci extension.
             """)
 
-    with f_sub3:
+    elif _fib_view == _fib_seg_opts[4]:
         st.markdown("##### Full Universe Advanced Fibonacci Monitor")
         sym_search = st.text_input("🔍 Search Symbol in Fibonacci Screener", "").strip().upper()
         display_fib_df = all_df
@@ -3441,39 +3686,20 @@ with tab_swing:
     st.markdown("#### 🚀 High-Conviction Swing Trade Optimizations")
     st.caption("Module: `Swing_Optimization_Filters` | Multidimensional Confluence: Derivatives 2D OI Buildup (≥5%), 14-Day Relative Strength vs Nifty Total Market, and Volatility Compression (Coiled Spring: NR7 + BB Squeeze).")
 
-    # Swing KPI Row
-    sw1, sw2, sw3, sw4 = st.columns(4)
-    with sw1:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">⭐ High-Conviction Swings</div>
-            <div class="metric-val" style="color: #FFD54F;">{stats.get('swing_high_conviction_count', 0)}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with sw2:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">⚡ Coiled Springs (NR7/BB)</div>
-            <div class="metric-val" style="color: #00E5FF;">{stats.get('coiled_spring_count', 0)}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with sw3:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">🚀 RS Outperforming (Alpha > 0)</div>
-            <div class="metric-val" style="color: #00E676;">{stats.get('rs_outperforming_count', 0)}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with sw4:
-        st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-lbl">📈 2D Long Buildup (OI ≥ 5%)</div>
-            <div class="metric-val" style="color: #AB47BC;">{stats.get('long_buildup_2d_count', 0)}</div>
-        </div>
-        """, unsafe_allow_html=True)
+    # Swing KPI Row (Responsive Bento Grid)
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "⭐ High-Conviction Swings", "value": stats.get("swing_high_conviction_count", 0), "color": "#FFD54F"},
+            {"label": "⚡ Coiled Springs (NR7/BB)", "value": stats.get("coiled_spring_count", 0), "color": "#00E5FF"},
+            {"label": "🚀 RS Outperforming (Alpha > 0)", "value": stats.get("rs_outperforming_count", 0), "color": "#00E676"},
+            {"label": "📈 2D Long Buildup (OI ≥ 5%)", "value": stats.get("long_buildup_2d_count", 0), "color": "#AB47BC"},
+        ],
+        desktop_cols=4,
+        mobile_cols=2,
+    )
 
-    # Sub-views inside Swing Tab
-    sw_sub1, sw_sub_bbkc, sw_sub_darvas, sw_sub_stage3, sw_sub2, sw_sub_sec, sw_sub3 = st.tabs([
+    # Sub-views inside Swing Tab (Responsive Segmented Pills replacing deep nested tabs)
+    _sw_seg_opts = [
         "⭐ High-Conviction Swing Candidates",
         "💥 BB/KC Squeeze & Momentum",
         "📦 Darvas Box Breakouts",
@@ -3481,9 +3707,17 @@ with tab_swing:
         "⚡ Volatility Compression: Coiled Spring (NR7 + BB Squeeze)",
         "🏛️ Sector RS vs Nifty 750 (Mansfield & Rotation)",
         "📋 Full Universe Swing Optimization Monitor"
-    ], key="swing_subtabs_v2", on_change="rerun")
+    ]
+    _sw_view = st.segmented_control(
+        "Swing Module View",
+        options=_sw_seg_opts,
+        default=_sw_seg_opts[0],
+        required=True,
+        key="swing_sub_seg",
+        label_visibility="collapsed",
+    ) or _sw_seg_opts[0]
 
-    with sw_sub1:
+    if _sw_view == _sw_seg_opts[0]:
         st.markdown("##### ⭐ High-Conviction Swing Trade Candidates (Multi-Dimensional Alignment)")
         st.caption("Requires Coiled Spring compression directly at a Fibonacci or Money Zone structural level, validated by Relative Strength vs Nifty Total Market and Derivatives Open Interest buildup.")
         
@@ -3494,15 +3728,24 @@ with tab_swing:
                 "RS_Status", "OI_2D_Change%", "OI_Buildup_2D", "Coiled_Spring_Tag", "Swing_Confluence_Reasons"
             ]
             available_sc_cols = [c for c in sc_cols if c in high_conv_df.columns]
-            sc_view_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                high_conv_df[available_sc_cols], source_df=high_conv_df, currency="₹",
-            )
-            h_sc = min(460, max(260, 55 + len(sc_view_df) * 36))
-            st.dataframe(sc_view_df, width="stretch", height=h_sc)
+            sw_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+            if sw_view_mode == "📱 Signal Cards":
+                ui_theme.render_signal_cards_grid(high_conv_df, max_cards=25, selected_sym=st.session_state.get("selected_ticker"))
+            else:
+                disp_sc_cols = (
+                    ui_theme.get_compact_table_columns("swing", available_sc_cols)
+                    if sw_view_mode == "📋 Compact (6 Cols)"
+                    else available_sc_cols
+                )
+                sc_view_df = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    high_conv_df[disp_sc_cols], source_df=high_conv_df, currency="₹",
+                )
+                h_sc = min(460, max(260, 55 + len(sc_view_df) * 36))
+                st.dataframe(sc_view_df, width="stretch", height=h_sc)
         else:
             st.info("ℹ️ No stocks currently meet the strict High-Conviction Swing multi-dimensional criteria simultaneously. Check the 'Full Universe Swing Monitor' tab below to view all symbol rankings.")
 
-    with sw_sub_bbkc:
+    elif _sw_view == _sw_seg_opts[1]:
         st.markdown("##### 💥 Bollinger Band / Keltner Channel Squeeze & Momentum Oscillator (LazyBear + TTM)")
         st.caption(
             "Tracks BB (SMA 20 ± 2.0σ) compressed inside KC (EMA 20 ± 1.5×ATR20) with 20-period Donchian/SMA Linear Regression "
@@ -3612,7 +3855,7 @@ with tab_swing:
         else:
             st.warning("BB/KC Squeeze & Momentum columns are not yet populated. Click Refresh Data.")
 
-    with sw_sub_darvas:
+    elif _sw_view == _sw_seg_opts[2]:
         st.markdown("##### 📦 Darvas Box Breakout & Consolidation Scanner (Zero Look-Ahead)")
         st.caption(
             f"Sequential state machine (`SEEK_TOP` ➔ `SEEK_BOT` ➔ `LOCKED`, `confirm_bars={darvas_confirm_bars}`, "
@@ -3747,7 +3990,7 @@ with tab_swing:
         else:
             st.warning("Darvas Box columns are not yet populated. Click Refresh Data.")
 
-    with sw_sub_stage3:
+    elif _sw_view == _sw_seg_opts[3]:
         st.markdown("##### 📉 Stage 3 Distribution: 52-Week High ➔ 50 EMA Breakdown Short & Comparative Backtest")
         st.caption(
             "Filters recent 52W Highs (15–45d) with ≥15/20 prior closes above 50 EMA, bottom-30% breakdown close, "
@@ -3940,7 +4183,7 @@ with tab_swing:
                     else:
                         st.info("No historical trades triggered across the tested universe with current filter thresholds.")
 
-    with sw_sub2:
+    elif _sw_view == _sw_seg_opts[4]:
         st.markdown("##### ⚡ The 'Coiled Spring' Monitor: NR7 Range Contraction & 120-Day BB Squeeze")
         st.caption("Isolates symbols with extreme volatility compression ready for expansion before breakout.")
         coiled_df = all_df[all_df["Is_Coiled_Spring"] == True].copy() if not all_df.empty else pd.DataFrame()
@@ -3958,7 +4201,7 @@ with tab_swing:
         else:
             st.info("ℹ️ No symbols currently in NR7 or BB Squeeze compression state.")
 
-    with sw_sub_sec:
+    elif _sw_view == _sw_seg_opts[5]:
         @st.fragment(parallel=True)
         def _render_sector_rotation_map_fragment():
             st.markdown("##### 🔄 4-Quadrant Sector Rotation Engine & Internal Breadth Gatekeeper")
@@ -4101,7 +4344,7 @@ with tab_swing:
         else:
             st.info("Loading Sector Relative Strength ranking...")
 
-    with sw_sub3:
+    elif _sw_view == _sw_seg_opts[6]:
         st.markdown("##### 📋 Full Universe Swing Optimization Monitor & CSV Export")
         sw_monitor_cols = [
             "Symbol", "LTP", "Chg%", "RS_Alpha%", "Ret_Stock_14D%", "Ret_Index_14D%", "RS_Status",
@@ -4167,12 +4410,20 @@ with tab_risk:
         f"and persistent One-Click Trade Journal (`trade_journal.db` / Google Sheets)."
     )
 
-    risk_sub1, risk_sub2 = st.tabs([
+    _risk_seg_opts = [
         "⚖️ Execution-Ready Risk Plan & Track Setup",
-        "📓 Live Trade Journal & Realized Expectancy"
-    ])
+        "📓 Live Trade Journal & Realized Expectancy",
+    ]
+    _risk_view = st.segmented_control(
+        "Risk Layer View",
+        options=_risk_seg_opts,
+        default=_risk_seg_opts[0],
+        required=True,
+        key="risk_sub_seg",
+        label_visibility="collapsed",
+    ) or _risk_seg_opts[0]
 
-    with risk_sub1:
+    if _risk_view == _risk_seg_opts[0]:
         if all_df.empty:
             st.info("No stocks in active filter selection.")
         else:
@@ -4206,15 +4457,25 @@ with tab_risk:
                 "Plan_T2": "₹{:,.2f}",
                 "Risk_Per_Lot_INR": "₹{:,.2f}",
             }
-            view_r_disp = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                view_r[avail_r_cols], source_df=view_r, currency="₹", fmt_dict=r_fmt,
-            )
-            st.dataframe(
-                view_r_disp.style.format({k: v for k, v in r_fmt.items() if k in view_r_disp.columns}, na_rep="N/A"),
-                width="stretch",
-                height=min(460, max(240, 55 + len(view_r) * 35)),
-                hide_index=True,
-            )
+            r_view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
+            if r_view_mode == "📱 Signal Cards":
+                ui_theme.render_signal_cards_grid(view_r, max_cards=25, selected_sym=st.session_state.get("selected_ticker"))
+            else:
+                disp_r_cols = (
+                    ui_theme.get_compact_table_columns("risk", avail_r_cols)
+                    if r_view_mode == "📋 Compact (6 Cols)"
+                    else avail_r_cols
+                )
+                view_r_disp = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+                    view_r[disp_r_cols], source_df=view_r, currency="₹", fmt_dict=r_fmt,
+                )
+                st.dataframe(
+                    view_r_disp.style.format({k: v for k, v in r_fmt.items() if k in view_r_disp.columns}, na_rep="N/A"),
+                    key="fno_risk_plan_grid",
+                    width="stretch",
+                    height=min(460, max(240, 55 + len(view_r) * 35)),
+                    hide_index=True,
+                )
 
             st.download_button(
                 "📥 Export Risk-Enriched Trade Plan (CSV)",
@@ -4259,7 +4520,7 @@ with tab_risk:
                         })
                         st.success(f"Logged #{res_log['trade_id']} ({sym_t}) — {res_log['gsheet_note']}")
 
-    with risk_sub2:
+    else:
         st.markdown("##### 📓 Persistent Trade Journal (`trade_journal.db` & Google Sheets Sync)")
         df_journal = trade_journal_engine.list_trade_journal()
         j_stats = trade_journal_engine.compute_journal_expectancy_stats(df_journal)
@@ -4309,7 +4570,7 @@ with tab4:
         _pref_sym = st.session_state.get("selected_ticker")
         _def_idx = _sym_options.index(_pref_sym) if (_pref_sym and _pref_sym in _sym_options) else 0
 
-        ch_c1, ch_c2, ch_c3, ch_c4, ch_c5, ch_c6 = st.columns([1.45, 1.45, 0.95, 0.95, 0.95, 0.85])
+        ch_c1, ch_c2, ch_c3, ch_c4, ch_c5 = st.columns([1.5, 1.55, 1.0, 1.05, 0.90], gap="small")
         with ch_c1:
             chart_sym = st.selectbox("Select Symbol for Deep Dive", options=_sym_options or selected_symbols, index=_def_idx, key="tab4_chart_sym_select")
         with ch_c2:
@@ -4320,14 +4581,17 @@ with tab4:
                 key="tab4_chart_tf_mode",
             )
         with ch_c3:
-            show_30w_ribbon = st.checkbox("📈 30W SMA Ribbon", value=True, key="tab4_show_30w_ribbon")
-            show_bbkc_overlay = st.checkbox("💥 BB/KC Squeeze", value=True, key="tab4_show_bbkc")
+            st.write("")
+            with st.popover("⚙️ Overlays", width="stretch"):
+                show_30w_ribbon = st.checkbox("📈 30W SMA Ribbon", value=True, key="tab4_show_30w_ribbon")
+                show_bbkc_overlay = st.checkbox("💥 BB/KC Squeeze", value=True, key="tab4_show_bbkc")
+                show_darvas_overlay = st.checkbox("📦 Darvas Box", value=True, key="tab4_show_darvas")
+                show_stage3_overlay = st.checkbox("📉 50 EMA Stage 3", value=True, key="tab4_show_stage3")
+                load_full_5y = st.toggle("📅 Load Full 5Y", value=False, key="tab4_load_full_5y", help="Lazily loads full 5-year daily history from local Parquet / yfinance.")
         with ch_c4:
-            show_darvas_overlay = st.checkbox("📦 Darvas Box", value=True, key="tab4_show_darvas")
-            show_stage3_overlay = st.checkbox("📉 50 EMA Stage 3", value=True, key="tab4_show_stage3")
+            st.write("")
+            compact_chart = st.toggle("📱 Compact Chart", value=False, key="tab4_compact_chart", help="Scroll-safe mobile chart height, compact bottom legend, and clean zone ticks.")
         with ch_c5:
-            load_full_5y = st.toggle("📅 Load Full 5Y", value=False, key="tab4_load_full_5y", help="Lazily loads full 5-year daily history from local Parquet / yfinance.")
-        with ch_c6:
             st.write("")
             if st.button("💤 Snooze", key="tab4_snooze_btn", width="stretch", help="Snooze ticker from Leaderboard until tomorrow or state upgrade."):
                 _s_set = set(st.session_state.get("snoozed_today", set()))
@@ -4364,8 +4628,14 @@ with tab4:
                         sector_label=_p_sec_lbl,
                         stock_dist_pct=chart_s0_row.get("Stock_30W_Dist%"),
                         sector_dist_pct=chart_s0_row.get("Sector_30W_Dist%"),
+                        compact=compact_chart,
                     )
-                    st.plotly_chart(_fig_rb, key="rubber_band_gauge_chart", width="stretch")
+                    st.plotly_chart(
+                        _fig_rb,
+                        key="rubber_band_gauge_chart",
+                        width="stretch",
+                        config={"displayModeBar": False, "scrollZoom": False} if compact_chart else None,
+                    )
 
             with st.skeleton(height=640):
                 # Lazy On-Demand Single-Ticker OHLCV Loading (Blueprint Sec 2 & 3)
@@ -4639,14 +4909,25 @@ with tab4:
                         fig.add_hline(y=0.0, line=dict(color="#64748B", width=0.8), row=3, col=1)
 
                     _mode_lbl = "Daily Full 5Y" if (not is_intraday_plot and load_full_5y) else chart_tf_mode
-                    fig.update_layout(
-                        title=f"{chart_sym} - Screener V2.0 Confluence & 30W Ribbon ({_mode_lbl})",
-                        template="plotly_dark",
-                        height=700 if has_osc else 580,
-                        margin=dict(l=20, r=20, t=40, b=20),
-                        xaxis_rangeslider_visible=False
+                    _layout_kw: Dict[str, Any] = {
+                        "title": f"{chart_sym} - Screener V2.0 Confluence & 30W Ribbon ({_mode_lbl})",
+                        "template": "plotly_dark",
+                        "height": (460 if has_osc else 380) if compact_chart else (700 if has_osc else 580),
+                        "margin": dict(l=8, r=8, t=34, b=14) if compact_chart else dict(l=20, r=20, t=40, b=20),
+                        "xaxis_rangeslider_visible": False,
+                    }
+                    if compact_chart:
+                        _layout_kw["dragmode"] = False
+                        _layout_kw["legend"] = dict(
+                            orientation="h", yanchor="top", y=-0.08, xanchor="center", x=0.5, font=dict(size=9.5),
+                        )
+                    fig.update_layout(**_layout_kw)
+                    st.plotly_chart(
+                        fig,
+                        key="deep_dive_main_chart",
+                        width="stretch",
+                        config={"displayModeBar": False, "scrollZoom": False} if compact_chart else None,
                     )
-                    st.plotly_chart(fig, key="deep_dive_main_chart", width="stretch")
 
                     if not stock_lookup.empty:
                         s_row = stock_lookup.iloc[0]
@@ -4723,4 +5004,6 @@ with tab5:
 
     st.subheader("TradingView Pine Script (v5) Code")
     st.code(PINE_SCRIPT_V5_CODE, language="pinescript")
+
+ui_theme.render_mobile_back_to_top_fab("sv2-top-anchor", label="↑ Top & Filters")
 

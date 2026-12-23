@@ -7,13 +7,16 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from ui_table_utils import install_sticky_first_column
+import ui_theme
 
 def inject_pwa_headers():
     """
     Injects PWA metadata, manifest link, apple-touch-icon, and service worker registration into Streamlit HTML.
-    Also injects high-contrast persistent custom scrollbar CSS and mobile touch responsiveness directly into the top-level parent DOM.
+    Also injects shared modern responsive CSS + custom high-contrast scrollbar CSS across all 9 pages.
     """
     install_sticky_first_column()
+    ui_theme.inject_responsive_theme()
+    ui_theme.render_mobile_page_switcher()
     pwa_html = """
     <script>
     (function() {
@@ -25,13 +28,18 @@ def inject_pwa_headers():
                 var link = doc.createElement('link');
                 link.id = 'pwa-manifest-link';
                 link.rel = 'manifest';
-                link.href = 'app/static/manifest.json';
+                link.href = '/app/static/manifest.json';
                 doc.head.appendChild(link);
 
                 var appleIcon = doc.createElement('link');
                 appleIcon.rel = 'apple-touch-icon';
-                appleIcon.href = 'app/static/apple-touch-icon.png';
+                appleIcon.href = '/app/static/apple-touch-icon.png';
                 doc.head.appendChild(appleIcon);
+
+                var metaMobileCapable = doc.createElement('meta');
+                metaMobileCapable.name = 'mobile-web-app-capable';
+                metaMobileCapable.content = 'yes';
+                doc.head.appendChild(metaMobileCapable);
 
                 var metaCapable = doc.createElement('meta');
                 metaCapable.name = 'apple-mobile-web-app-capable';
@@ -54,7 +62,7 @@ def inject_pwa_headers():
                 doc.head.appendChild(metaTheme);
 
                 if ('serviceWorker' in window.parent.navigator) {
-                    window.parent.navigator.serviceWorker.register('app/static/sw.js')
+                    window.parent.navigator.serviceWorker.register('/app/static/sw.js')
                         .catch(function(e) { /* ignore */ });
                 }
             }

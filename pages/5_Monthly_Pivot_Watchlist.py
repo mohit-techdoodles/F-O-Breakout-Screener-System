@@ -28,6 +28,7 @@ importlib.reload(dual_30w_sma_gatekeeper_engine)
 from screener_v2_engine import fetch_daily_1y_data_v2
 from monthly_pivot_engine import scan_universe_monthly_levels
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 def _fmt_inr(val: Any) -> str:
@@ -220,14 +221,23 @@ def get_daily_1y_data_cached(syms: List[str]) -> Dict[str, pd.DataFrame]:
     return fetch_daily_1y_data_v2(syms)
 
 
-with st.spinner("⏳ Fetching daily history & computing Monthly Pivots (Active, Last Month & Projected Next Month)..."):
-    daily_cache = get_daily_1y_data_cached(universe_symbols)
-    df_raw = scan_universe_monthly_levels(
-        symbols=universe_symbols,
-        daily_cache=daily_cache,
-        tol_pct=proximity_tol_pct,
-        include_camarilla=include_camarilla
+ui_theme.render_top_anchor("p5-top-anchor")
+_p5_skel = st.empty()
+with _p5_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=84,
+        caption="Fetching daily history & computing Monthly Pivots (Active, Last Month & Projected Next Month)...",
     )
+daily_cache = get_daily_1y_data_cached(universe_symbols)
+df_raw = scan_universe_monthly_levels(
+    symbols=universe_symbols,
+    daily_cache=daily_cache,
+    tol_pct=proximity_tol_pct,
+    include_camarilla=include_camarilla
+)
+_p5_skel.empty()
 
 if df_raw.empty:
     st.warning("No data retrieved for the selected universe. Please check data connection or refresh.")
@@ -337,9 +347,8 @@ if not show_full_dashboard:
         f"**Tolerance:** ±{proximity_tol_pct * 100:.2f}%"
     )
 
-    (tab_simple,) = st.tabs(["🎯 Current Month S1 / R1 Watchlist"])
-    with tab_simple:
-        df_simple = apply_common_filters(df_raw)
+    _sp_c1, _sp_c2 = st.columns([2.2, 1.2])
+    with _sp_c1:
         view_mode = st.radio(
             "Filter:",
             ["Only Current Month S1 or R1 Matches", "All Stocks"],
@@ -347,43 +356,65 @@ if not show_full_dashboard:
             horizontal=True,
             key="simple_s1_r1_filter",
         )
+    with _sp_c2:
+        p5_simple_mode = st.selectbox(
+            "Table / Mobile View",
+            options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+            index=0,
+            key="p5_simple_view_mode",
+        )
 
-        statuses = df_simple.apply(lambda r: _evaluate_simple_s1_r1_status(r, proximity_tol_pct), axis=1)
-        df_simple["_is_s1_r1_hit"] = [s[0] for s in statuses]
-        df_simple["_s1_r1_status"] = [s[1] for s in statuses]
+    df_simple = apply_common_filters(df_raw)
+    statuses = df_simple.apply(lambda r: _evaluate_simple_s1_r1_status(r, proximity_tol_pct), axis=1)
+    df_simple["_is_s1_r1_hit"] = [s[0] for s in statuses]
+    df_simple["_s1_r1_status"] = [s[1] for s in statuses]
 
-        if view_mode == "Only Current Month S1 or R1 Matches":
-            df_simple = df_simple[df_simple["_is_s1_r1_hit"] == True].copy()
+    if view_mode == "Only Current Month S1 or R1 Matches":
+        df_simple = df_simple[df_simple["_is_s1_r1_hit"] == True].copy()
 
-        df_simple = df_simple.sort_values(
-            by=["_is_s1_r1_hit", "Symbol"], ascending=[False, True]
-        ).reset_index(drop=True)
+    df_simple = df_simple.sort_values(
+        by=["_is_s1_r1_hit", "Symbol"], ascending=[False, True]
+    ).reset_index(drop=True)
 
-        if df_simple.empty:
-            st.info("No stocks currently near/at Current Month's S1 or R1 within the selected tolerance.")
+    if df_simple.empty:
+        ui_theme.render_empty_state_card(
+            title="No Current Month S1 or R1 Matches",
+            message="No stocks currently near/at Current Month's S1 or R1 within the selected tolerance. Switch filter to 'All Stocks' above.",
+            icon="🎯",
+        )
+    else:
+        disp_simple = pd.DataFrame()
+        disp_simple["Symbol"] = df_simple["Symbol"]
+        disp_simple["Current Month S1 / R1"] = df_simple["_s1_r1_status"]
+        disp_simple["Current (₹)"] = df_simple["LTP"].map(_fmt_inr)
+        disp_simple["Last-M Closing (₹)"] = df_simple["Prev_M_Close"].map(_fmt_inr)
+        disp_simple["Current-M S1 (₹)"] = df_simple["Monthly_S1"].map(_fmt_inr)
+        disp_simple["Current-M R1 (₹)"] = df_simple["Monthly_R1"].map(_fmt_inr)
+        disp_simple["Last-M S1 (₹)"] = df_simple["Prev_Monthly_S1"].map(_fmt_inr)
+        disp_simple["Last-M R1 (₹)"] = df_simple["Prev_Monthly_R1"].map(_fmt_inr)
+        disp_simple = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
+            disp_simple, source_df=df_simple, currency="₹", preformatted=True,
+        )
+
+        if p5_simple_mode == "📱 Signal Cards":
+            _sc_df = df_simple.copy()
+            _sc_df["Trigger_Signals"] = _sc_df["_s1_r1_status"]
+            _sc_df["Monthly R1 (₹)"] = _sc_df["Monthly_R1"]
+            ui_theme.render_signal_cards_grid(_sc_df, max_cards=25)
+        elif p5_simple_mode == "📋 Compact (6 Cols)":
+            _c_cols = [c for c in ["Symbol", "Current (₹)", "30W Regime", "Current Month S1 / R1", "Current-M S1 (₹)", "Current-M R1 (₹)"] if c in disp_simple.columns]
+            st.dataframe(disp_simple[_c_cols], width="stretch", hide_index=True)
         else:
-            disp_simple = pd.DataFrame()
-            disp_simple["Symbol"] = df_simple["Symbol"]
-            disp_simple["Current Month S1 / R1"] = df_simple["_s1_r1_status"]
-            disp_simple["Current (₹)"] = df_simple["LTP"].map(_fmt_inr)
-            disp_simple["Last-M Closing (₹)"] = df_simple["Prev_M_Close"].map(_fmt_inr)
-            disp_simple["Current-M S1 (₹)"] = df_simple["Monthly_S1"].map(_fmt_inr)
-            disp_simple["Current-M R1 (₹)"] = df_simple["Monthly_R1"].map(_fmt_inr)
-            disp_simple["Last-M S1 (₹)"] = df_simple["Prev_Monthly_S1"].map(_fmt_inr)
-            disp_simple["Last-M R1 (₹)"] = df_simple["Prev_Monthly_R1"].map(_fmt_inr)
-            disp_simple = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                disp_simple, source_df=df_simple, currency="₹", preformatted=True,
-            )
-
             st.dataframe(disp_simple, width="stretch", hide_index=True)
 
-            st.download_button(
-                label="📥 Export Current Month S1 / R1 Watchlist (CSV)",
-                data=disp_simple.to_csv(index=False).encode("utf-8"),
-                file_name=f"monthly_s1_r1_watchlist_{datetime.date.today()}.csv",
-                mime="text/csv",
-                key="btn_csv_simple_s1_r1",
-            )
+        st.download_button(
+            label="📥 Export Current Month S1 / R1 Watchlist (CSV)",
+            data=disp_simple.to_csv(index=False).encode("utf-8"),
+            file_name=f"monthly_s1_r1_watchlist_{datetime.date.today()}.csv",
+            mime="text/csv",
+            key="btn_csv_simple_s1_r1",
+        )
+    ui_theme.render_mobile_back_to_top_fab("p5-top-anchor", label="↑ Top")
     st.stop()
 
 st.markdown("## 🎯 Monthly Pivot Watchlist & Macro S1/S2/R1/R2 Radar")
@@ -456,62 +487,46 @@ s1_trig_cnt = len(df_s1_alerts)
 breakout_count = int(df_raw["Is_Macro_Breakout"].sum())
 next_notify_cnt = len(df_next_alerts)
 
-col1, col2, col3, col4, col5 = st.columns(5)
-with col1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Total Scanned</div>
-        <div class="metric-val" style="color: #64B5F6;">{total_scanned}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with col2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Pivot / R1 Triggers</div>
-        <div class="metric-val" style="color: #3B82F6;">{pp_r1_trig_cnt}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with col3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">S1 / Last-M S1 Triggers</div>
-        <div class="metric-val" style="color: #26A69A;">{s1_trig_cnt}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with col4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Above R2 (Breakouts)</div>
-        <div class="metric-val" style="color: #AB47BC;">{breakout_count}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-with col5:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Next-M Pivot/R1 Notify</div>
-        <div class="metric-val" style="color: #F59E0B;">{next_notify_cnt}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-st.markdown("<br>", unsafe_allow_html=True)
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "Total Scanned", "value": total_scanned, "color": "#64B5F6"},
+        {"label": "Pivot / R1 Triggers", "value": pp_r1_trig_cnt, "color": "#3B82F6"},
+        {"label": "S1 / Last-M S1 Triggers", "value": s1_trig_cnt, "color": "#26A69A"},
+        {"label": "Above R2 (Breakouts)", "value": breakout_count, "color": "#AB47BC"},
+        {"label": "Next-M Pivot/R1 Notify", "value": next_notify_cnt, "color": "#F59E0B"},
+    ],
+    desktop_cols=5,
+    mobile_cols=2,
+    margin_bottom="14px",
+)
 
 
-# ----------------- Tab Navigation -----------------
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+# ----------------- Progressive Navigation & Mobile View Switcher -----------------
+p5_view_mode = st.selectbox(
+    "Table / Mobile View",
+    options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+    index=0,
+    key="p5_view_mode",
+)
+_p5_sections = [
     "🔴 Part I: Monthly Resistance Radar (R1 & R2)",
     "🟢 Part II: Monthly Support Radar (S1 & S2)",
     "🗺️ Part III: Universe & Last-Month Comparison",
     "⚡ Part IV: Macro Range Breakouts (> R2 / < S2)",
-    "🔔 Part V: Live Triggers & Next-Month Forward Watchlist"
-])
+    "🔔 Part V: Live Triggers & Next-Month Forward Watchlist",
+]
+_p5_active = st.segmented_control(
+    "Monthly Pivot Section",
+    options=_p5_sections,
+    default=_p5_sections[0],
+    required=True,
+    key="p5_main_seg",
+    label_visibility="collapsed",
+) or _p5_sections[0]
 
 
 # ----------------- TAB 1: Resistance Radar (R1 & R2) -----------------
-with tab1:
+if _p5_active == _p5_sections[0]:
     st.markdown("### 🔴 Stocks Near or Inside Monthly Resistance (R1 & R2)")
     st.markdown(
         f"Displays stocks within **±{proximity_tol_pct * 100:.2f}%** of Monthly R1/R2, in the **R1–R2 Supply Zone**, "
@@ -540,7 +555,12 @@ with tab1:
             display_res, source_df=df_res, currency="₹", preformatted=True,
         )
 
-        st.dataframe(display_res, width="stretch", hide_index=True)
+        if p5_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(df_res, max_cards=25)
+        elif p5_view_mode == "📋 Compact (6 Cols)":
+            st.dataframe(display_res[ui_theme.get_compact_table_columns("monthly_pivot", display_res.columns.tolist())], width="stretch", hide_index=True)
+        else:
+            st.dataframe(display_res, width="stretch", hide_index=True)
 
         csv_res = df_res.to_csv(index=False).encode("utf-8")
         st.download_button(
@@ -553,7 +573,7 @@ with tab1:
 
 
 # ----------------- TAB 2: Support Radar (S1 & S2) -----------------
-with tab2:
+elif _p5_active == _p5_sections[1]:
     st.markdown("### 🟢 Stocks Near or Inside Monthly Support (S1 & S2)")
     st.markdown(
         f"Displays stocks within **±{proximity_tol_pct * 100:.2f}%** of Monthly S1/S2 (or Last Month's S1), "
@@ -584,7 +604,12 @@ with tab2:
             display_sup, source_df=df_sup, currency="₹", preformatted=True,
         )
 
-        st.dataframe(display_sup, width="stretch", hide_index=True)
+        if p5_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(df_sup, max_cards=25)
+        elif p5_view_mode == "📋 Compact (6 Cols)":
+            st.dataframe(display_sup[[c for c in ["Symbol", "LTP (₹)", "Chg %", "30W Regime", "Trigger Signal", "Monthly S1 (₹)"] if c in display_sup.columns]], width="stretch", hide_index=True)
+        else:
+            st.dataframe(display_sup, width="stretch", hide_index=True)
 
         csv_sup = df_sup.to_csv(index=False).encode("utf-8")
         st.download_button(
@@ -597,7 +622,7 @@ with tab2:
 
 
 # ----------------- TAB 3: Universe Macro Levels Matrix & Last-Month Comparison -----------------
-with tab3:
+elif _p5_active == _p5_sections[2]:
     st.markdown("### 🗺️ Universe Macro Levels Matrix & Historical Last-Month Comparison")
     st.markdown(
         f"Compares **Active Monthly Pivots ({active_month_label})** side-by-side against "
@@ -662,7 +687,7 @@ with tab3:
 
 
 # ----------------- TAB 4: Macro Breakout Radar -----------------
-with tab4:
+elif _p5_active == _p5_sections[3]:
     st.markdown("### ⚡ Macro Range Breakouts & Breakdowns")
     st.markdown("Identifies extreme statistical expansion beyond Monthly R2 (Bullish Macro Breakout) or below Monthly S2 (Bearish Macro Breakdown).")
 
@@ -704,15 +729,23 @@ with tab4:
 
 
 # ----------------- TAB 5: Live Triggers & Forward Next-Month Watchlist -----------------
-with tab5:
+else:
     st.markdown("### 🔔 Live Option A Triggers & Projected Next-Month Watchlist")
 
-    sub_trig, sub_next = st.tabs([
+    _p5_sub_opts = [
         "⚡ Option A Live Triggers (S1 / Pivot / R1)",
-        "🔮 Projected Next-Month Forward Watchlist & Notify"
-    ])
+        "🔮 Projected Next-Month Forward Watchlist & Notify",
+    ]
+    _p5_sub_active = st.segmented_control(
+        "Trigger / Next-Month View",
+        options=_p5_sub_opts,
+        default=_p5_sub_opts[0],
+        required=True,
+        key="p5_sub_seg",
+        label_visibility="collapsed",
+    ) or _p5_sub_opts[0]
 
-    with sub_trig:
+    if _p5_sub_active == _p5_sub_opts[0]:
         st.markdown("#### Active Option A Triggers: Monthly S1 (Active + Last Month), Monthly Pivot (PP), & Monthly R1")
         trig_filter = st.radio(
             "Filter Trigger Type:",
@@ -755,7 +788,7 @@ with tab5:
                 key="btn_csv_trig"
             )
 
-    with sub_next:
+    else:
         st.markdown(f"#### 🔮 Forward Next-Month Projected Watchlist ({next_month_label})")
         st.caption(
             "Dynamically projects Next Month's Pivot, R1, R2, S1, S2 from current month-to-date High, Low, and Close. "
@@ -796,3 +829,5 @@ with tab5:
                 mime="text/csv",
                 key="btn_csv_nxt"
             )
+
+ui_theme.render_mobile_back_to_top_fab("p5-top-anchor", label="↑ Top")

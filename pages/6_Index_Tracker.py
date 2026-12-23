@@ -37,6 +37,7 @@ from index_tracker_engine import (
 )
 from sector_rotation_engine import RotationConfig, run_sector_rotation_pipeline
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 def _fmt_num(val: Any) -> str:
@@ -130,6 +131,13 @@ include_camarilla = st.sidebar.checkbox(
     help="Adds Camarilla boundary levels to the Pivot & Fibonacci matrix."
 )
 
+p6_compact_charts = st.sidebar.toggle(
+    "📱 Compact Charts",
+    value=False,
+    key="p6_compact_charts",
+    help="Mobile-friendly chart height & touch-safe zoom without floating Plotly toolbar.",
+)
+
 trend_filter = st.sidebar.selectbox(
     "Filter by EMA Trend Alignment",
     [
@@ -175,8 +183,16 @@ def get_quadrant_rotation_cached():
     )
 
 
-with st.spinner("⏳ Synchronizing live OHLCV history across Nifty Broad Indices & all 14 Sectors..."):
-    df_snap, ohlc_2y_map = get_index_snapshot_cached()
+_p6_skel = st.empty()
+with _p6_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=6,
+        cols=3,
+        height_px=86,
+        caption="Synchronizing live OHLCV history across Nifty Broad Indices & all 14 Sectors...",
+    )
+df_snap, ohlc_2y_map = get_index_snapshot_cached()
+_p6_skel.empty()
 
 if df_snap.empty:
     st.warning("Unable to retrieve NSE Index data. Please verify internet connectivity and retry.")
@@ -184,6 +200,7 @@ if df_snap.empty:
 
 
 # ----------------- Header -----------------
+ui_theme.render_top_anchor("p6-top-anchor")
 last_sess = df_snap["Last_Session"].iloc[0] if "Last_Session" in df_snap.columns else "Latest"
 st.markdown("## 📈 NSE Index & Sector Command Center")
 st.markdown(
@@ -193,7 +210,7 @@ st.markdown(
 )
 
 
-# ----------------- Top Market Pulse Ribbon (6 Key Anchors) -----------------
+# ----------------- Top Market Pulse Ribbon (6 Key Anchors — Bento Grid) -----------------
 pulse_keys = [
     ("NIFTY_50", "Nifty 50"),
     ("NIFTY_BANK", "Bank Nifty"),
@@ -203,10 +220,9 @@ pulse_keys = [
     ("INDIA_VIX", "India VIX"),
 ]
 
-p_cols = st.columns(len(pulse_keys))
 snap_lookup = {r["Index_Key"]: r for _, r in df_snap.iterrows()}
-
-for col_ui, (p_key, p_lbl) in zip(p_cols, pulse_keys):
+pulse_cards = []
+for p_key, p_lbl in pulse_keys:
     r_info = snap_lookup.get(p_key)
     if r_info is not None:
         val = r_info["LTP"]
@@ -215,16 +231,14 @@ for col_ui, (p_key, p_lbl) in zip(p_cols, pulse_keys):
         rsi_v = r_info["RSI_14"]
         is_vix = (p_key == "INDIA_VIX")
         chg_color = ("#FF5252" if chg > 0 else "#00E676") if is_vix else ("#00E676" if chg >= 0 else "#FF5252")
-        sub_txt = f"EMA {ema_sc} • RSI {rsi_v:.1f}" if pd.notna(rsi_v) else f"EMA {ema_sc}"
-        with col_ui:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-lbl">{p_lbl}</div>
-                <div class="metric-val">{val:,.2f}</div>
-                <div class="metric-sub" style="color: {chg_color};">{chg:+.2f}% (1D)</div>
-                <div style="font-size: 0.70rem; color: #94A3B8; margin-top: 2px;">{sub_txt}</div>
-            </div>
-            """, unsafe_allow_html=True)
+        sub_txt = f"{chg:+.2f}% • EMA {ema_sc}" + (f" • RSI {rsi_v:.1f}" if pd.notna(rsi_v) else "")
+        pulse_cards.append({
+            "label": p_lbl,
+            "value": f"{val:,.2f}",
+            "color": chg_color,
+            "sub": sub_txt,
+        })
+ui_theme.render_bento_kpi_grid(pulse_cards, desktop_cols=6, mobile_cols=2, margin_bottom="12px")
 
 
 # ----------------- Filtering -----------------
@@ -257,26 +271,40 @@ def _render_quadrant_rotation_tab():
         "Automatically computes 4-Quadrant RS-Ratio & RS-Momentum across all 14 Sectors "
         "(Leading, Improving, Weakening, Lagging) synced with daily parquet cache."
     )
-    with st.spinner("⏳ Loading 4-Quadrant Sector Rotation & Internal Breadth..."):
-        try:
-            rot_res = get_quadrant_rotation_cached()
-            rot_summary_df = rot_res.get("summary_df", pd.DataFrame())
-            rot_history = rot_res.get("history_dict", {})
-        except Exception as e:
-            rot_summary_df = pd.DataFrame()
-            rot_history = {}
-            st.warning(f"4-Quadrant Rotation data temporarily unavailable: {e}")
+    _rot_skel = st.empty()
+    with _rot_skel.container():
+        ui_theme.render_skeleton_cards(
+            count=4,
+            cols=2,
+            height_px=82,
+            caption="Loading 4-Quadrant Sector Rotation & Internal Breadth...",
+        )
+    try:
+        rot_res = get_quadrant_rotation_cached()
+        rot_summary_df = rot_res.get("summary_df", pd.DataFrame())
+        rot_history = rot_res.get("history_dict", {})
+    except Exception as e:
+        rot_summary_df = pd.DataFrame()
+        rot_history = {}
+        st.warning(f"4-Quadrant Rotation data temporarily unavailable: {e}")
+    _rot_skel.empty()
 
     if rot_summary_df is None or rot_summary_df.empty:
         st.info("No 4-Quadrant Sector Rotation data available right now.")
         return
 
     q_counts = rot_summary_df["Quadrant"].value_counts().to_dict()
-    qk1, qk2, qk3, qk4 = st.columns(4)
-    qk1.metric("🌱 Improving", f"{q_counts.get('Improving', 0)}", "Early Accumulation")
-    qk2.metric("🚀 Leading", f"{q_counts.get('Leading', 0)}", "Markup / Expansion")
-    qk3.metric("⚠️ Weakening", f"{q_counts.get('Weakening', 0)}", "Early Distribution")
-    qk4.metric("🔻 Lagging", f"{q_counts.get('Lagging', 0)}", "Markdown / Weak")
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "🌱 Improving", "value": q_counts.get("Improving", 0), "color": "#29B6F6", "sub": "Early Accumulation"},
+            {"label": "🚀 Leading", "value": q_counts.get("Leading", 0), "color": "#00E676", "sub": "Markup / Expansion"},
+            {"label": "⚠️ Weakening", "value": q_counts.get("Weakening", 0), "color": "#FFD54F", "sub": "Early Distribution"},
+            {"label": "🔻 Lagging", "value": q_counts.get("Lagging", 0), "color": "#FF5252", "sub": "Markdown / Weak"},
+        ],
+        desktop_cols=4,
+        mobile_cols=2,
+        margin_bottom="12px",
+    )
 
     ratio_hist = rot_history.get("ratio", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
     mom_hist = rot_history.get("momentum", pd.DataFrame()) if isinstance(rot_history, dict) else pd.DataFrame()
@@ -341,9 +369,9 @@ def _render_quadrant_rotation_tab():
             yaxis_title="RS-Momentum (>100 Accelerating)",
             xaxis=dict(range=[x_min, x_max], zeroline=False, gridcolor="#1E222D"),
             yaxis=dict(range=[y_min, y_max], zeroline=False, gridcolor="#1E222D"),
-            template="plotly_dark", height=540, margin=dict(l=35, r=25, t=48, b=35),
+            template="plotly_dark", height=390 if p6_compact_charts else 540, margin=dict(l=20, r=16, t=44, b=28) if p6_compact_charts else dict(l=35, r=25, t=48, b=35),
         )
-        st.plotly_chart(fig_rrg, width="stretch")
+        st.plotly_chart(fig_rrg, width="stretch", config=ui_theme.get_mobile_chart_config(p6_compact_charts))
 
     rot_cols = [
         c for c in [
@@ -363,18 +391,26 @@ def _render_quadrant_rotation_tab():
     )
 
 
-# ----------------- Main Tabbed Interface -----------------
-tab1, tab_quad, tab2, tab3, tab4 = st.tabs([
+# ----------------- Progressive Section Switcher -----------------
+_p6_sections = [
     "📊 Part I: Performance, EMAs & Momentum",
     "🔄 Part II: 4-Quadrant Sector Rotation",
     "🎯 Part III: Daily / Weekly / Monthly Pivots & Fib",
     "📈 Part IV: Interactive Index Chart (15m / 1H / 1D / 1W)",
-    "📉 Part V: Relative Performance Leaderboard"
-])
+    "📉 Part V: Relative Performance Leaderboard",
+]
+_p6_active = st.segmented_control(
+    "Index Command Center View",
+    options=_p6_sections,
+    default=_p6_sections[0],
+    required=True,
+    key="p6_main_seg",
+    label_visibility="collapsed",
+) or _p6_sections[0]
 
 
 # ----------------- TAB 1: Performance, EMAs & Momentum -----------------
-with tab1:
+if _p6_active == _p6_sections[0]:
     st.markdown("### 📊 Multi-Timeframe Returns, Trend EMAs & Technical Momentum")
     if df_filtered.empty:
         st.info("No indices match your current filter selection.")
@@ -417,12 +453,12 @@ with tab1:
 
 
 # ----------------- TAB 2: 4-Quadrant Sector Rotation -----------------
-with tab_quad:
+elif _p6_active == _p6_sections[1]:
     _render_quadrant_rotation_tab()
 
 
 # ----------------- TAB 3: Multi-Timeframe Pivots & Fibonacci -----------------
-with tab2:
+elif _p6_active == _p6_sections[2]:
     st.markdown("### 🎯 Daily, Weekly & Monthly Floor Pivots + Swing Fibonacci Levels")
     piv_tf = st.radio(
         "Select Pivot Horizon to Display:",
@@ -491,7 +527,7 @@ with tab2:
 
 
 # ----------------- TAB 4: Interactive Index Candlestick Chart -----------------
-with tab3:
+elif _p6_active == _p6_sections[3]:
     st.markdown("### 📈 Interactive Multi-Timeframe Index Chart (15m / 1H / Daily / Weekly)")
     st.caption("Yahoo Finance index feeds omit exchange volume; chart overlays Price Action, EMAs, Pivots, and Fibonacci levels cleanly.")
 
@@ -593,14 +629,14 @@ with tab3:
         fig_idx.update_layout(
             title=f"{name_by_key.get(chart_idx_key, chart_idx_key)} — {chart_tf}",
             template="plotly_dark",
-            height=600,
-            margin=dict(l=25, r=25, t=48, b=25),
+            height=410 if p6_compact_charts else 600,
+            margin=dict(l=16, r=16, t=44, b=20) if p6_compact_charts else dict(l=25, r=25, t=48, b=25),
             xaxis_rangeslider_visible=False,
         )
         if chart_tf in ("15m (5 Days)", "1H (1 Month)"):
             fig_idx.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.75, 9.0], pattern="hour")])
 
-        st.plotly_chart(fig_idx, width="stretch")
+        st.plotly_chart(fig_idx, width="stretch", config=ui_theme.get_mobile_chart_config(p6_compact_charts))
 
         if idx_meta_row is not None:
             ic1, ic2, ic3, ic4, ic5 = st.columns(5)
@@ -614,7 +650,7 @@ with tab3:
 
 
 # ----------------- TAB 5: Relative Performance Leaderboard -----------------
-with tab4:
+elif _p6_active == _p6_sections[4]:
     st.markdown("### 📉 Multi-Index Normalized Comparison & 1-Month Leaderboard")
 
     c_comp1, c_comp2 = st.columns([3, 1])
@@ -650,10 +686,10 @@ with tab4:
             title=f"Relative Performance Comparison (Base = 100 | {horizon_choice})",
             yaxis_title="Normalized Value (Start = 100)",
             template="plotly_dark",
-            height=480,
-            margin=dict(l=30, r=20, t=45, b=30)
+            height=360 if p6_compact_charts else 480,
+            margin=dict(l=18, r=16, t=44, b=24) if p6_compact_charts else dict(l=30, r=20, t=45, b=30)
         )
-        st.plotly_chart(fig_cmp, width="stretch")
+        st.plotly_chart(fig_cmp, width="stretch", config=ui_theme.get_mobile_chart_config(p6_compact_charts))
 
     # 1M Return Ranking Bar Chart across Sectoral & Broad Indices (excluding VIX)
     bar_df = df_filtered[df_filtered["Index_Key"] != "INDIA_VIX"].dropna(subset=["1M%"]).sort_values(by="1M%", ascending=True)
@@ -671,7 +707,9 @@ with tab4:
             title="1-Month Performance Leaderboard (All Selected Indices & Sectors)",
             xaxis_title="1-Month Return %",
             template="plotly_dark",
-            height=max(360, 26 * len(bar_df) + 80),
-            margin=dict(l=20, r=40, t=45, b=30)
+            height=max(320 if p6_compact_charts else 360, (22 if p6_compact_charts else 26) * len(bar_df) + 80),
+            margin=dict(l=16, r=24, t=44, b=24) if p6_compact_charts else dict(l=20, r=40, t=45, b=30)
         )
-        st.plotly_chart(fig_bar, width="stretch")
+        st.plotly_chart(fig_bar, width="stretch", config=ui_theme.get_mobile_chart_config(p6_compact_charts))
+
+ui_theme.render_mobile_back_to_top_fab("p6-top-anchor", label="↑ Top")

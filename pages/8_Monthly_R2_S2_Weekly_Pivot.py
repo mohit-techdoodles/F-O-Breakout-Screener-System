@@ -27,6 +27,7 @@ importlib.reload(dual_30w_sma_gatekeeper_engine)
 from screener_v2_engine import fetch_daily_1y_data_v2
 from mr2_ms2_weekly_pivot_engine import scan_universe_mr2_ms2_weekly_pivot
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
+import ui_theme
 
 
 def _fmt_inr(val: Any) -> str:
@@ -157,13 +158,22 @@ def get_daily_1y_cached(syms: tuple):
     return fetch_daily_1y_data_v2(list(syms))
 
 
-with st.spinner(f"⏳ Scanning {len(universe_symbols)} F&O stocks for MR2/MS2 & Weekly Pivot conditions..."):
-    daily_cache = get_daily_1y_cached(tuple(universe_symbols))
-    df_raw = scan_universe_mr2_ms2_weekly_pivot(
-        symbols=universe_symbols,
-        daily_cache=daily_cache,
-        tol_pct=tol_pct,
+ui_theme.render_top_anchor("p8-top-anchor")
+_p8_skel = st.empty()
+with _p8_skel.container():
+    ui_theme.render_skeleton_cards(
+        count=4,
+        cols=2,
+        height_px=84,
+        caption=f"Scanning {len(universe_symbols)} F&O stocks for MR2/MS2 & Weekly Pivot conditions...",
     )
+daily_cache = get_daily_1y_cached(tuple(universe_symbols))
+df_raw = scan_universe_mr2_ms2_weekly_pivot(
+    symbols=universe_symbols,
+    daily_cache=daily_cache,
+    tol_pct=tol_pct,
+)
+_p8_skel.empty()
 
 if df_raw.empty:
     st.warning("No data returned for the selected universe. Please verify internet connectivity or refresh.")
@@ -222,45 +232,41 @@ mr2_close_cnt = int((df_raw["Is_Last_M_MR2_Close"] == True).sum())
 ms2_qual_cnt = int((df_raw["Is_MS2_Broad" if use_broad_s2 else "Is_Last_M_MS2_Close"] == True).sum())
 
 
-# ----------------- Top Summary KPIs -----------------
-k1, k2, k3, k4 = st.columns(4, gap="medium")
-with k1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Total Scanned</div>
-        <div class="metric-val" style="color: #60A5FA;">{len(df_raw)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with k2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Setup 1: MR2 + Daily >= W-PP</div>
-        <div class="metric-val" style="color: #10B981;">{len(df_s1)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with k3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">Setup 2: MS2 + Daily >= W-PP</div>
-        <div class="metric-val" style="color: #F59E0B;">{len(df_s2)}</div>
-    </div>
-    """, unsafe_allow_html=True)
-with k4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-lbl">{last_m_lbl} MR2 / MS2 Base</div>
-        <div class="metric-val" style="color: #A78BFA;">{mr2_close_cnt} / {ms2_qual_cnt}</div>
-    </div>
-    """, unsafe_allow_html=True)
+# ----------------- Top Summary KPIs (Responsive Bento Grid) -----------------
+ui_theme.render_bento_kpi_grid(
+    [
+        {"label": "Total Scanned", "value": len(df_raw), "color": "#60A5FA"},
+        {"label": "Setup 1: MR2 + Daily >= W-PP", "value": len(df_s1), "color": "#10B981"},
+        {"label": "Setup 2: MS2 + Daily >= W-PP", "value": len(df_s2), "color": "#F59E0B"},
+        {"label": f"{last_m_lbl} MR2 / MS2 Base", "value": f"{mr2_close_cnt} / {ms2_qual_cnt}", "color": "#A78BFA"},
+    ],
+    desktop_cols=4,
+    mobile_cols=2,
+    margin_bottom="14px",
+)
 
 
-# ----------------- Main 2-Tab Interface -----------------
-tab1, tab2 = st.tabs([
+# ----------------- Progressive Switcher & Mobile View Mode -----------------
+p8_view_mode = st.selectbox(
+    "Table / Mobile View",
+    options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+    index=0,
+    key="p8_view_mode",
+)
+_p8_sections = [
     f"🚀 Setup 1: MR2 + Daily Close >= Weekly PP ({len(df_s1)})",
-    f"🔄 Setup 2: MS2 + Daily Close >= Weekly PP ({len(df_s2)})"
-])
+    f"🔄 Setup 2: MS2 + Daily Close >= Weekly PP ({len(df_s2)})",
+]
+_p8_active = st.segmented_control(
+    "Monthly R2/S2 Setup View",
+    options=_p8_sections,
+    default=_p8_sections[0],
+    required=True,
+    key="p8_main_seg",
+    label_visibility="collapsed",
+) or _p8_sections[0]
 
-with tab1:
+if _p8_active == _p8_sections[0]:
     st.markdown(f"### 🚀 Setup 1: {last_m_lbl} MR2 Close + Current Week Daily Close On/Above Weekly PP")
     st.markdown(
         f"Qualifies stocks whose **{last_m_lbl} Closing** was **at or above `Last-M MR2`**, "
@@ -287,7 +293,13 @@ with tab1:
             disp_s1, source_df=df_s1, currency="₹", preformatted=True,
         )
 
-        st.dataframe(disp_s1, width="stretch", hide_index=True)
+        if p8_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(df_s1, max_cards=25)
+        elif p8_view_mode == "📋 Compact (6 Cols)":
+            _c1 = [c for c in ["Symbol", "LTP (₹)", "Chg %", "30W Regime", "Weekly Pivot PP (₹)", "Close vs W-PP %"] if c in disp_s1.columns]
+            st.dataframe(disp_s1[_c1], width="stretch", hide_index=True)
+        else:
+            st.dataframe(disp_s1, width="stretch", hide_index=True)
 
         st.download_button(
             label="📥 Export Setup 1 (MR2 + Daily Close >= Weekly PP) CSV",
@@ -315,7 +327,7 @@ with tab1:
             )
             st.dataframe(d_mr2, width="stretch", hide_index=True)
 
-with tab2:
+else:
     st.markdown(f"### 🔄 Setup 2: {last_m_lbl} MS2 + Current Week Daily Close On/Above Weekly PP")
     st.markdown(
         f"Qualifies stocks matching the **Monthly S2 (`MS2`)** condition ({'Closed <= Last-M MS2' if not use_broad_s2 else 'Closed or Touched MS2'}), "
@@ -343,7 +355,13 @@ with tab2:
             disp_s2, source_df=df_s2, currency="₹", preformatted=True,
         )
 
-        st.dataframe(disp_s2, width="stretch", hide_index=True)
+        if p8_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(df_s2, max_cards=25)
+        elif p8_view_mode == "📋 Compact (6 Cols)":
+            _c2 = [c for c in ["Symbol", "LTP (₹)", "Chg %", "30W Regime", "MS2 Match Type", "Weekly Pivot PP (₹)"] if c in disp_s2.columns]
+            st.dataframe(disp_s2[_c2], width="stretch", hide_index=True)
+        else:
+            st.dataframe(disp_s2, width="stretch", hide_index=True)
 
         st.download_button(
             label="📥 Export Setup 2 (MS2 + Daily Close >= Weekly PP) CSV",
@@ -372,3 +390,5 @@ with tab2:
                 d_ms2, source_df=df_ms2_all, currency="₹", preformatted=True,
             )
             st.dataframe(d_ms2, width="stretch", hide_index=True)
+
+ui_theme.render_mobile_back_to_top_fab("p8-top-anchor", label="↑ Top")
