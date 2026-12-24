@@ -436,9 +436,20 @@ SHARED_RESPONSIVE_CSS = """
 """
 
 
+def get_raw_css_body() -> str:
+    """Return compact responsive CSS without <style> wrapper, blank lines, or Markdown-breaking 4-space indents."""
+    lines = []
+    for raw in SHARED_RESPONSIVE_CSS.splitlines():
+        s = raw.strip()
+        if not s or s in ("<style>", "</style>"):
+            continue
+        lines.append(s)
+    return "\n".join(lines)
+
+
 def inject_responsive_theme() -> None:
     """Inject shared desktop + `@media (max-width: 768px)` responsive CSS into the active Streamlit page."""
-    st.markdown(SHARED_RESPONSIVE_CSS, unsafe_allow_html=True)
+    st.markdown(f"<style>\n{get_raw_css_body()}\n</style>", unsafe_allow_html=True)
 
 
 def render_bento_kpi_grid(
@@ -466,20 +477,31 @@ def render_bento_kpi_grid(
 
         border_style = f"border-left: 3px solid {accent};" if accent else ""
         title_attr = f' title="{html.escape(str(tip))}"' if tip else ""
-        sub_html = f'<div class="bento-kpi-sub">{html.escape(str(sub))}</div>' if sub else ""
+        sub_html = (
+            f'<div class="bento-kpi-sub" style="font-size:0.72rem;color:#94A3B8;margin-top:3px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'
+            f'{html.escape(str(sub))}</div>'
+            if sub
+            else ""
+        )
+        card_style = (
+            "background:linear-gradient(145deg,rgba(26,31,44,0.96) 0%,rgba(15,19,30,0.98) 100%);"
+            "border:1px solid rgba(51,65,85,0.75);border-radius:10px;padding:12px 14px;"
+            "text-align:center;box-shadow:0 3px 10px rgba(0,0,0,0.22);min-width:0;overflow:hidden;"
+            + border_style
+        )
         card_blocks.append(
-            f'<div class="bento-kpi-card" style="{border_style}"{title_attr}>'
-            f'<div class="bento-kpi-lbl">{lbl}</div>'
-            f'<div class="bento-kpi-val" style="color: {color}; {val_style_extra}">{val_html}</div>'
+            f'<div class="bento-kpi-card" style="{card_style}"{title_attr}>'
+            f'<div class="bento-kpi-lbl" style="font-size:0.74rem;color:#94A3B8;font-weight:700;text-transform:uppercase;letter-spacing:0.45px;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{lbl}</div>'
+            f'<div class="bento-kpi-val" style="font-size:1.48rem;font-weight:800;margin-top:4px;line-height:1.2;color:{color};{val_style_extra}">{val_html}</div>'
             f"{sub_html}"
             f"</div>"
         )
 
-    grid_html = (
-        f'<div class="bento-kpi-grid" style="--bento-cols: {d_cols}; --bento-mobile-cols: {m_cols}; --bento-mb: {margin_bottom};">'
-        + "".join(card_blocks)
-        + "</div>"
+    grid_style = (
+        f"display:grid;grid-template-columns:repeat({d_cols},minmax(0,1fr));gap:10px;"
+        f"--bento-cols: {d_cols}; --bento-mobile-cols: {m_cols}; --bento-mb: {margin_bottom}; margin-bottom:{margin_bottom};"
     )
+    grid_html = f'<div class="bento-kpi-grid" style="{grid_style}">' + "".join(card_blocks) + "</div>"
     st.markdown(grid_html, unsafe_allow_html=True)
 
 
@@ -490,15 +512,11 @@ def render_empty_state_card(
 ) -> None:
     """Render a consistent styled empty-state banner paired with recovery actions."""
     st.markdown(
-        f"""
-        <div class="empty-state-card">
-            <div class="empty-state-icon">{html.escape(icon)}</div>
-            <div>
-                <div class="empty-state-title">{html.escape(title)}</div>
-                <div class="empty-state-msg">{message}</div>
-            </div>
-        </div>
-        """,
+        f'<div class="empty-state-card" style="background:linear-gradient(135deg,rgba(30,41,59,0.65) 0%,rgba(15,23,42,0.85) 100%);border:1px dashed rgba(100,116,139,0.65);border-radius:12px;padding:18px 20px;margin:10px 0 12px 0;display:flex;align-items:flex-start;gap:14px;">'
+        f'<div class="empty-state-icon" style="font-size:1.65rem;line-height:1;flex-shrink:0;">{html.escape(icon)}</div>'
+        f'<div><div class="empty-state-title" style="font-size:0.98rem;font-weight:700;color:#F1F5F9;margin-bottom:4px;">{html.escape(title)}</div>'
+        f'<div class="empty-state-msg" style="font-size:0.86rem;color:#CBD5E1;line-height:1.45;">{message}</div></div>'
+        f"</div>",
         unsafe_allow_html=True,
     )
 
@@ -625,20 +643,20 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
     )
 
     return (
-        f'<div class="signal-card{sel_cls}">'
-        f'<div class="signal-card-hdr">'
-        f'<div><span class="signal-card-sym">{html.escape(sym)}</span> '
+        f'<div class="signal-card{sel_cls}" style="background:linear-gradient(145deg,rgba(23,29,43,0.98) 0%,rgba(13,17,26,0.98) 100%);border:1px solid rgba(51,65,85,0.85);border-radius:12px;padding:12px 14px;box-shadow:0 4px 14px rgba(0,0,0,0.28);">'
+        f'<div class="signal-card-hdr" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">'
+        f'<div><span class="signal-card-sym" style="font-size:1.04rem;font-weight:800;color:#F8FAFC;">{html.escape(sym)}</span> '
         f'<span style="font-size:0.86rem; font-weight:700; color:{chg_col}; margin-left:6px;">{html.escape(ltp_str)} {html.escape(chg_str)}</span></div>'
         f'<div style="display:flex; gap:5px; align-items:center;">{sc_pill}'
-        f'<span class="signal-pill" style="background:{dir_bg}; color:{dir_col};">{html.escape(direction)}</span></div>'
+        f'<span class="signal-pill" style="background:{dir_bg}; color:{dir_col};padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;">{html.escape(direction)}</span></div>'
         f'</div>'
-        f'<div class="signal-card-kv">'
-        f'<div><div class="signal-kv-lbl">Entry</div><div class="signal-kv-val">{html.escape(entry_str)}</div></div>'
-        f'<div><div class="signal-kv-lbl">Stop Loss</div><div class="signal-kv-val" style="color:#FDA4AF;">{html.escape(sl_str)}</div></div>'
-        f'<div><div class="signal-kv-lbl">Target 1</div><div class="signal-kv-val" style="color:#6EE7B7;">{html.escape(t1_str)}</div></div>'
-        f'<div><div class="signal-kv-lbl">Sizing</div><div class="signal-kv-val" style="font-size:0.74rem;">{html.escape(sizing[:18])}</div></div>'
+        f'<div class="signal-card-kv" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;background:rgba(15,23,42,0.65);border:1px solid rgba(51,65,85,0.45);border-radius:8px;padding:8px;margin-bottom:8px;">'
+        f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Entry</div><div class="signal-kv-val" style="font-size:0.84rem;font-weight:700;color:#E2E8F0;margin-top:2px;">{html.escape(entry_str)}</div></div>'
+        f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Stop Loss</div><div class="signal-kv-val" style="font-size:0.84rem;font-weight:700;color:#FDA4AF;margin-top:2px;">{html.escape(sl_str)}</div></div>'
+        f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Target 1</div><div class="signal-kv-val" style="font-size:0.84rem;font-weight:700;color:#6EE7B7;margin-top:2px;">{html.escape(t1_str)}</div></div>'
+        f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Sizing</div><div class="signal-kv-val" style="font-size:0.74rem;font-weight:700;color:#E2E8F0;margin-top:2px;">{html.escape(sizing[:18])}</div></div>'
         f'</div>'
-        f'<div class="signal-card-tags">{"".join(tags)}</div>'
+        f'<div class="signal-card-tags" style="display:flex;flex-wrap:wrap;gap:5px;font-size:0.73rem;color:#CBD5E1;">{"".join(tags)}</div>'
         f'</div>'
     )
 
@@ -652,7 +670,10 @@ def render_signal_cards_grid(df: pd.DataFrame, max_cards: int = 20, selected_sym
         build_signal_card_html(row, is_selected=(str(row.get("Symbol", "")) == str(selected_sym or "")))
         for _, row in sub.iterrows()
     )
-    st.markdown(f'<div class="signal-card-grid">{cards_html}</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="signal-card-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(295px,1fr));gap:10px;margin-bottom:10px;">{cards_html}</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def build_skeleton_cards_html(
@@ -665,19 +686,19 @@ def build_skeleton_cards_html(
     n = max(1, int(count))
     c = max(1, int(cols))
     h = max(48, int(height_px))
-    cap_html = f'<div class="skeleton-caption">⏳ {html.escape(caption)}</div>' if caption else ""
+    cap_html = f'<div class="skeleton-caption" style="font-size:0.80rem;color:#94A3B8;font-weight:600;margin-bottom:8px;">⏳ {html.escape(caption)}</div>' if caption else ""
     cards = "".join(
-        f'<div class="skeleton-card" style="min-height:{h}px;">'
-        f'<div class="skeleton-line"></div>'
-        f'<div class="skeleton-line lg"></div>'
-        f'<div class="skeleton-line sm"></div>'
+        f'<div class="skeleton-card" style="min-height:{h}px;border-radius:10px;border:1px solid rgba(51,65,85,0.7);padding:12px;background:rgba(22,28,41,0.92);">'
+        f'<div class="skeleton-line" style="height:10px;border-radius:6px;background:rgba(148,163,184,0.16);margin-bottom:8px;"></div>'
+        f'<div class="skeleton-line lg" style="height:18px;width:58%;border-radius:6px;background:rgba(148,163,184,0.16);margin-bottom:8px;"></div>'
+        f'<div class="skeleton-line sm" style="height:10px;width:40%;border-radius:6px;background:rgba(148,163,184,0.16);"></div>'
         f"</div>"
         for _ in range(n)
     )
     return (
-        f'<div class="skeleton-wrap" aria-busy="true">'
+        f'<div class="skeleton-wrap" aria-busy="true" style="margin:8px 0 12px 0;">'
         f"{cap_html}"
-        f'<div class="skeleton-grid" style="--skel-cols:{c};">{cards}</div>'
+        f'<div class="skeleton-grid" style="display:grid;grid-template-columns:repeat({c},minmax(0,1fr));gap:10px;--skel-cols:{c};">{cards}</div>'
         f"</div>"
     )
 

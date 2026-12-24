@@ -204,6 +204,20 @@ ui_theme.render_empty_state_card("No Matches", "Relax Stage 0 Gate", icon="ðŸ›¡ï
             txt = pf.read_text(encoding="utf-8")
             self.assertNotIn("(/1_Screener_V2)", txt, f"Broken sidebar route in {pf.name}")
 
+    def test_cloud_css_compaction_and_head_injection(self):
+        from pathlib import Path
+        import ui_theme
+
+        raw_css = ui_theme.get_raw_css_body()
+        self.assertNotIn("\n\n", raw_css)
+        self.assertNotIn("<style>", raw_css)
+        self.assertNotIn("</style>", raw_css)
+        self.assertTrue(all(not line.startswith(" ") for line in raw_css.splitlines()))
+
+        pwa_src = (Path(__file__).resolve().parent / "pwa_launcher.py").read_text(encoding="utf-8")
+        self.assertIn("sv2-shared-responsive-theme", pwa_src)
+        self.assertIn("get_raw_css_body", pwa_src)
+
 
 if __name__ == "__main__":
     unittest.main()

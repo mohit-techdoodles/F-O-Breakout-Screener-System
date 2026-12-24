@@ -3,6 +3,7 @@ PWA (Progressive Web App) & Mobile App Launcher Integration Module
 Enables 1-click installation on Android, iPhone/iPad (iOS), Windows PC, and macOS.
 """
 
+import json
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -17,6 +18,7 @@ def inject_pwa_headers():
     install_sticky_first_column()
     ui_theme.inject_responsive_theme()
     ui_theme.render_mobile_page_switcher()
+    theme_css_json = json.dumps(ui_theme.get_raw_css_body())
     pwa_html = """
     <script>
     (function() {
@@ -66,6 +68,15 @@ def inject_pwa_headers():
                         .catch(function(e) { /* ignore */ });
                 }
             }
+
+            // Inject Shared Responsive Theme directly into parent <head> so Streamlit Cloud markdown sanitizers cannot strip it
+            var themeStyle = doc.getElementById('sv2-shared-responsive-theme');
+            if (!themeStyle) {
+                themeStyle = doc.createElement('style');
+                themeStyle.id = 'sv2-shared-responsive-theme';
+                doc.head.appendChild(themeStyle);
+            }
+            themeStyle.textContent = __THEME_CSS_JSON__;
 
             // Unconditionally inject or update Custom High-Contrast Table Scrollbar & Mobile Responsiveness CSS
             var scrollStyle = doc.getElementById('custom-table-scrollbar-style');
@@ -186,7 +197,7 @@ def inject_pwa_headers():
         }
     })();
     </script>
-    """
+    """.replace("__THEME_CSS_JSON__", theme_css_json)
     if hasattr(st, "iframe"):
         st.iframe(pwa_html, height=1, width="stretch")
     else:
