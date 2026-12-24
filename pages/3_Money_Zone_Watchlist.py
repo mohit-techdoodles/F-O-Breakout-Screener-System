@@ -759,10 +759,10 @@ categories_data[17] = {
 # =====================================================================
 # MAIN PAGE HEADER & CONTROLS
 # =====================================================================
-st.title("🔮 Money Zone & Derivatives Watchlist Monitor")
-st.markdown(
-    f"Dedicated list view tracking all **{len(raw_df)}** scanned F&O stocks classified across **{len(categories_data)} core Money Zone, "
-    f"Breakout, Volume, Derivatives & 0.70/0.75 Range Position categories**."
+ui_theme.render_page_header(
+    "🔮 Money Zone & Derivatives Watchlist Monitor",
+    subtitle="Core Breakouts, Volume Profile, Derivatives OI & Exact .70/.75 Watchlists",
+    meta_badge=f"{len(raw_df)} Stocks • {len(categories_data)} Categories",
 )
 
 # Top Bar: Symbol Search, Category Jump, View Mode & Expand All
@@ -813,42 +813,42 @@ if search_sym:
 # =====================================================================
 # TOP KPI RIBBON (ALL CATEGORY COUNTS AT A GLANCE)
 # =====================================================================
-st.markdown("### 📊 Live Category Summary Ribbon")
 all_cat_nums = list(categories_data.keys())
 half = (len(all_cat_nums) + 1) // 2
 row1_cats = all_cat_nums[:half]
 row2_cats = all_cat_nums[half:]
 
-ui_theme.render_bento_kpi_grid(
-    [
-        {
-            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
-            "value": len(categories_data[i]["df"]),
-            "sub": categories_data[i]["name"],
-            "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
-            "tooltip": categories_data[i]["name"],
-        }
-        for i in row1_cats
-    ],
-    desktop_cols=len(row1_cats),
-    mobile_cols=2,
-    margin_bottom="8px",
-)
-ui_theme.render_bento_kpi_grid(
-    [
-        {
-            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
-            "value": len(categories_data[i]["df"]),
-            "sub": categories_data[i]["name"],
-            "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
-            "tooltip": categories_data[i]["name"],
-        }
-        for i in row2_cats
-    ],
-    desktop_cols=len(row2_cats),
-    mobile_cols=2,
-    margin_bottom="12px",
-)
+with st.expander(f"📊 Category Counts Overview ({len(all_cat_nums)} Categories)", expanded=False):
+    ui_theme.render_bento_kpi_grid(
+        [
+            {
+                "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+                "value": len(categories_data[i]["df"]),
+                "sub": categories_data[i]["name"],
+                "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+                "tooltip": categories_data[i]["name"],
+            }
+            for i in row1_cats
+        ],
+        desktop_cols=len(row1_cats),
+        mobile_cols=2,
+        margin_bottom="8px",
+    )
+    ui_theme.render_bento_kpi_grid(
+        [
+            {
+                "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+                "value": len(categories_data[i]["df"]),
+                "sub": categories_data[i]["name"],
+                "color": "#A78BFA" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+                "tooltip": categories_data[i]["name"],
+            }
+            for i in row2_cats
+        ],
+        desktop_cols=len(row2_cats),
+        mobile_cols=2,
+        margin_bottom="4px",
+    )
 
 st.markdown("---")
 
@@ -926,7 +926,7 @@ for cat_num in categories_to_display:
                 )
                 h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
                 st.dataframe(
-                    view_sub_df.style.format(fmt, na_rep="N/A"),
+                    view_sub_df.style.format(fmt, na_rep="—"),
                     width="stretch",
                     height=h_cat
                 )

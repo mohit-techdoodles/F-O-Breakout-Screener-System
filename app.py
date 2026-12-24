@@ -527,7 +527,7 @@ mtf_bull_df = all_df[all_df["MTF_Bullish"]].sort_values(by="Dist_VWAP%", ascendi
 mtf_bear_df = all_df[all_df["MTF_Bearish"]].sort_values(by="Dist_VWAP%", ascending=True).copy()
 mtf_total_count = len(mtf_bull_df) + len(mtf_bear_df)
 
-# Top Metric Cards Row (Responsive Bento Grid)
+# Top Hero KPI Row (4 Clean Primary Metrics)
 ref_d = meta.get("ref_date", "N/A")
 live_d = meta.get("live_date", "N/A")
 ui_theme.render_bento_kpi_grid(
@@ -535,54 +535,85 @@ ui_theme.render_bento_kpi_grid(
         {"label": "Total Scanned", "value": meta.get("total_scanned", 0), "color": "#64B5F6"},
         {"label": "Bullish Breakouts", "value": meta.get("bullish_count", 0), "color": "#00E676"},
         {"label": "Bearish Breakdowns", "value": meta.get("bearish_count", 0), "color": "#FF5252"},
-        {"label": "BB Squeezing (Coil)", "value": len(squeeze_df), "color": "#AB47BC"},
-        {"label": "Tomorrow Narrow CPR", "value": meta.get("next_narrow_cpr_count", 0), "color": "#FFB300"},
         {"label": "Active Session", "value": live_d, "sub": f"Ref: {ref_d}", "color": "#00E676", "val_style": "font-size: 1.05rem;"},
     ],
-    desktop_cols=6,
+    desktop_cols=4,
     mobile_cols=2,
-    margin_bottom="12px",
+    margin_bottom="10px",
 )
 
-# Secondary Metric Cards (Quantitative, MTF & Fibonacci Overview)
-ui_theme.render_bento_kpi_grid(
-    [
-        {"label": "🎯 MTF Bullish (1H > PDH)", "value": meta.get("mtf_bull_count", 0), "color": "#00E676", "accent": "#00E676"},
-        {"label": "🎯 MTF Bearish (1H < PDL)", "value": meta.get("mtf_bear_count", 0), "color": "#FF5252", "accent": "#FF5252"},
-        {"label": "🔥 High RVOL (≥ 1.5x)", "value": meta.get("rvol_pass_count", 0), "color": "#FFA726", "accent": "#FFA726"},
-        {"label": "⚡ Prior BBW Contracted", "value": meta.get("bbw_contract_count", 0), "color": "#29B6F6", "accent": "#29B6F6"},
-        {"label": "📦 NR7 Coiled (Today)", "value": meta.get("nr7_count", 0), "color": "#AB47BC", "accent": "#AB47BC"},
-        {"label": "⭐ Golden Pocket (0.618)", "value": meta.get("fib_gp_confluence_count", 0), "color": "#FFD54F", "accent": "#FFD54F"},
-    ],
-    desktop_cols=6,
-    mobile_cols=2,
-    margin_bottom="14px",
-)
+with st.expander("📊 More Volatility, MTF & Fib Counts (8 Metrics)", expanded=False):
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "BB Squeezing (Coil)", "value": len(squeeze_df), "color": "#AB47BC"},
+            {"label": "Tomorrow Narrow CPR", "value": meta.get("next_narrow_cpr_count", 0), "color": "#FFB300"},
+            {"label": "🎯 MTF Bullish", "value": meta.get("mtf_bull_count", 0), "color": "#00E676", "accent": "#00E676"},
+            {"label": "🎯 MTF Bearish", "value": meta.get("mtf_bear_count", 0), "color": "#FF5252", "accent": "#FF5252"},
+        ],
+        desktop_cols=4,
+        mobile_cols=2,
+        margin_bottom="8px",
+    )
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "🔥 High RVOL (≥ 1.5x)", "value": meta.get("rvol_pass_count", 0), "color": "#FFA726", "accent": "#FFA726"},
+            {"label": "⚡ Prior BBW Contract", "value": meta.get("bbw_contract_count", 0), "color": "#29B6F6", "accent": "#29B6F6"},
+            {"label": "📦 NR7 Coiled", "value": meta.get("nr7_count", 0), "color": "#AB47BC", "accent": "#AB47BC"},
+            {"label": "⭐ Golden Pocket", "value": meta.get("fib_gp_confluence_count", 0), "color": "#FFD54F", "accent": "#FFD54F"},
+        ],
+        desktop_cols=4,
+        mobile_cols=2,
+        margin_bottom="4px",
+    )
 
 _s0_app_lbls = {
     "Aligned_Regime": "30W Regime",
     "Stock_30W_SMA": "30W SMA (₹)",
     "Stock_30W_Dist%": "30W Dist %",
 }
-sv1_view_mode = st.selectbox(
-    "Table / Mobile View",
-    options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
-    index=0,
-    key="sv1_view_mode",
-    help="Switch between full tables, 6-column compact tables, or responsive Signal Cards on mobile.",
-)
+_v1_bar1, _v1_bar2 = st.columns([1.4, 2.2], gap="small")
+with _v1_bar1:
+    sv1_view_mode = st.selectbox(
+        "Table / Mobile View",
+        options=["📊 Full Table", "📋 Compact (6 Cols)", "📱 Signal Cards"],
+        index=0,
+        key="sv1_view_mode",
+        help="Switch between full tables, 6-column compact tables, or responsive Signal Cards on mobile.",
+    )
+with _v1_bar2:
+    sv1_quick_search = st.text_input(
+        "Quick Ticker Filter",
+        value="",
+        placeholder="🔍 Filter ticker (e.g. RELIANCE, SBIN)...",
+        key="sv1_quick_search",
+    ).strip().upper()
 
-# Main Navigation Tabs
+if sv1_quick_search:
+    if not all_df.empty:
+        all_df = all_df[all_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    if not bull_df.empty:
+        bull_df = bull_df[bull_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    if not bear_df.empty:
+        bear_df = bear_df[bear_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    if not squeeze_df.empty:
+        squeeze_df = squeeze_df[squeeze_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    if not mtf_bull_df.empty:
+        mtf_bull_df = mtf_bull_df[mtf_bull_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    if not mtf_bear_df.empty:
+        mtf_bear_df = mtf_bear_df[mtf_bear_df["Symbol"].astype(str).str.upper().str.contains(sv1_quick_search, na=False)].copy()
+    mtf_total_count = len(mtf_bull_df) + len(mtf_bear_df)
+
+# Main Navigation Tabs (Short Clean Labels)
 tab1, tab2, tab_mtf, tab_fib, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-    f"🚀 Bullish Breakouts ({len(bull_df)})", 
-    f"🔻 Bearish Breakdowns ({len(bear_df)})", 
-    f"🎯 MTF Breakouts ({mtf_total_count})",
-    f"📐 Fibonacci & Targets ({meta.get('fib_gp_confluence_count', 0)})",
-    f"🔮 Tomorrow's CPR, Monday R1 & S1 ({meta.get('next_narrow_cpr_count', 0)})",
-    f"🌀 Squeeze Radar ({len(squeeze_df)})",
-    "📈 Interactive Chart & Visualizer", 
-    f"📋 All F&O Monitor ({len(all_df)})",
-    "ℹ️ Strategy & Documentation"
+    f"🚀 Bullish ({len(bull_df)})",
+    f"🔻 Bearish ({len(bear_df)})",
+    f"🎯 MTF ({mtf_total_count})",
+    f"📐 Fib ({meta.get('fib_gp_confluence_count', 0)})",
+    f"🔮 Money Zone ({meta.get('next_narrow_cpr_count', 0)})",
+    f"🌀 Squeeze ({len(squeeze_df)})",
+    "📈 Chart",
+    f"📋 All ({len(all_df)})",
+    "ℹ️ Guide"
 ])
 
 # ----------------- TAB 1: BULLISH BREAKOUTS -----------------
@@ -596,21 +627,21 @@ with tab1:
     cam_rule_txt = f"✅ **Camarilla:** Active ({camarilla_mode})" if camarilla_mode != "None" else "⚪ Camarilla filter is optional/off"
     bb_rule_txt = f"✅ **Bollinger Filter:** Active ({bollinger_filter})" if bollinger_filter != "None" else "⚪ Bollinger filter is optional/off"
     mtf_rule_txt = f"✅ **MTF Breakout Filter:** Active ({mtf_mode})" if enable_mtf else "⚪ MTF Breakout filter is optional/off"
-    
-    st.markdown(f"""
-    > **Bullish Setup Confluence Rules:**  
-    > 1. **Value Area Breakout:** `LTP > PD_VAH` (Breaking out above yesterday's 70% value area)  
-    > 2. **52-Week High Proximity:** `LTP >= 52W_High * {int(high_proximity*100)}%` (Trading within {100-int(high_proximity*100)}% of 52-Week High)  
-    > 3. {cpr_rule_txt}  
-    > 4. {narrow_rule_txt}  
-    > 5. {rvol_rule_txt}  
-    > 6. {bbw_rule_txt}  
-    > 7. {weekly_rule_txt}  
-    > 8. {nr7_rule_txt}  
-    > 9. {cam_rule_txt}  
-    > 10. {bb_rule_txt}  
-    > 11. {mtf_rule_txt}  
-    """)
+
+    with st.popover("ℹ️ Bullish Setup Rules"):
+        st.markdown(f"""
+        1. **Value Area Breakout:** `LTP > PD_VAH`
+        2. **52W High Proximity:** `LTP >= 52W_High * {int(high_proximity*100)}%`
+        3. {cpr_rule_txt}
+        4. {narrow_rule_txt}
+        5. {rvol_rule_txt}
+        6. {bbw_rule_txt}
+        7. {weekly_rule_txt}
+        8. {nr7_rule_txt}
+        9. {cam_rule_txt}
+        10. {bb_rule_txt}
+        11. {mtf_rule_txt}
+        """)
     
     if bull_df.empty:
         st.info("ℹ️ No F&O stocks currently meet all active Bullish Breakout criteria. Watch for emerging breakouts above yesterday's VAH, CPR, and Bollinger Bands.")
@@ -687,7 +718,7 @@ with tab1:
             display_bull, source_df=bull_df, currency="₹", fmt_dict=_bull_fmt, col_labels=_s0_app_lbls,
         )
 
-        styler = display_bull.style.format(_bull_fmt, na_rep="N/A")
+        styler = display_bull.style.format(_bull_fmt, na_rep="—")
         
         style_fn = getattr(styler, "map", getattr(styler, "applymap", None))
         if style_fn:
@@ -702,7 +733,7 @@ with tab1:
         elif sv1_view_mode == "📋 Compact (6 Cols)":
             _b_cols = [c for c in ["Symbol", "LTP (₹)", "Day Chg %", "30W Regime", "MTF Signal", "Target 1 [-0.272] (₹)"] if c in display_bull.columns]
             st.dataframe(
-                display_bull[_b_cols].style.format({k: v for k, v in _bull_fmt.items() if k in _b_cols}, na_rep="N/A"),
+                display_bull[_b_cols].style.format({k: v for k, v in _bull_fmt.items() if k in _b_cols}, na_rep="—"),
                 **get_width_kw(st.dataframe),
                 height=h_bull,
                 hide_index=True
@@ -728,20 +759,20 @@ with tab2:
     bb_rule_txt = f"✅ **Bollinger Filter:** Active ({bollinger_filter})" if bollinger_filter != "None" else "⚪ Bollinger filter is optional/off"
     mtf_rule_txt = f"✅ **MTF Breakout Filter:** Active ({mtf_mode})" if enable_mtf else "⚪ MTF Breakout filter is optional/off"
 
-    st.markdown(f"""
-    > **Bearish Setup Confluence Rules:**  
-    > 1. **Value Area Breakdown:** `LTP < PD_VAL` (Breaking down below yesterday's 70% value area)  
-    > 2. **52-Week Low Proximity:** `LTP <= 52W_Low * {int(low_proximity*100)}%` (Trading within {int(low_proximity*100)-100}% of 52-Week Low)  
-    > 3. {cpr_rule_txt}  
-    > 4. {narrow_rule_txt}  
-    > 5. {rvol_rule_txt}  
-    > 6. {bbw_rule_txt}  
-    > 7. {weekly_rule_txt}  
-    > 8. {nr7_rule_txt}  
-    > 9. {cam_rule_txt}  
-    > 10. {bb_rule_txt}  
-    > 11. {mtf_rule_txt}  
-    """)
+    with st.popover("ℹ️ Bearish Setup Rules"):
+        st.markdown(f"""
+        1. **Value Area Breakdown:** `LTP < PD_VAL`
+        2. **52W Low Proximity:** `LTP <= 52W_Low * {int(low_proximity*100)}%`
+        3. {cpr_rule_txt}
+        4. {narrow_rule_txt}
+        5. {rvol_rule_txt}
+        6. {bbw_rule_txt}
+        7. {weekly_rule_txt}
+        8. {nr7_rule_txt}
+        9. {cam_rule_txt}
+        10. {bb_rule_txt}
+        11. {mtf_rule_txt}
+        """)
     
     if bear_df.empty:
         st.info("ℹ️ No F&O stocks currently meet all active Bearish Breakdown criteria.")
@@ -1829,14 +1860,14 @@ with tab6:
     elif sv1_view_mode == "📋 Compact (6 Cols)":
         _a_cols = [c for c in ["Symbol", "LTP", "Chg%", "Aligned_Regime", "Signal", "MTF_Signal"] if c in display_all.columns]
         st.dataframe(
-            display_all[_a_cols].style.format({k: v for k, v in _all_fmt.items() if k in _a_cols}, na_rep="N/A"),
+            display_all[_a_cols].style.format({k: v for k, v in _all_fmt.items() if k in _a_cols}, na_rep="—"),
             **get_width_kw(st.dataframe),
             height=h_all,
             hide_index=True
         )
     else:
         st.dataframe(
-            display_all.style.format(_all_fmt, na_rep="N/A"),
+            display_all.style.format(_all_fmt, na_rep="—"),
             **get_width_kw(st.dataframe),
             height=h_all,
             hide_index=True

@@ -217,10 +217,10 @@ curr_m_lbl = df_raw["Curr_Month_Label"].iloc[0]
 last_m_lbl = df_raw["Last_Month_Label"].iloc[0]
 prev_m_lbl = df_raw["Prev_Month_Label"].iloc[0]
 
-st.title("🎯 Monthly R2 / S2 + Weekly Pivot Scanner")
-st.caption(
-    f"🗓️ **Current Month:** {curr_m_lbl} | **Last Completed Month:** {last_m_lbl} "
-    f"(MR2/MS2 from {prev_m_lbl} OHLC) | **Current Week Rule:** Any trading day Daily Close / Live LTP `>= Weekly PP` (Tol: -{tol_pct * 100:.2f}%)"
+ui_theme.render_page_header(
+    "🎯 Monthly R2 / S2 + Weekly Pivot Scanner",
+    subtitle=f"MR2/MS2 from {prev_m_lbl} OHLC • Daily Close / LTP >= Weekly PP (Tol: -{tol_pct * 100:.2f}%)",
+    meta_badge=f"{curr_m_lbl} (Ref: {last_m_lbl})",
 )
 
 use_broad_s2 = ms2_mode.startswith("Broad")

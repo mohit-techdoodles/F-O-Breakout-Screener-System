@@ -719,10 +719,10 @@ categories_data[13] = {
 # =====================================================================
 # MAIN PAGE HEADER & CONTROLS
 # =====================================================================
-st.title("📐 Fibonacci & Swing Watchlist Monitor")
-st.markdown(
-    f"Dedicated list view tracking all **{len(raw_df)}** scanned F&O stocks classified across **all 13 Fibonacci, Confluence & Swing setup categories** "
-    f"(Advanced Fibonacci, High Beta Confluences, and Swing Trade Optimizations)."
+ui_theme.render_page_header(
+    "📐 Fibonacci & Swing Watchlist Monitor",
+    subtitle="Stocks classified across 13 Fibonacci, Confluence & Swing optimization categories",
+    meta_badge=f"{len(raw_df)} Stocks Scanned",
 )
 
 # Top Bar: Symbol Search, Category Jump, View Mode & Expand All
@@ -773,37 +773,37 @@ if search_sym:
 # =====================================================================
 # TOP KPI RIBBON (ALL 13 CATEGORY COUNTS AT A GLANCE)
 # =====================================================================
-st.markdown("### 📊 Live Category Summary Ribbon")
-ui_theme.render_bento_kpi_grid(
-    [
-        {
-            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
-            "value": len(categories_data[i]["df"]),
-            "sub": categories_data[i]["name"],
-            "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
-            "tooltip": categories_data[i]["name"],
-        }
-        for i in range(1, 8)
-    ],
-    desktop_cols=7,
-    mobile_cols=2,
-    margin_bottom="8px",
-)
-ui_theme.render_bento_kpi_grid(
-    [
-        {
-            "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
-            "value": len(categories_data[i]["df"]),
-            "sub": categories_data[i]["name"],
-            "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
-            "tooltip": categories_data[i]["name"],
-        }
-        for i in range(8, 14)
-    ],
-    desktop_cols=6,
-    mobile_cols=2,
-    margin_bottom="12px",
-)
+with st.expander("📊 Category Counts Overview (13 Categories)", expanded=False):
+    ui_theme.render_bento_kpi_grid(
+        [
+            {
+                "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+                "value": len(categories_data[i]["df"]),
+                "sub": categories_data[i]["name"],
+                "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+                "tooltip": categories_data[i]["name"],
+            }
+            for i in range(1, 8)
+        ],
+        desktop_cols=7,
+        mobile_cols=2,
+        margin_bottom="8px",
+    )
+    ui_theme.render_bento_kpi_grid(
+        [
+            {
+                "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
+                "value": len(categories_data[i]["df"]),
+                "sub": categories_data[i]["name"],
+                "color": "#10B981" if len(categories_data[i]["df"]) > 0 else "#94A3B8",
+                "tooltip": categories_data[i]["name"],
+            }
+            for i in range(8, 14)
+        ],
+        desktop_cols=6,
+        mobile_cols=2,
+        margin_bottom="4px",
+    )
 
 st.markdown("---")
 
@@ -904,7 +904,7 @@ for cat_num in categories_to_display:
                 )
                 h_cat = min(420, max(260, 55 + len(view_sub_df) * 36))
                 st.dataframe(
-                    view_sub_df.style.format(fmt, na_rep="N/A"),
+                    view_sub_df.style.format(fmt, na_rep="—"),
                     width="stretch",
                     height=h_cat
                 )

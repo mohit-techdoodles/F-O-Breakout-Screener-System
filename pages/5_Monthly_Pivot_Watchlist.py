@@ -340,11 +340,10 @@ next_month_label = df_raw["Next_Month_Label"].iloc[0] if "Next_Month_Label" in d
 current_trading_month = _next_month_str(active_month_label)
 
 if not show_full_dashboard:
-    st.markdown("## 🎯 Monthly Pivot Watchlist")
-    st.caption(
-        f"🗓️ **Active Month:** {current_trading_month} (from {active_month_label} OHLC) | "
-        f"**Last Month ({active_month_label}) Ref:** {prev_month_label} OHLC | "
-        f"**Tolerance:** ±{proximity_tol_pct * 100:.2f}%"
+    ui_theme.render_page_header(
+        "🎯 Monthly Pivot Watchlist",
+        subtitle=f"Last Month Ref: {prev_month_label} OHLC • Tolerance: ±{proximity_tol_pct * 100:.2f}%",
+        meta_badge=f"Active: {current_trading_month}",
     )
 
     _sp_c1, _sp_c2 = st.columns([2.2, 1.2])
@@ -417,15 +416,10 @@ if not show_full_dashboard:
     ui_theme.render_mobile_back_to_top_fab("p5-top-anchor", label="↑ Top")
     st.stop()
 
-st.markdown("## 🎯 Monthly Pivot Watchlist & Macro S1/S2/R1/R2 Radar")
-st.markdown(
-    "Institutional Macro Monthly Pivots ($PP, R_1, R_2, R_3, S_1, S_2, S_3$) with **Historical Last-Month Comparison**, "
-    "**Live S1 / Pivot / R1 Option A Triggers**, and **Projected Next-Month Pivot & R1 Notifications**."
-)
-
-st.caption(
-    f"🗓️ **Active Base:** {active_month_label} | **Last-Month Ref:** {prev_month_label} | "
-    f"**Forward Projection:** {next_month_label} | **Tolerance:** ±{proximity_tol_pct * 100:.2f}%"
+ui_theme.render_page_header(
+    "🎯 Monthly Pivot Watchlist & Macro Radar",
+    subtitle=f"Ref: {prev_month_label} • Forward: {next_month_label} • Tol: ±{proximity_tol_pct * 100:.2f}%",
+    meta_badge=f"Base: {active_month_label}",
 )
 
 

@@ -112,6 +112,11 @@ def install_sticky_first_column() -> None:
             column_config=existing_cfg,
             column_order=column_order,
         )
+        try:
+            import ui_theme
+            updated_cfg = ui_theme.build_clean_column_config(data, existing_config=updated_cfg)
+        except Exception:
+            pass
         if updated_cfg is not None:
             kwargs["column_config"] = updated_cfg
         return orig_cls_fn(self, *args, **kwargs)

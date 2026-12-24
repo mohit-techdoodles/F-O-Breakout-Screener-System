@@ -278,6 +278,16 @@ st.session_state.setdefault("triage_regime_select", st.session_state["sv2_stage0
 st.session_state.setdefault("sv2_view_mode", _VIEW_MODE_OPTS[0])
 st.session_state.setdefault("sv2_watchlist_first", False)
 st.session_state.setdefault("sv2_wl_strict_filter", False)
+if "sv2_mobile_qp_init" not in st.session_state:
+    st.session_state["sv2_mobile_qp_init"] = True
+    try:
+        _qp_mob = str(st.query_params.get("mobile", "")).strip() == "1"
+    except Exception:
+        _qp_mob = False
+    if _qp_mob:
+        st.session_state["sv2_mobile_preset"] = True
+        st.session_state["sv2_view_mode"] = _VIEW_MODE_OPTS[2]
+        st.session_state["tab4_compact_chart"] = True
 st.session_state.setdefault("sv2_mobile_preset", False)
 
 
@@ -403,281 +413,252 @@ use_precomputed_snapshot = st.sidebar.toggle(
     help="Decoupled Two-Tier Parquet Architecture: reads data/screener_snapshot.parquet via Polars when matching default settings and loads Deep Dive OHLCV lazily per ticker.",
 )
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("1. Core MTF Strategy Validations")
-
-# 1.0 Global Flag: bypass_52w_proximity
-bypass_52w = st.sidebar.toggle(
-    "🔓 bypass_52w_proximity",
-    value=True,
-    help="Section 1: When enabled, ignores the 52-Week High / Low proximity restriction, allowing valid breakouts across the entire universe."
-)
-
-# 1.1 Initial Hour (1H) Logic Execution
-h1_filter = st.sidebar.selectbox(
-    "1.1 Initial Hour (1H) Logic Execution",
-    [
-        "All",
-        # Option A
-        "Option A: 1H Close > Prev 1H (Breakout)",
-        "Option A: 1H Close < Prev 1H (Breakdown)",
-        "Option A: 1H Close == Prev 1H (Break-in/Equal)",
-        # Option B
-        "Option B: Live Price > 1H Close (Breakout)",
-        "Option B: Live Price < 1H Close (Breakdown)",
-        "Option B: Break-in (Failed 1H Close Breakout/down)",
-        # Option C
-        "Option C: Range Breakout > 1H High",
-        "Option C: Range Breakdown < 1H Low",
-        "Option C: Range Break-in (±0.2% Tag Pullback)"
-    ],
-    index=0,
-    help="Option A: 10:15 close vs prev 10:15 close. Option B: Live LTP vs 10:15 close. Option C: Live LTP vs 10:15 High/Low range with ±0.2% tag & re-entry."
-)
-
-mtf_confluence = st.sidebar.selectbox(
-    "MTF Confluence Filter",
-    ["All", "Bullish Only", "Bearish Only", "Any Confluence (Bullish or Bearish)"],
-    index=0,
-    help="Bullish: 1H Close > PDH & LTP > VWAP. Bearish: 1H Close < PDL & LTP < VWAP."
-)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("2. Advanced Data Validations (Volume & F&O)")
-
-require_rvol = st.sidebar.checkbox(
-    "Require RVOL ≥ 1.5",
-    value=False,
-    help="2.1: Relative Volume = Current_Volume / SMA(Volume_30_days). Valid breakouts require RVOL >= 1.5."
-)
-
-require_delivery = st.sidebar.checkbox(
-    "Require Delivery % > 50%",
-    value=False,
-    help="2.1: Flags stocks with high institutional delivery accumulation."
-)
-
-oi_filter = st.sidebar.selectbox(
-    "Derivatives OI Buildup",
-    ["All", "Long Buildup", "Short Covering", "Short Buildup", "Long Unwinding"],
-    index=0,
-    help="2.2: Long Buildup (LTP↑, OI↑), Short Covering (LTP↑, OI↓), Short Buildup (LTP↓, OI↑), Long Unwinding (LTP↓, OI↓)."
-)
-
-pcr_filter = st.sidebar.selectbox(
-    "Put-Call Ratio (PCR) Filter",
-    ["All", "Squeeze (PCR < 0.6)", "Bullish Support (PCR > 1.2)"],
-    index=0,
-    help="2.2: PCR < 0.6 indicates oversold potential short-covering squeeze; PCR > 1.2 indicates strong bullish support."
-)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("3. Weekly Pivot & Money Zone Matrix")
-
-money_zone_filter = st.sidebar.selectbox(
-    "Forward Watchlist Setup (Monday Action)",
-    [
-        "All Setups",
-        "Any Forward Watchlist Setup",
-        "Setup 1: Volatility Squeeze (Inside Value)",
-        "Setup 2: Narrow CPR (< 0.5%)",
-        "Setup 3: Trend Continuation (Higher CPR & POC)",
-        "Setup 4: Camarilla Alignment (H4 ≈ VAH ±0.2%)"
-    ],
-    index=0,
-    help="Section 3: Forward-looking Friday-for-Monday setup matrix."
-)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("4. Advanced Fibonacci & Confluence")
-
-fib_confluence_filter = st.sidebar.selectbox(
-    "Fibonacci Confluence Filter",
-    [
-        "All",
-        "Any Advanced Fibonacci Confluence Setup",
-        "⭐ Golden Pocket (0.618) Confluence (Option C Break-in)",
-        "🟡 At Golden Pocket (0.618 ±0.5%)",
-        "⚡ Pullback in Golden Zone (0.50 - 0.618)",
-        "1. MTF Fibonacci Cluster Active",
-        "2. Fibonacci Extension Breakout (1.272 / 1.618)",
-        "3. Volume Profile + Golden Pocket Confluence",
-        "4. Fibonacci Rejection (Wick) Scanner (>= 60%)",
-        "5. Golden Pivot Confluence (Fib + S1/S2/R1/R2 + Value Area)",
-        "6. Camarilla Reversal Trap (L3/H3 Trap)",
-        "7. Institutional Premium/Discount Oscillator (Extreme)",
-        "8. Macro Anchor (Monthly Value + Weekly Fib)",
-        "9. Weekly CPR Squeeze & Fib Expansion",
-        "10. Inside Week + Golden Pocket Compression"
-    ],
-    index=0,
-    help="Select from Classic Golden Pocket setups (Option C Break-in, At 0.618, Golden Zone) or Advanced Points 1 - 10."
-)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("5. Swing Trade Optimizations (High-Conviction)")
-
-benchmark_choice = st.sidebar.selectbox(
-    "Benchmark Index (Relative Strength)",
-    [
-        "Nifty Total Market (Broad 750 / 500)",
-        "Nifty 50 (^NSEI)",
-        "Bank Nifty (^NSEBANK)"
-    ],
-    index=0,
-    help="Section 2: Benchmark for 14-day Relative Strength Alpha (Ret_Stock - Ret_Index). Default is Nifty Total Market (Broad 750 / 500 Index)."
-)
-
-bench_map = {
-    "Nifty Total Market (Broad 750 / 500)": "NIFTY_TOTAL_MARKET",
-    "Nifty 50 (^NSEI)": "NIFTY50",
-    "Bank Nifty (^NSEBANK)": "BANKNIFTY"
-}
-bench_key = bench_map[benchmark_choice]
-
-require_coiled_spring = st.sidebar.checkbox(
-    "Require Coiled Spring (NR7 or BB Squeeze)",
-    value=False,
-    help="Section 3: Filters for extreme volatility compression (NR7 Range Contraction or BB Width < 120-Day Average) directly at key structural levels."
-)
-
-rs_option = st.sidebar.selectbox(
-    "Relative Strength (RS vs Benchmark)",
-    ["All", "RS Outperforming Index (Alpha > 0%)", "RS Underperforming Index (Alpha < 0%)"],
-    index=0,
-    help="Section 2: Require Outperforming for long swing setups, Underperforming for short swing setups."
-)
-
-oi_2d_filter = st.sidebar.selectbox(
-    "2-Day OI Buildup (Derivatives Confluence)",
-    ["All", "Long Buildup (2D >= 5%)", "Short Buildup (2D >= 5%)"],
-    index=0,
-    help="Section 1: 2-day rolling window OI change with minimum 5% threshold."
-)
-
-require_high_conviction = st.sidebar.checkbox(
-    "⭐ High-Conviction Swing Candidates Only",
-    value=False,
-    help="Master Confluence: Requires Coiled Spring + (Fibonacci or Money Zone level) + Directional RS Outperformance + Derivatives OI Buildup."
-)
-
-range_pos_choice = st.sidebar.selectbox(
-    "Intraday Range Position (Close >= 0.70 / 0.75)",
-    [
-        "All",
-        "Strong Close (>= 0.70 Range)",
-        "Elite Close (>= 0.75 Range)",
-        "Fut Strong Close (>= 0.70 Range)",
-        "Fut Elite Close (>= 0.75 Range)",
-        "Weak Close (<= 0.30 Range)"
-    ],
-    index=0,
-    help="Filters stocks closing at the upper extremes of the day's high-low range (Close - Low) / (High - Low) >= 0.70 or 0.75 for both Spot and Futures with NSE tick precision (.70, .75)."
-)
-
 stage0_cfg = dual_30w_sma_gatekeeper_engine.render_stage0_sidebar_controls(
     key_prefix="sv2_stage0",
     on_regime_change=_sync_sb_regime,
 )
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("6. Top-Down Sector Rotation Gatekeeper")
+with st.sidebar.expander("🎯 Strategy Filters (MTF, Fib, Swing, OI)", expanded=False):
+    st.caption("1. Core MTF Strategy Validations")
+    bypass_52w = st.toggle(
+        "🔓 bypass_52w_proximity",
+        value=True,
+        help="Section 1: When enabled, ignores the 52-Week High / Low proximity restriction, allowing valid breakouts across the entire universe."
+    )
+    h1_filter = st.selectbox(
+        "1.1 Initial Hour (1H) Logic Execution",
+        [
+            "All",
+            "Option A: 1H Close > Prev 1H (Breakout)",
+            "Option A: 1H Close < Prev 1H (Breakdown)",
+            "Option A: 1H Close == Prev 1H (Break-in/Equal)",
+            "Option B: Live Price > 1H Close (Breakout)",
+            "Option B: Live Price < 1H Close (Breakdown)",
+            "Option B: Break-in (Failed 1H Close Breakout/down)",
+            "Option C: Range Breakout > 1H High",
+            "Option C: Range Breakdown < 1H Low",
+            "Option C: Range Break-in (±0.2% Tag Pullback)"
+        ],
+        index=0,
+        help="Option A: 10:15 close vs prev 10:15 close. Option B: Live LTP vs 10:15 close. Option C: Live LTP vs 10:15 High/Low range with ±0.2% tag & re-entry."
+    )
+    mtf_confluence = st.selectbox(
+        "MTF Confluence Filter",
+        ["All", "Bullish Only", "Bearish Only", "Any Confluence (Bullish or Bearish)"],
+        index=0,
+        help="Bullish: 1H Close > PDH & LTP > VWAP. Bearish: 1H Close < PDL & LTP < VWAP."
+    )
 
-sector_gate_mode = st.sidebar.selectbox(
-    "🔄 Top-Down Sector Gatekeeper",
-    [
-        "Off (Show All Stocks)",
-        "Bullish Gatekeeper (Improving/Leading + Breadth > 60%)",
-        "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)",
-        "Dual Directional Gatekeeper (Bullish or Bearish Confirmed)"
-    ],
-    index=0,
-    help="Spec Section 6: Restricts Screener V2 results to stocks whose parent NSE sector passes 4-Quadrant RRG Rotation + Internal Breadth (>20 EMA) confirmation."
-)
+    st.markdown("---")
+    st.caption("2. Volume & F&O Derivatives")
+    require_rvol = st.checkbox(
+        "Require RVOL ≥ 1.5",
+        value=False,
+        help="2.1: Relative Volume = Current_Volume / SMA(Volume_30_days). Valid breakouts require RVOL >= 1.5."
+    )
+    require_delivery = st.checkbox(
+        "Require Delivery % > 50%",
+        value=False,
+        help="2.1: Flags stocks with high institutional delivery accumulation."
+    )
+    oi_filter = st.selectbox(
+        "Derivatives OI Buildup",
+        ["All", "Long Buildup", "Short Covering", "Short Buildup", "Long Unwinding"],
+        index=0,
+        help="2.2: Long Buildup (LTP↑, OI↑), Short Covering (LTP↑, OI↓), Short Buildup (LTP↓, OI↑), Long Unwinding (LTP↓, OI↓)."
+    )
+    pcr_filter = st.selectbox(
+        "Put-Call Ratio (PCR) Filter",
+        ["All", "Squeeze (PCR < 0.6)", "Bullish Support (PCR > 1.2)"],
+        index=0,
+        help="2.2: PCR < 0.6 indicates oversold potential short-covering squeeze; PCR > 1.2 indicates strong bullish support."
+    )
 
-rot_bench_choice = st.sidebar.selectbox(
-    "Sector Rotation Benchmark",
-    ["Nifty 500 (^CRSLDX)", "Nifty 50 (^NSEI)"],
-    index=0,
-    help="Benchmark index used for 4-Quadrant RS-Ratio & RS-Momentum rotation calculations."
-)
-rot_bench_ticker = "^CRSLDX" if "CRSLDX" in rot_bench_choice else "^NSEI"
+    st.markdown("---")
+    st.caption("3. Weekly Pivot & Money Zone")
+    money_zone_filter = st.selectbox(
+        "Forward Watchlist Setup (Monday Action)",
+        [
+            "All Setups",
+            "Any Forward Watchlist Setup",
+            "Setup 1: Volatility Squeeze (Inside Value)",
+            "Setup 2: Narrow CPR (< 0.5%)",
+            "Setup 3: Trend Continuation (Higher CPR & POC)",
+            "Setup 4: Camarilla Alignment (H4 ≈ VAH ±0.2%)"
+        ],
+        index=0,
+        help="Section 3: Forward-looking Friday-for-Monday setup matrix."
+    )
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("7. F&O Risk Layer & Capital Sizing")
+    st.markdown("---")
+    st.caption("4. Advanced Fibonacci & Confluence")
+    fib_confluence_filter = st.selectbox(
+        "Fibonacci Confluence Filter",
+        [
+            "All",
+            "Any Advanced Fibonacci Confluence Setup",
+            "⭐ Golden Pocket (0.618) Confluence (Option C Break-in)",
+            "🟡 At Golden Pocket (0.618 ±0.5%)",
+            "⚡ Pullback in Golden Zone (0.50 - 0.618)",
+            "1. MTF Fibonacci Cluster Active",
+            "2. Fibonacci Extension Breakout (1.272 / 1.618)",
+            "3. Volume Profile + Golden Pocket Confluence",
+            "4. Fibonacci Rejection (Wick) Scanner (>= 60%)",
+            "5. Golden Pivot Confluence (Fib + S1/S2/R1/R2 + Value Area)",
+            "6. Camarilla Reversal Trap (L3/H3 Trap)",
+            "7. Institutional Premium/Discount Oscillator (Extreme)",
+            "8. Macro Anchor (Monthly Value + Weekly Fib)",
+            "9. Weekly CPR Squeeze & Fib Expansion",
+            "10. Inside Week + Golden Pocket Compression"
+        ],
+        index=0,
+        help="Select from Classic Golden Pocket setups (Option C Break-in, At 0.618, Golden Zone) or Advanced Points 1 - 10."
+    )
 
-risk_max_inr = float(st.sidebar.number_input(
-    "Max Risk Per Trade (₹)",
-    min_value=1000,
-    max_value=500000,
-    value=10000,
-    step=1000,
-    help="Spec Section 1.4 MAX_RISK_INR: used to compute Recommended Lots = floor(Max Risk / Risk Per Lot)."
-))
+    st.markdown("---")
+    st.caption("5. Swing & Range Filters")
+    benchmark_choice = st.selectbox(
+        "Benchmark Index (Relative Strength)",
+        [
+            "Nifty Total Market (Broad 750 / 500)",
+            "Nifty 50 (^NSEI)",
+            "Bank Nifty (^NSEBANK)"
+        ],
+        index=0,
+        help="Section 2: Benchmark for 14-day Relative Strength Alpha (Ret_Stock - Ret_Index). Default is Nifty Total Market (Broad 750 / 500 Index)."
+    )
+    bench_map = {
+        "Nifty Total Market (Broad 750 / 500)": "NIFTY_TOTAL_MARKET",
+        "Nifty 50 (^NSEI)": "NIFTY50",
+        "Bank Nifty (^NSEBANK)": "BANKNIFTY"
+    }
+    bench_key = bench_map[benchmark_choice]
+    require_coiled_spring = st.checkbox(
+        "Require Coiled Spring (NR7 or BB Squeeze)",
+        value=False,
+        help="Section 3: Filters for extreme volatility compression (NR7 Range Contraction or BB Width < 120-Day Average) directly at key structural levels."
+    )
+    rs_option = st.selectbox(
+        "Relative Strength (RS vs Benchmark)",
+        ["All", "RS Outperforming Index (Alpha > 0%)", "RS Underperforming Index (Alpha < 0%)"],
+        index=0,
+        help="Section 2: Require Outperforming for long swing setups, Underperforming for short swing setups."
+    )
+    oi_2d_filter = st.selectbox(
+        "2-Day OI Buildup (Derivatives Confluence)",
+        ["All", "Long Buildup (2D >= 5%)", "Short Buildup (2D >= 5%)"],
+        index=0,
+        help="Section 1: 2-day rolling window OI change with minimum 5% threshold."
+    )
+    require_high_conviction = st.checkbox(
+        "⭐ High-Conviction Swing Candidates Only",
+        value=False,
+        help="Master Confluence: Requires Coiled Spring + (Fibonacci or Money Zone level) + Directional RS Outperformance + Derivatives OI Buildup."
+    )
+    range_pos_choice = st.selectbox(
+        "Intraday Range Position (Close >= 0.70 / 0.75)",
+        [
+            "All",
+            "Strong Close (>= 0.70 Range)",
+            "Elite Close (>= 0.75 Range)",
+            "Fut Strong Close (>= 0.70 Range)",
+            "Fut Elite Close (>= 0.75 Range)",
+            "Weak Close (<= 0.30 Range)"
+        ],
+        index=0,
+        help="Filters stocks closing at the upper extremes of the day's high-low range (Close - Low) / (High - Low) >= 0.70 or 0.75 for both Spot and Futures with NSE tick precision (.70, .75)."
+    )
 
-risk_rollover_days = int(st.sidebar.number_input(
-    "Rollover Threshold (Trading Days)",
-    min_value=1,
-    max_value=20,
-    value=8,
-    step=1,
-    help="Spec Section 1.1: Recommends NEXT_MONTH contract when trading days to expiry < threshold."
-))
+with st.sidebar.expander("⚙️ Advanced Engine & Risk Settings", expanded=False):
+    st.caption("Top-Down Sector Rotation")
+    sector_gate_mode = st.selectbox(
+        "🔄 Top-Down Sector Gatekeeper",
+        [
+            "Off (Show All Stocks)",
+            "Bullish Gatekeeper (Improving/Leading + Breadth > 60%)",
+            "Bearish Gatekeeper (Weakening/Lagging + Breadth < 40%)",
+            "Dual Directional Gatekeeper (Bullish or Bearish Confirmed)"
+        ],
+        index=0,
+        help="Spec Section 6: Restricts Screener V2 results to stocks whose parent NSE sector passes 4-Quadrant RRG Rotation + Internal Breadth (>20 EMA) confirmation."
+    )
+    rot_bench_choice = st.selectbox(
+        "Sector Rotation Benchmark",
+        ["Nifty 500 (^CRSLDX)", "Nifty 50 (^NSEI)"],
+        index=0,
+        help="Benchmark index used for 4-Quadrant RS-Ratio & RS-Momentum rotation calculations."
+    )
+    rot_bench_ticker = "^CRSLDX" if "CRSLDX" in rot_bench_choice else "^NSEI"
 
-hide_banned_overcap = st.sidebar.checkbox(
-    "Exclude F&O Ban & Risk > Cap Stocks",
-    value=False,
-    help="Hides stocks in NSE F&O Ban or where 1 lot risk exceeds Max Risk budget in Risk Layer view."
-)
+    st.markdown("---")
+    st.caption("F&O Risk Layer & Capital Sizing")
+    risk_max_inr = float(st.number_input(
+        "Max Risk Per Trade (₹)",
+        min_value=1000,
+        max_value=500000,
+        value=10000,
+        step=1000,
+        help="Spec Section 1.4 MAX_RISK_INR: used to compute Recommended Lots = floor(Max Risk / Risk Per Lot)."
+    ))
+    risk_rollover_days = int(st.number_input(
+        "Rollover Threshold (Trading Days)",
+        min_value=1,
+        max_value=20,
+        value=8,
+        step=1,
+        help="Spec Section 1.1: Recommends NEXT_MONTH contract when trading days to expiry < threshold."
+    ))
+    hide_banned_overcap = st.checkbox(
+        "Exclude F&O Ban & Risk > Cap Stocks",
+        value=False,
+        help="Hides stocks in NSE F&O Ban or where 1 lot risk exceeds Max Risk budget in Risk Layer view."
+    )
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 💥 BB/KC Squeeze & Momentum")
-bb_kc_min_bars = int(st.sidebar.number_input(
-    "Min Squeeze Bars (BB < KC)",
-    min_value=1,
-    max_value=15,
-    value=3,
-    step=1,
-    help="Spec Section 5.1: Minimum consecutive BB-inside-KC squeeze bars before release signals can fire."
-))
-bb_kc_require_kc = st.sidebar.checkbox(
-    "Require Close Outside KC on Fire",
-    value=True,
-    help="Spec Section 5.2: Head-fake rejection gate; requires Close beyond KC Upper/Lower on squeeze release."
-)
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 📦 Darvas Box Module")
-darvas_confirm_bars = int(st.sidebar.number_input(
-    "Confirm Bars (2–5)",
-    min_value=2,
-    max_value=5,
-    value=3,
-    step=1,
-    help="Spec Section 2: Consecutive non-breaching candles before locking Box Top / Box Bottom."
-))
-darvas_vol_mult = float(st.sidebar.number_input(
-    "Breakout Volume Multiple",
-    min_value=0.5,
-    max_value=5.0,
-    value=1.5,
-    step=0.1,
-    help="Spec Section 2: Minimum Volume / SMA(Volume, 20) ratio for BREAKOUT/BREAKDOWN."
-))
-darvas_max_box_pct = float(st.sidebar.number_input(
-    "Max Daily Box Height %",
-    min_value=1.0,
-    max_value=25.0,
-    value=8.0,
-    step=0.5,
-    help="Spec Section 1.1: Tightness ceiling for Daily consolidation boxes (default 8.0%)."
-))
-darvas_signal_mode = st.sidebar.selectbox(
-    "Darvas Box Filter",
-    options=["All", "BREAKOUT", "BREAKDOWN", "COILING_NEAR_TOP", "RETEST_HOLD", "DARVAS_TRAP"],
-    index=0,
-    help="Spec Section 2 & Upgrades Part I: Filter by Darvas Breakout, Breakdown, Coiling, Retest Hold, or Darvas Trap."
-)
+    st.markdown("---")
+    st.caption("BB/KC Squeeze & Darvas Box")
+    bb_kc_min_bars = int(st.number_input(
+        "Min Squeeze Bars (BB < KC)",
+        min_value=1,
+        max_value=15,
+        value=3,
+        step=1,
+        help="Spec Section 5.1: Minimum consecutive BB-inside-KC squeeze bars before release signals can fire."
+    ))
+    bb_kc_require_kc = st.checkbox(
+        "Require Close Outside KC on Fire",
+        value=True,
+        help="Spec Section 5.2: Head-fake rejection gate; requires Close beyond KC Upper/Lower on squeeze release."
+    )
+    darvas_confirm_bars = int(st.number_input(
+        "Confirm Bars (2–5)",
+        min_value=2,
+        max_value=5,
+        value=3,
+        step=1,
+        help="Spec Section 2: Consecutive non-breaching candles before locking Box Top / Box Bottom."
+    ))
+    darvas_vol_mult = float(st.number_input(
+        "Breakout Volume Multiple",
+        min_value=0.5,
+        max_value=5.0,
+        value=1.5,
+        step=0.1,
+        help="Spec Section 2: Minimum Volume / SMA(Volume, 20) ratio for BREAKOUT/BREAKDOWN."
+    ))
+    darvas_max_box_pct = float(st.number_input(
+        "Max Daily Box Height %",
+        min_value=1.0,
+        max_value=25.0,
+        value=8.0,
+        step=0.5,
+        help="Spec Section 1.1: Tightness ceiling for Daily consolidation boxes (default 8.0%)."
+    ))
+    darvas_signal_mode = st.selectbox(
+        "Darvas Box Filter",
+        options=["All", "BREAKOUT", "BREAKDOWN", "COILING_NEAR_TOP", "RETEST_HOLD", "DARVAS_TRAP"],
+        index=0,
+        help="Spec Section 2 & Upgrades Part I: Filter by Darvas Breakout, Breakdown, Coiling, Retest Hold, or Darvas Trap."
+    )
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_nse_ban_list_cached():
@@ -1437,48 +1418,46 @@ dual_30w_sma_gatekeeper_engine.render_live_breadth_throttle_pill(
     override_key="breadth_throttle_override",
 )
 
-# ----------------- Top Metric Cards Row (Responsive Bento Grid) -----------------
+# ----------------- Top Hero KPI Row (4 Clean Primary Metrics) -----------------
 ui_theme.render_bento_kpi_grid(
     [
         {"label": "Total Scanned", "value": stats.get("total_scanned", 0), "color": "#64B5F6"},
         {"label": "Bullish Breakouts", "value": stats.get("bullish_count", 0), "color": "#00E676"},
         {"label": "Bearish Breakdowns", "value": stats.get("bearish_count", 0), "color": "#FF5252"},
-        {"label": "MTF Confluences", "value": stats.get("mtf_confluence_count", 0), "color": "#AB47BC"},
-        {"label": "RVOL ≥ 1.5x", "value": stats.get("rvol_count", 0), "color": "#FF9800"},
-        {"label": "Monday Money Zone", "value": stats.get("forward_mz_count", 0), "color": "#00E5FF"},
-    ],
-    desktop_cols=6,
-    mobile_cols=2,
-    margin_bottom="10px",
-)
-
-# ----------------- Fibonacci & Confluence KPI Row (Responsive Bento Grid) -----------------
-ui_theme.render_bento_kpi_grid(
-    [
-        {"label": "MTF Fib Clusters", "value": stats.get("fib_clusters_count", 0), "color": "#FFD54F"},
-        {"label": "VP + Golden Pocket", "value": stats.get("vol_fib_count", 0), "color": "#FFB300"},
-        {"label": "15m Wick Rejection", "value": stats.get("fib_rejection_count", 0), "color": "#26A69A"},
-        {"label": "Golden Pivots", "value": stats.get("golden_pivot_count", 0), "color": "#66BB6A"},
-        {"label": "Camarilla Traps", "value": stats.get("camarilla_trap_count", 0), "color": "#FF7043"},
-        {"label": "Weekly CPR & Fib Exp", "value": stats.get("weekly_cpr_fib_count", 0), "color": "#AB47BC"},
-    ],
-    desktop_cols=6,
-    mobile_cols=2,
-    margin_bottom="10px",
-)
-
-# ----------------- Swing Optimization KPI Row (Responsive Bento Grid) -----------------
-ui_theme.render_bento_kpi_grid(
-    [
-        {"label": "⭐ High-Conviction Swings", "value": stats.get("swing_high_conviction_count", 0), "color": "#FFD54F"},
-        {"label": "⚡ Coiled Springs (NR7/BB)", "value": stats.get("coiled_spring_count", 0), "color": "#00E5FF"},
-        {"label": "🚀 RS Outperforming", "value": stats.get("rs_outperforming_count", 0), "color": "#00E676"},
-        {"label": "📈 2D Long Buildup (OI ≥ 5%)", "value": stats.get("long_buildup_2d_count", 0), "color": "#AB47BC"},
+        {"label": "⭐ High-Conviction", "value": stats.get("swing_high_conviction_count", 0), "color": "#FFD54F"},
     ],
     desktop_cols=4,
     mobile_cols=2,
-    margin_bottom="14px",
+    margin_bottom="10px",
 )
+
+with st.expander("📊 More Strategy & Fib Counts (12 Metrics)", expanded=False):
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "MTF Confluences", "value": stats.get("mtf_confluence_count", 0), "color": "#AB47BC"},
+            {"label": "RVOL ≥ 1.5x", "value": stats.get("rvol_count", 0), "color": "#FF9800"},
+            {"label": "Monday Money Zone", "value": stats.get("forward_mz_count", 0), "color": "#00E5FF"},
+            {"label": "MTF Fib Clusters", "value": stats.get("fib_clusters_count", 0), "color": "#FFD54F"},
+            {"label": "VP + Golden Pocket", "value": stats.get("vol_fib_count", 0), "color": "#FFB300"},
+            {"label": "15m Wick Rejection", "value": stats.get("fib_rejection_count", 0), "color": "#26A69A"},
+        ],
+        desktop_cols=6,
+        mobile_cols=2,
+        margin_bottom="8px",
+    )
+    ui_theme.render_bento_kpi_grid(
+        [
+            {"label": "Golden Pivots", "value": stats.get("golden_pivot_count", 0), "color": "#66BB6A"},
+            {"label": "Camarilla Traps", "value": stats.get("camarilla_trap_count", 0), "color": "#FF7043"},
+            {"label": "Weekly CPR & Fib Exp", "value": stats.get("weekly_cpr_fib_count", 0), "color": "#AB47BC"},
+            {"label": "⚡ Coiled Springs", "value": stats.get("coiled_spring_count", 0), "color": "#00E5FF"},
+            {"label": "🚀 RS Outperforming", "value": stats.get("rs_outperforming_count", 0), "color": "#00E676"},
+            {"label": "📈 2D Long Buildup", "value": stats.get("long_buildup_2d_count", 0), "color": "#AB47BC"},
+        ],
+        desktop_cols=6,
+        mobile_cols=2,
+        margin_bottom="4px",
+    )
 
 @st.dialog("📈 Quick Deep Dive & Guardrails", width="large")
 def _render_quick_inspect_dialog(sym: str, df_source: pd.DataFrame, s0_cfg: Dict[str, Any]):
@@ -1531,9 +1510,30 @@ def _render_quick_inspect_dialog(sym: str, df_source: pd.DataFrame, s0_cfg: Dict
     else:
         st.info("Daily OHLCV unavailable in local cache; open Tab 4 (Interactive Chart) to download on-demand.")
 
-    _dc1, _dc2 = st.columns(2)
+    _dc1, _dc2, _dc3, _dc4 = st.columns(4, gap="small")
     with _dc1:
-        if st.button(f"💤 Snooze {sym} Today", key=f"dlg_snooze_{sym}", width="stretch"):
+        st.link_button("📈 TradingView ↗", f"https://www.tradingview.com/chart/?symbol=NSE:{sym}", width="stretch")
+    with _dc2:
+        if row_s is not None and float(row_s.get("Plan_Entry", 0.0) or 0.0) > 0:
+            if st.button("📌 Track Setup", key=f"dlg_track_{sym}", width="stretch"):
+                res_log = trade_journal_engine.log_trade_setup({
+                    "symbol": sym,
+                    "direction": str(row_s.get("Risk_Direction", row_s.get("Master_Direction", "BULLISH"))),
+                    "setup_type": str(row_s.get("Primary_Setup_Type", "Quick Inspect")),
+                    "score": float(row_s.get("Master_Confluence_Score", 0.0) or 0.0),
+                    "entry": float(row_s.get("Plan_Entry", 0.0) or 0.0),
+                    "sl": float(row_s.get("Plan_SL", 0.0) or 0.0),
+                    "t1": float(row_s.get("Plan_T1", 0.0) or 0.0),
+                    "t2": float(row_s.get("Plan_T2", 0.0) or 0.0),
+                    "contract_series": str(row_s.get("Contract_Series", "CURRENT_MONTH")),
+                    "ivp_tag": str(row_s.get("IVP_Tag", "Normal IV")),
+                    "lots": max(1, int(row_s.get("Recommended_Lots", 1) or 1)),
+                })
+                st.toast(f"Logged #{res_log['trade_id']} ({sym})!")
+        else:
+            st.caption("No trade plan")
+    with _dc3:
+        if st.button(f"💤 Snooze", key=f"dlg_snooze_{sym}", width="stretch"):
             _s_set = set(st.session_state.get("snoozed_today", set()))
             _s_meta = dict(st.session_state.get("snoozed_today_meta", {}))
             _s_set.add(sym)
@@ -1546,10 +1546,10 @@ def _render_quick_inspect_dialog(sym: str, df_source: pd.DataFrame, s0_cfg: Dict
             st.session_state["snoozed_today"] = _s_set
             st.session_state["snoozed_today_meta"] = _s_meta
             st.rerun()
-    with _dc2:
-        if st.button("🎯 Set Active for Tab 4 Chart", key=f"dlg_focus_{sym}", width="stretch"):
+    with _dc4:
+        if st.button("🎯 Full Chart Tab", key=f"dlg_focus_{sym}", width="stretch"):
             st.session_state["selected_ticker"] = sym
-            st.toast(f"Selected {sym} for Tab 4 Interactive Chart.")
+            st.toast(f"Selected {sym} for Charts tab.")
 
 
 # ----------------- Gatekeeper Funnel Micro-Bar & Top 5 Leaderboard (Parallel Fragment) -----------------
@@ -1760,25 +1760,69 @@ if st.session_state.get("inspect_dialog_sym"):
     _dlg_sym = st.session_state.pop("inspect_dialog_sym")
     _render_quick_inspect_dialog(_dlg_sym, all_df, stage0_cfg)
 
-# ----------------- Main View Tabs (Lazy `.open` Execution via `on_change="rerun"`) -----------------
+# ----------------- 1-Line Quick Search & Filter Bar Above Main Tabs -----------------
+if not all_df.empty:
+    _qf1, _qf2 = st.columns([1.4, 2.6], gap="small")
+    with _qf1:
+        sv2_quick_search = st.text_input(
+            "Search Ticker",
+            value="",
+            placeholder="🔍 Search ticker (e.g. RELIANCE, TCS)...",
+            key="sv2_quick_search",
+            label_visibility="collapsed",
+        ).strip().upper()
+    with _qf2:
+        sv2_dir_filter = st.segmented_control(
+            "Quick Filter",
+            options=["All", "🟢 Bullish", "🔴 Bearish", "🔥 Score ≥ 70", "🪙 .70 / .75"],
+            default="All",
+            required=True,
+            key="sv2_dir_filter",
+            label_visibility="collapsed",
+        ) or "All"
+
+    if sv2_quick_search:
+        all_df = all_df[all_df["Symbol"].astype(str).str.upper().str.contains(sv2_quick_search, na=False)].copy()
+    if sv2_dir_filter == "🟢 Bullish" and not all_df.empty:
+        _b_mask = (all_df.get("Bullish_Breakout", False) == True) | (
+            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BULL")
+        )
+        all_df = all_df[_b_mask].copy()
+    elif sv2_dir_filter == "🔴 Bearish" and not all_df.empty:
+        _s_mask = (all_df.get("Bearish_Breakdown", False) == True) | (
+            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BEAR")
+        )
+        all_df = all_df[_s_mask].copy()
+    elif sv2_dir_filter == "🔥 Score ≥ 70" and not all_df.empty and "Master_Confluence_Score" in all_df.columns:
+        all_df = all_df[pd.to_numeric(all_df["Master_Confluence_Score"], errors="coerce").fillna(0.0) >= 70.0].copy()
+    elif sv2_dir_filter == "🪙 .70 / .75" and not all_df.empty:
+        all_df = ensure_decimal_columns(all_df)
+        if "Has_Exact_Decimal_70_75" in all_df.columns:
+            all_df = all_df[all_df["Has_Exact_Decimal_70_75"] == True].copy()
+
+# ----------------- Main View Tabs (Short Clean Labels) -----------------
 tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
-    "🎯 Core MTF Breakouts",
-    "🔮 Weekly Money Zone",
-    "📅 Monday R1 & S1 (Strict Open)",
-    "📐 Advanced Fibonacci & Confluence",
-    "📊 Volume & F&O Validations",
-    "🚀 High-Conviction Swing (Spec)",
-    "🛡️ F&O Risk Layer & Trade Journal",
-    "📈 Interactive Chart",
-    "📜 Architecture Spec & Pine Script"
+    "🎯 Breakouts",
+    "🔮 Money Zone",
+    "📅 Mon R1/S1",
+    "📐 Fibonacci",
+    "📊 Vol & OI",
+    "🚀 Swing",
+    "🛡️ Risk & Journal",
+    "📈 Charts",
+    "📜 Spec"
 ], key="main_v2_tabs", on_change="rerun")
 
 # =====================================================================
 # TAB 1: CORE MTF BREAKOUTS
 # =====================================================================
 with tab1:
-    st.markdown("#### 1. Core Multi-Timeframe Strategy Matrix (1D / 1H Initial Balance / 15m VWAP)")
-    st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
+    _t1_h1, _t1_h2 = st.columns([4, 1])
+    with _t1_h1:
+        st.markdown("#### 1. Core Multi-Timeframe Strategy Matrix")
+    with _t1_h2:
+        with st.popover("ℹ️ Rules", width="stretch"):
+            st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
 
     mtf_cols = [
         "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
@@ -1815,7 +1859,7 @@ with tab1:
         )
         disp_mtf_df = view_df[disp_mtf_cols].copy()
         st.dataframe(
-            disp_mtf_df.style.format({k: v for k, v in mtf_fmt.items() if k in disp_mtf_df.columns}, na_rep="N/A"),
+            disp_mtf_df.style.format({k: v for k, v in mtf_fmt.items() if k in disp_mtf_df.columns}, na_rep="—"),
             key="core_mtf_grid",
             width="stretch",
             height=480
@@ -1823,9 +1867,6 @@ with tab1:
 
     csv_data = view_df.to_csv(index=False).encode("utf-8")
     st.download_button("📥 Export MTF Data (CSV)", csv_data, "mtf_screener_v2.csv", "text/csv")
-    st.info("💡 **1-Hour Classical Pattern Alert:** Looking for institutional top and bottom reversals? Head & Shoulders and Inverse H&S formations with dynamic sloped necklines and measured-move targets are actively scanned in **Advanced Fibonacci & Confluence ➔ Part III: 🏛️ 1H Classical Patterns**.")
-    st.info("🏛️ **Sector Rotation Alert:** Institutional capital flow & Mansfield Relative Strength across all 13 NSE Sectoral Indices vs Nifty 750 is live in **Page 4 (Sidebar)** and **High-Conviction Swing ➔ Sector RS vs Nifty 750**.")
-    st.info("⚡ **100-Day EMA & Fib Confluence Alert:** Programmatic detection of standalone 100-day EMA pullbacks and high-conviction 100 EMA + Fib retracement clusters (0.382 / 0.500 / 0.618) is live in **Advanced Fibonacci & Confluence ➔ Part IV: ⚡ 100-Day EMA Rejection & Fib Confluence**.")
 
 
 # =====================================================================

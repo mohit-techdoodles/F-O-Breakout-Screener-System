@@ -3,6 +3,7 @@ PWA (Progressive Web App) & Mobile App Launcher Integration Module
 Enables 1-click installation on Android, iPhone/iPad (iOS), Windows PC, and macOS.
 """
 
+import importlib
 import json
 import streamlit as st
 import streamlit.components.v1 as components
@@ -15,6 +16,10 @@ def inject_pwa_headers():
     Injects PWA metadata, manifest link, apple-touch-icon, and service worker registration into Streamlit HTML.
     Also injects shared modern responsive CSS + custom high-contrast scrollbar CSS across all 9 pages.
     """
+    try:
+        importlib.reload(ui_theme)
+    except Exception:
+        pass
     install_sticky_first_column()
     ui_theme.inject_responsive_theme()
     ui_theme.render_mobile_page_switcher()

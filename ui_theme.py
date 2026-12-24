@@ -32,6 +32,48 @@ SHARED_RESPONSIVE_CSS = """
         font-variant-numeric: tabular-nums !important;
     }
 
+    /* Hide 1px helper iframe strip cleanly while preserving JS execution */
+    iframe[height="1"],
+    div[data-testid="stElementContainer"]:has(> iframe[height="1"]) {
+        height: 0 !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
+        overflow: hidden !important;
+        opacity: 0 !important;
+    }
+
+    /* Unified Header & Card Surface Polish across all 9 pages */
+    .page-header-strip {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    .page-header-title {
+        font-size: 1.48rem;
+        font-weight: 800;
+        color: #F8FAFC;
+        line-height: 1.2;
+    }
+    .page-header-meta {
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: #93C5FD;
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(59, 130, 246, 0.35);
+        border-radius: 999px;
+        padding: 4px 10px;
+        white-space: nowrap;
+    }
+    .metric-card,
+    .category-header-card {
+        border-color: rgba(51, 65, 85, 0.75) !important;
+    }
+
     /* Responsive Bento KPI Grid */
     .bento-kpi-grid {
         display: grid;
@@ -641,6 +683,15 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
         f'<span class="signal-pill" style="background:rgba(250,204,21,0.16); color:#FDE047;">★ {html.escape(score_str)}</span>'
         if score_str else ""
     )
+    tv_sym = sym.strip().upper()
+    tv_link = (
+        f'<a class="signal-pill" href="https://www.tradingview.com/chart/?symbol=NSE:{html.escape(tv_sym)}" '
+        f'target="_blank" rel="noopener noreferrer" '
+        f'style="background:rgba(59,130,246,0.16);color:#93C5FD;text-decoration:none;border:1px solid rgba(59,130,246,0.35);">'
+        f'📈 Chart ↗</a>'
+        if (tv_sym.isalnum() and "NIFTY" not in tv_sym and "VIX" not in tv_sym)
+        else ""
+    )
 
     return (
         f'<div class="signal-card{sel_cls}" style="background:linear-gradient(145deg,rgba(23,29,43,0.98) 0%,rgba(13,17,26,0.98) 100%);border:1px solid rgba(51,65,85,0.85);border-radius:12px;padding:12px 14px;box-shadow:0 4px 14px rgba(0,0,0,0.28);">'
@@ -656,7 +707,7 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
         f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Target 1</div><div class="signal-kv-val" style="font-size:0.84rem;font-weight:700;color:#6EE7B7;margin-top:2px;">{html.escape(t1_str)}</div></div>'
         f'<div><div class="signal-kv-lbl" style="font-size:0.64rem;text-transform:uppercase;color:#94A3B8;font-weight:700;">Sizing</div><div class="signal-kv-val" style="font-size:0.74rem;font-weight:700;color:#E2E8F0;margin-top:2px;">{html.escape(sizing[:18])}</div></div>'
         f'</div>'
-        f'<div class="signal-card-tags" style="display:flex;flex-wrap:wrap;gap:5px;font-size:0.73rem;color:#CBD5E1;">{"".join(tags)}</div>'
+        f'<div class="signal-card-tags" style="display:flex;flex-wrap:wrap;gap:5px;font-size:0.73rem;color:#CBD5E1;">{"".join(tags)}{tv_link}</div>'
         f'</div>'
     )
 
@@ -758,3 +809,98 @@ def render_mobile_page_switcher(current_path: str = "") -> None:
         for href, lbl in _MOBILE_NAV_PAGES
     )
     st.markdown(f'<nav class="mobile-page-nav" aria-label="Quick Page Navigation">{pills}</nav>', unsafe_allow_html=True)
+
+
+def render_page_header(title: str, subtitle: str = "", meta_badge: str = "") -> None:
+    """Render a crisp unified page header strip with optional compact session badge."""
+    badge_html = f'<span class="page-header-meta">{html.escape(meta_badge)}</span>' if meta_badge else ""
+    sub_html = f'<div style="font-size:0.84rem;color:#94A3B8;margin:-4px 0 10px 0;">{html.escape(subtitle)}</div>' if subtitle else ""
+    st.markdown(
+        f'<div class="page-header-strip">'
+        f'<div class="page-header-title">{html.escape(title)}</div>'
+        f"{badge_html}"
+        f"</div>{sub_html}",
+        unsafe_allow_html=True,
+    )
+
+
+_CLEAN_COL_LABELS: Dict[str, str] = {
+    "Aligned_Regime": "30W Regime",
+    "Sector_30W_Regime": "Sector 30W",
+    "Stock_30W_SMA": "30W SMA",
+    "Stock_30W_Dist%": "30W Dist %",
+    "Stock_30W_Slope%": "30W Slope %",
+    "Stock_30W_ATR_Mult": "ATR Mult",
+    "Weekly_Confirm_Status": "Weekly Lock",
+    "Chop_Zone_Badge": "Chop",
+    "Freshness_Tag": "Freshness",
+    "ATR%_14D": "ATR %",
+    "UD_Vol_Ratio_50D": "U/D Vol",
+    "Extended_Flag": "Extended",
+    "Master_Direction": "Direction",
+    "Master_Structural_State": "State",
+    "Plan_Entry": "Entry",
+    "Plan_SL": "Stop Loss",
+    "Plan_T1": "Target 1",
+    "Plan_T2": "Target 2",
+    "Sizing_Status": "Sizing",
+    "Recommended_Lots": "Lots",
+    "Trading_Days_To_Expiry": "DTE",
+    "Risk_Per_Lot_INR": "Risk / Lot",
+    "Risk_Direction": "Direction",
+    "Primary_Setup_Type": "Setup",
+    "Contract_Series": "Series",
+    "Next_W_Pivot": "Next W-PP",
+    "Next_W_High_CPR": "Next W-TC",
+    "Next_W_Low_CPR": "Next W-BC",
+    "Next_W_CPR_Width%": "Next CPR %",
+    "Next_W_Cam_H4": "Next H4",
+    "Next_W_VAH": "Next VAH",
+    "Next_W_VAL": "Next VAL",
+    "Watchlist_Setups": "Setups",
+    "MTF_Signal": "MTF Signal",
+    "Dist_VWAP%": "VWAP Dist %",
+    "Swing_Setup_Tag": "Swing Tag",
+    "RS_Alpha%": "RS Alpha %",
+    "OI_2D_Change%": "2D OI %",
+    "Bullish_Gate_Pass": "Bull Gate",
+    "Bearish_Gate_Pass": "Bear Gate",
+    "Stage0_Matrix_Verdict": "Matrix Verdict",
+}
+
+
+def build_clean_column_config(
+    data: Any,
+    existing_config: Optional[Dict[Any, Any]] = None,
+) -> Optional[Dict[Any, Any]]:
+    """Attach clean human-readable headers and visual score bars while preserving caller column_config."""
+    if data is None:
+        return existing_config
+    raw_df = getattr(data, "data", data)
+    if isinstance(raw_df, pd.DataFrame):
+        if isinstance(raw_df.columns, pd.MultiIndex):
+            return existing_config
+        cols = list(raw_df.columns)
+    elif isinstance(raw_df, dict) and raw_df:
+        cols = list(raw_df.keys())
+    else:
+        return existing_config
+    if not cols:
+        return existing_config
+
+    merged: Dict[Any, Any] = dict(existing_config) if existing_config else {}
+    for col in cols:
+        if col in merged:
+            continue
+        col_str = str(col)
+        if col_str in ("Master_Confluence_Score", "Confluence_Score"):
+            try:
+                merged[col] = st.column_config.ProgressColumn(
+                    "Score", min_value=0, max_value=100, format="%.0f"
+                )
+                continue
+            except Exception:
+                pass
+        if col_str in _CLEAN_COL_LABELS:
+            merged[col] = st.column_config.Column(_CLEAN_COL_LABELS[col_str])
+    return merged or existing_config

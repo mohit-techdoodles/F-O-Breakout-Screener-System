@@ -237,15 +237,10 @@ _p4_skel.empty()
 
 
 # ----------------- Header Banner -----------------
-st.markdown("## 🏛️ Sector Relative Strength vs. Nifty 750")
-st.markdown(
-    f"""
-    <div style="font-size: 14px; color: #9E9E9E; margin-top: -8px; margin-bottom: 16px;">
-        Institutional Sector Rotation Pipeline & Mansfield Relative Strength Engine | 
-        <b>Benchmark:</b> {bench_choice} | <b>Timeframe:</b> {tf_choice} | <b>Latest Session:</b> {latest_date}
-    </div>
-    """,
-    unsafe_allow_html=True
+ui_theme.render_page_header(
+    "🏛️ Sector Relative Strength vs. Nifty 750",
+    subtitle=f"Benchmark: {bench_choice} • Timeframe: {tf_choice}",
+    meta_badge=f"Session: {latest_date}",
 )
 
 # ----------------- Top Metric KPI Row -----------------

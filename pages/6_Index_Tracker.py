@@ -202,11 +202,10 @@ if df_snap.empty:
 # ----------------- Header -----------------
 ui_theme.render_top_anchor("p6-top-anchor")
 last_sess = df_snap["Last_Session"].iloc[0] if "Last_Session" in df_snap.columns else "Latest"
-st.markdown("## 📈 NSE Index & Sector Command Center")
-st.markdown(
-    f"Unified market overview tracking **9 Broad Benchmark Indices** and **14 Sectoral Indices** | "
-    f"**Latest Session:** `{last_sess}` | Multi-Timeframe Performance, `20/50/100/200 EMAs`, `RSI(14)`, "
-    f"**Daily / Weekly / Monthly Pivots**, and **Fibonacci Levels**."
+ui_theme.render_page_header(
+    "📈 NSE Index & Sector Command Center",
+    subtitle="9 Broad Benchmark Indices & 14 Sectoral Indices • EMAs, Pivots & Fibonacci Levels",
+    meta_badge=f"Session: {last_sess}",
 )
 
 

@@ -218,6 +218,39 @@ ui_theme.render_empty_state_card("No Matches", "Relax Stage 0 Gate", icon="🛡�
         self.assertIn("sv2-shared-responsive-theme", pwa_src)
         self.assertIn("get_raw_css_body", pwa_src)
 
+    def test_clean_column_config_page_header_and_tv_link(self):
+        import pandas as pd
+        import streamlit as st
+        from streamlit.testing.v1 import AppTest
+        import ui_theme
+
+        df = pd.DataFrame([{
+            "Symbol": "TCS",
+            "Master_Confluence_Score": 82.0,
+            "Stock_30W_Dist%": 3.4,
+            "Plan_Entry": 4100.0,
+        }])
+        cfg = ui_theme.build_clean_column_config(df, existing_config={"Symbol": st.column_config.Column("Ticker", pinned=True)})
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["Symbol"]["label"], "Ticker")
+        self.assertEqual(cfg["Master_Confluence_Score"]["label"], "Score")
+        self.assertEqual(cfg["Stock_30W_Dist%"]["label"], "30W Dist %")
+        self.assertEqual(cfg["Plan_Entry"]["label"], "Entry")
+
+        card_html = ui_theme.build_signal_card_html(df.iloc[0])
+        self.assertIn("tradingview.com/chart/?symbol=NSE:TCS", card_html)
+
+        def _app():
+            import ui_theme
+            ui_theme.inject_responsive_theme()
+            ui_theme.render_page_header("📈 Test Header", subtitle="Clean layout", meta_badge="Session: Today")
+
+        at = AppTest.from_function(_app).run(timeout=30)
+        self.assertEqual(len(at.exception), 0)
+        md_joined = "\n".join(str(m.value) for m in at.markdown)
+        self.assertIn("page-header-strip", md_joined)
+        self.assertIn("Session: Today", md_joined)
+
 
 if __name__ == "__main__":
     unittest.main()

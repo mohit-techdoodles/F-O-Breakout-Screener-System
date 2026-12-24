@@ -757,7 +757,6 @@ def _render_tab1_index_categories():
         else:
             st.info(f"ℹ️ **{search_sym}** was scanned but did not trigger any of the 13 strict setup criteria today.")
 
-    st.markdown("### 📊 Live Category Summary Ribbon")
     ribbon_row1 = [
         {
             "label": f"#{categories_data[i]['num']} {categories_data[i]['icon']}",
@@ -778,8 +777,9 @@ def _render_tab1_index_categories():
         }
         for i in range(8, 14)
     ]
-    ui_theme.render_bento_kpi_grid(ribbon_row1, desktop_cols=7, mobile_cols=2, margin_bottom="8px")
-    ui_theme.render_bento_kpi_grid(ribbon_row2, desktop_cols=6, mobile_cols=2, margin_bottom="12px")
+    with st.expander("📊 Category Counts Overview (13 Categories)", expanded=False):
+        ui_theme.render_bento_kpi_grid(ribbon_row1, desktop_cols=7, mobile_cols=2, margin_bottom="8px")
+        ui_theme.render_bento_kpi_grid(ribbon_row2, desktop_cols=6, mobile_cols=2, margin_bottom="4px")
 
     st.markdown("---")
 
