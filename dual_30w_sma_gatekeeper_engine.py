@@ -29,15 +29,15 @@ CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 SECTOR_GATES_PARQUET_PATH = CACHE_DIR / "sector_gates_daily.parquet"
 
 PRIMARY_REGIME_OPTIONS = [
-    "Both",
     "Bullish > 30W SMA",
+    "Both",
     "Bearish < 30W SMA",
     "Off (Show All Stocks)",
 ]
 
 
 def _normalize_primary_regime(choice: str) -> str:
-    txt = str(choice or "Both").strip().lower()
+    txt = str(choice or "Bullish > 30W SMA").strip().lower()
     if txt.startswith("off"):
         return "OFF"
     if "bull" in txt:
@@ -592,7 +592,7 @@ def check_stage0_stock_gate(
     symbol: str,
     df_daily: Optional[pd.DataFrame],
     sector_gates: Optional[Dict[str, Dict[str, Any]]] = None,
-    primary_regime: str = "Both",
+    primary_regime: str = "Bullish > 30W SMA",
     strict_sector_stock_align: bool = DEFAULT_STRICT_SECTOR_STOCK_ALIGN,
     require_slope: bool = DEFAULT_REQUIRE_SLOPE,
     slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
@@ -993,7 +993,7 @@ def filter_dataframe_by_stage0(
     df: Optional[pd.DataFrame],
     daily_cache: Any,
     sector_gates: Optional[Dict[str, Dict[str, Any]]] = None,
-    primary_regime: str = "Both",
+    primary_regime: str = "Bullish > 30W SMA",
     strict_sector_stock_align: bool = DEFAULT_STRICT_SECTOR_STOCK_ALIGN,
     require_slope: bool = DEFAULT_REQUIRE_SLOPE,
     slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
@@ -1167,21 +1167,27 @@ def attach_30w_columns_near_price(
 
     sma_src = "Index_30W_SMA" if index_mode else "Stock_30W_SMA"
     dist_src = "Index_30W_Dist%" if index_mode else "Stock_30W_Dist%"
+    slope_src = "Index_30W_Slope%" if index_mode else "Stock_30W_Slope%"
     reg_src = "Aligned_Regime"
 
     s_reg = _resolve_30w_series(out, source_df, reg_src)
+    s_slope = _resolve_30w_series(out, source_df, slope_src)
     s_sma = _resolve_30w_series(out, source_df, sma_src)
     s_dist = _resolve_30w_series(out, source_df, dist_src)
-    if s_reg is None and s_sma is None and s_dist is None:
+    if s_reg is None and s_slope is None and s_sma is None and s_dist is None:
         return out
 
     sma_lbl = f"30W SMA ({currency})" if currency else "30W SMA"
     if preformatted:
         target_reg = "30W Regime"
+        target_slope = "30W Slope %"
         target_sma = sma_lbl
         target_dist = "30W Dist %"
         if s_reg is not None:
             out[target_reg] = s_reg.fillna("N/A").astype(str).values
+        if s_slope is not None:
+            slope_num = pd.to_numeric(s_slope, errors="coerce")
+            out[target_slope] = slope_num.map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "N/A").values
         if s_sma is not None:
             sma_num = pd.to_numeric(s_sma, errors="coerce")
             out[target_sma] = sma_num.map(
@@ -1193,21 +1199,26 @@ def attach_30w_columns_near_price(
     else:
         lbl_map = col_labels or {}
         target_reg = lbl_map.get(reg_src, reg_src)
+        target_slope = lbl_map.get(slope_src, slope_src)
         target_sma = lbl_map.get(sma_src, sma_src)
         target_dist = lbl_map.get(dist_src, dist_src)
         if s_reg is not None:
             out[target_reg] = s_reg.values
+        if s_slope is not None:
+            out[target_slope] = pd.to_numeric(s_slope, errors="coerce").values
         if s_sma is not None:
             out[target_sma] = pd.to_numeric(s_sma, errors="coerce").values
         if s_dist is not None:
             out[target_dist] = pd.to_numeric(s_dist, errors="coerce").values
         if fmt_dict is not None:
+            if target_slope in out.columns and target_slope not in fmt_dict:
+                fmt_dict[target_slope] = "{:+.2f}%"
             if target_sma in out.columns and target_sma not in fmt_dict:
                 fmt_dict[target_sma] = f"{currency}{{:.2f}}" if currency else "{:,.2f}"
             if target_dist in out.columns and target_dist not in fmt_dict:
                 fmt_dict[target_dist] = "{:+.2f}%"
 
-    injected = [c for c in (target_reg, target_sma, target_dist) if c in out.columns]
+    injected = [c for c in (target_reg, target_slope, target_sma, target_dist) if c in out.columns]
     if not injected:
         return out
 
@@ -1220,7 +1231,7 @@ def attach_30w_columns_near_price(
 def evaluate_index_30w_row(
     df_daily: Optional[pd.DataFrame],
     live_ltp: Optional[float] = None,
-    primary_regime: str = "Both",
+    primary_regime: str = "Bullish > 30W SMA",
     require_slope: bool = DEFAULT_REQUIRE_SLOPE,
     slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
     slope_threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,

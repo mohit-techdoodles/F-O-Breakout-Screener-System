@@ -279,6 +279,56 @@ class TestNearPriceAndPage7Index30W(unittest.TestCase):
         )
         self.assertEqual(pref["30W SMA (₹)"].iloc[0], "₹1,400.00")
 
+        # When Stock_30W_Slope% is present, 30W Slope % sits immediately after 30W Regime
+        ref_slope_df = ref_df.copy()
+        ref_slope_df["Stock_30W_Slope%"] = [1.45, -0.92]
+        merged_slope = d30w.merge_stage0_columns_from_ref(sec_df, ref_slope_df)
+        fmt_slope = {"LTP": "₹{:.2f}", "Chg%": "{:+.2f}%"}
+        placed_slope = d30w.attach_30w_columns_near_price(merged_slope, currency="₹", fmt_dict=fmt_slope)
+        self.assertEqual(
+            list(placed_slope.columns),
+            ["Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_SMA", "Stock_30W_Dist%", "Trigger"],
+        )
+        self.assertEqual(fmt_slope["Stock_30W_Slope%"], "{:+.2f}%")
+        pref_slope = d30w.attach_30w_columns_near_price(
+            disp_prefmt, source_df=ref_slope_df.iloc[:1], currency="₹", preformatted=True,
+        )
+        self.assertEqual(
+            list(pref_slope.columns),
+            ["Symbol", "LTP (₹)", "Chg %", "30W Regime", "30W Slope %", "30W SMA (₹)", "30W Dist %", "Signal"],
+        )
+        self.assertEqual(pref_slope["30W Slope %"].iloc[0], "+1.45%")
+
+    def test_bullish_default_option2_and_bearish_still_selectable(self):
+        self.assertEqual(d30w.PRIMARY_REGIME_OPTIONS[0], "Bullish > 30W SMA")
+        self.assertIn("Bearish < 30W SMA", d30w.PRIMARY_REGIME_OPTIONS)
+        self.assertIn("Both", d30w.PRIMARY_REGIME_OPTIONS)
+        self.assertIn("Off (Show All Stocks)", d30w.PRIMARY_REGIME_OPTIONS)
+
+        d_bull = _make_weekly_daily_frame(240, 100.0, 170.0)
+        d_bear = _make_weekly_daily_frame(240, 200.0, 110.0)
+        gates = {
+            "NIFTY_IT": {"regime": "BULL", "sma_30w": 125.0, "dist_pct": 10.0, "slope": "RISING", "slope_pct": 1.45},
+            "NIFTY_METAL": {"regime": "BEAR", "sma_30w": 165.0, "dist_pct": -12.0, "slope": "FALLING", "slope_pct": -1.10},
+        }
+        base = pd.DataFrame([
+            {"Symbol": "INFY", "LTP": 170.0},
+            {"Symbol": "TATASTEEL", "LTP": 110.0},
+        ])
+        d_cache = {"INFY": d_bull, "TATASTEEL": d_bear}
+
+        # Default (Bullish > 30W SMA) hides 30W-down TATASTEEL and attaches Stock_30W_Slope%
+        bull_default_df, st_def = d30w.filter_dataframe_by_stage0(base, d_cache, sector_gates=gates)
+        self.assertEqual(bull_default_df["Symbol"].tolist(), ["INFY"])
+        self.assertIn("Stock_30W_Slope%", bull_default_df.columns)
+        self.assertGreater(float(bull_default_df["Stock_30W_Slope%"].iloc[0]), 0.0)
+        self.assertEqual(st_def["skipped_0a"], 1)
+
+        # Bearish < 30W SMA still selectable manually for short scans
+        bear_df, _ = d30w.filter_dataframe_by_stage0(base, d_cache, sector_gates=gates, primary_regime="Bearish < 30W SMA")
+        self.assertEqual(bear_df["Symbol"].tolist(), ["TATASTEEL"])
+        self.assertLess(float(bear_df["Stock_30W_Slope%"].iloc[0]), 0.0)
+
     def test_index_fib_and_index_tracker_30w_evaluation(self):
         import index_fib_watchlist_engine as ifw
         import index_tracker_engine as itk
@@ -333,6 +383,8 @@ class TestNearPriceAndPage7Index30W(unittest.TestCase):
         row_t = itk.evaluate_single_index("NIFTY_50", d_bull)
         self.assertEqual(row_t["Aligned_Regime"], "Stage 2")
         self.assertGreater(row_t["Index_30W_SMA"], 0)
+        self.assertIn("Index_30W_Slope%", row_t)
+        self.assertGreater(row_t["Index_30W_Slope%"], 0)
 
 
 class TestUpdatedSpecSections2Through8(unittest.TestCase):

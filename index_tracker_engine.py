@@ -520,6 +520,7 @@ def evaluate_single_index(
         "Aligned_Regime": idx_30w["aligned_regime"],
         "Index_30W_SMA": idx_30w["index_30w_sma"],
         "Index_30W_Dist%": idx_30w["index_30w_dist_pct"],
+        "Index_30W_Slope%": idx_30w["slope_pct"],
         "Prev_Close": round(prev_c, 2),
         "Day_High": round(day_h, 2),
         "Day_Low": round(day_l, 2),

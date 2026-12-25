@@ -567,36 +567,36 @@ def get_compact_table_columns(view_type: str, available_cols: List[str]) -> List
     """Return the essential ~6 decision columns for mobile/compact table preset."""
     presets = {
         "leaderboard": [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime",
-            "Master_Confluence_Score", "Plan_Entry", "Sizing_Status",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
+            "Master_Confluence_Score", "Plan_Entry",
         ],
         "core_mtf": [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
             "MTF_Signal", "Sector_30W_Regime",
         ],
         "money_zone": [
-            "Symbol", "LTP", "Aligned_Regime", "Next_W_Pivot",
-            "Next_W_CPR_Width%", "Watchlist_Setups",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
+            "Next_W_Pivot", "Watchlist_Setups",
         ],
         "swing": [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
             "Master_Confluence_Score", "Swing_Setup_Tag",
         ],
         "risk": [
             "Symbol", "Confluence_Score", "Risk_Direction",
-            "Plan_Entry", "Plan_SL", "Recommended_Lots", "Sizing_Status",
+            "Plan_Entry", "Plan_SL", "Recommended_Lots",
         ],
         "mon_r1_s1": [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime",
-            "Setup_Status", "Trigger_Reason", "Weekly_PP",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
+            "Setup_Status", "Weekly_PP",
         ],
         "watchlist_cat": [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime",
-            "Target 1 Hit Rate %", "Target 1 (₹)", "Target 2 (₹)",
+            "Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%",
+            "Target 1 Hit Rate %", "Target 1 (₹)",
         ],
         "monthly_pivot": [
-            "Symbol", "LTP (₹)", "Chg %", "30W Regime",
-            "Trigger Signal", "Monthly PP (₹)", "Monthly R1 (₹)",
+            "Symbol", "LTP (₹)", "30W Regime", "30W Slope %",
+            "Trigger Signal", "Monthly PP (₹)",
         ],
     }
     wanted = presets.get(view_type, [])
@@ -620,7 +620,8 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
     score = _g("Master_Confluence_Score", _g("Confluence_Score", _g("Target 1 Hit Rate %", None)))
     direction = str(_g("Master_Direction", _g("Risk_Direction", _g("Cluster Bias", _g("Monthly_Pivot_Trend", "NEUTRAL")))) or "NEUTRAL").upper()
     regime = str(_g("Aligned_Regime", _g("30W Regime", "NEUTRAL")) or "NEUTRAL")
-    dist_pct = _g("Stock_30W_Dist%", _g("30W Dist %", None))
+    slope_pct = _g("Stock_30W_Slope%", _g("Index_30W_Slope%", _g("30W Slope %", None)))
+    dist_pct = _g("Stock_30W_Dist%", _g("Index_30W_Dist%", _g("30W Dist %", None)))
     atr_m = _g("Stock_30W_ATR_Mult", None)
     entry = _g("Plan_Entry", _g("Monthly PP (₹)", _g("Weekly Pivot PP (₹)", _g("Monthly_PP", _g("PD_VAH", None)))))
     sl = _g("Plan_SL", _g("Stop Loss", _g("Monthly S1 (₹)", _g("Monthly_S1", None))))
@@ -664,10 +665,15 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
     tags: List[str] = []
     if regime and regime not in ("N/A", "NEUTRAL"):
         r_txt = regime
-        if dist_pct not in (None, ""):
-            r_txt += f" ({float(dist_pct):+.1f}%)"
-        if atr_m not in (None, ""):
-            r_txt += f" • {float(atr_m):+.1f}×ATR"
+        slope_f = _to_float(slope_pct)
+        if slope_f is not None:
+            r_txt += f" • Slope {slope_f:+.2f}%"
+        dist_f = _to_float(dist_pct)
+        if dist_f is not None:
+            r_txt += f" ({dist_f:+.1f}%)"
+        atr_f = _to_float(atr_m)
+        if atr_f is not None:
+            r_txt += f" • {atr_f:+.1f}×ATR"
         tags.append(f'<span class="signal-pill" style="background:rgba(56,189,248,0.14); color:#7DD3FC;">{html.escape(r_txt)}</span>')
     if w_conf.startswith("UNCONFIRMED"):
         tags.append('<span class="signal-pill" style="background:rgba(245,158,11,0.16); color:#FCD34D;">⚠️ Unconfirmed</span>')
@@ -830,6 +836,9 @@ _CLEAN_COL_LABELS: Dict[str, str] = {
     "Stock_30W_SMA": "30W SMA",
     "Stock_30W_Dist%": "30W Dist %",
     "Stock_30W_Slope%": "30W Slope %",
+    "Index_30W_SMA": "30W SMA",
+    "Index_30W_Dist%": "30W Dist %",
+    "Index_30W_Slope%": "30W Slope %",
     "Stock_30W_ATR_Mult": "ATR Mult",
     "Weekly_Confirm_Status": "Weekly Lock",
     "Chop_Zone_Badge": "Chop",

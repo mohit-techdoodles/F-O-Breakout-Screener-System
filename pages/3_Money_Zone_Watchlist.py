@@ -282,7 +282,7 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_v2_data(syms, tf, b_key, s0_regime="Both", s0_strict=True, s0_slope=True, s0_slope_thr=0.25, s0_bypass=False):
+def get_v2_data(syms, tf, b_key, s0_regime="Bullish > 30W SMA", s0_strict=True, s0_slope=True, s0_slope_thr=0.25, s0_bypass=False):
     d_1y = get_daily_1y_data_cached(syms)
     d_intra = get_intraday_data_cached(syms, tf)
     d_bench = get_benchmark_data_cached(b_key)
@@ -961,6 +961,7 @@ for k, v in categories_data.items():
                 "LTP": row.get("LTP", np.nan),
                 "Chg%": row.get("Chg%", np.nan),
                 "Aligned_Regime": row.get("Aligned_Regime", "N/A"),
+                "Stock_30W_Slope%": row.get("Stock_30W_Slope%", np.nan),
                 "Stock_30W_SMA": row.get("Stock_30W_SMA", np.nan),
                 "Stock_30W_Dist%": row.get("Stock_30W_Dist%", np.nan),
                 "Spot_Close": row.get("Spot_Close", np.nan),

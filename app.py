@@ -568,6 +568,7 @@ with st.expander("📊 More Volatility, MTF & Fib Counts (8 Metrics)", expanded=
 
 _s0_app_lbls = {
     "Aligned_Regime": "30W Regime",
+    "Stock_30W_Slope%": "30W Slope %",
     "Stock_30W_SMA": "30W SMA (₹)",
     "Stock_30W_Dist%": "30W Dist %",
 }
@@ -692,6 +693,7 @@ with tab1:
         
         _s0_app_lbls = {
             "Aligned_Regime": "30W Regime",
+            "Stock_30W_Slope%": "30W Slope %",
             "Stock_30W_SMA": "30W SMA (₹)",
             "Stock_30W_Dist%": "30W Dist %",
         }
@@ -731,7 +733,7 @@ with tab1:
         if sv1_view_mode == "📱 Signal Cards":
             ui_theme.render_signal_cards_grid(bull_df, max_cards=25)
         elif sv1_view_mode == "📋 Compact (6 Cols)":
-            _b_cols = [c for c in ["Symbol", "LTP (₹)", "Day Chg %", "30W Regime", "MTF Signal", "Target 1 [-0.272] (₹)"] if c in display_bull.columns]
+            _b_cols = [c for c in ["Symbol", "LTP (₹)", "30W Regime", "30W Slope %", "MTF Signal", "Target 1 [-0.272] (₹)"] if c in display_bull.columns]
             st.dataframe(
                 display_bull[_b_cols].style.format({k: v for k, v in _bull_fmt.items() if k in _b_cols}, na_rep="—"),
                 **get_width_kw(st.dataframe),
@@ -1264,10 +1266,14 @@ with tab3:
         cfg_app["OPEN_AT_R1_FILTER"] = g_flt
 
         # Evaluate against daily cache and hourly data
+        _s0_v1_active = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF"
+        _s0_v1_syms = set(master_df["Symbol"].astype(str).str.strip().str.upper()) if not master_df.empty else set()
         d_cache = meta.get("daily_cache", {})
         h_cache = st.session_state.get("hourly_cache_v2", {})
         mr1_rows = []
         for sym in selected_symbols:
+            if _s0_v1_active and str(sym).strip().upper() not in _s0_v1_syms:
+                continue
             df_d = d_cache.get(sym)
             if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
                 continue
@@ -1372,10 +1378,14 @@ with tab3:
         cfg_s1_app["OPEN_AT_S1_FILTER"] = s_flt
 
         # Evaluate against daily cache and hourly data
+        _s0_v1_active_s1 = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF"
+        _s0_v1_syms_s1 = set(master_df["Symbol"].astype(str).str.strip().str.upper()) if not master_df.empty else set()
         d_cache = meta.get("daily_cache", {})
         h_cache = st.session_state.get("hourly_cache_v2", {})
         ms1_rows = []
         for sym in selected_symbols:
+            if _s0_v1_active_s1 and str(sym).strip().upper() not in _s0_v1_syms_s1:
+                continue
             df_d = d_cache.get(sym)
             if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
                 continue
@@ -1491,6 +1501,10 @@ with tab3:
                 min_signals=app_min_sig,
                 enforce_sl_invalidation=app_enforce_sl
             )
+
+        if not app_lb_df.empty and dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF":
+            _s0_v1_bt_syms = set(master_df["Symbol"].astype(str).str.strip().str.upper()) if not master_df.empty else set()
+            app_lb_df = app_lb_df[app_lb_df["Ticker"].astype(str).str.strip().str.upper().isin(_s0_v1_bt_syms)].copy().reset_index(drop=True)
 
         if not app_lb_df.empty:
             tot_tested_app = len(app_lb_df)

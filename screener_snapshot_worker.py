@@ -57,7 +57,7 @@ def build_screener_snapshot_once(
     universe_symbols: Optional[List[str]] = None,
     timeframe: str = "5m",
     benchmark_key: str = "Nifty Total Market (750 Stocks proxy - Nifty 500)",
-    stage0_primary_regime: str = "Both",
+    stage0_primary_regime: str = "Bullish > 30W SMA",
     stage0_strict_align: bool = True,
     stage0_require_slope: bool = dual_30w_sma_gatekeeper_engine.DEFAULT_REQUIRE_SLOPE,
     stage0_slope_threshold_pct: float = dual_30w_sma_gatekeeper_engine.DEFAULT_SLOPE_THRESHOLD_PCT,

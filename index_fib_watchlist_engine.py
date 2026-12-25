@@ -476,6 +476,7 @@ def evaluate_index_universe_v2(
             "Index_30W_SMA": idx_30w["index_30w_sma"],
             "Index_30W_Dist%": idx_30w["index_30w_dist_pct"],
             "Index_30W_Slope": idx_30w["slope"],
+            "Index_30W_Slope%": idx_30w["slope_pct"],
             "Extended_Flag": idx_30w["extended_flag"],
             "Spot_Close": ltp,
             "Spot_Range_Pos": spot_range_pos,
@@ -910,7 +911,7 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
             symbol=sym,
             df_daily=df_d,
             sector_gates=sector_gates,
-            primary_regime=stage0_primary_regime if s0_active_t3 else "Both",
+            primary_regime=stage0_primary_regime if s0_active_t3 else "Bullish > 30W SMA",
             strict_sector_stock_align=stage0_strict_align,
             require_slope=stage0_require_slope,
             slope_threshold_pct=stage0_slope_threshold_pct,
@@ -925,6 +926,7 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
             "Aligned_Regime": s0_gate["aligned_regime"],
             "Stock_30W_SMA": s0_gate["stock_30w_sma"],
             "Stock_30W_Dist%": s0_gate["stock_30w_dist_pct"],
+            "Stock_30W_Slope%": s0_gate["stock_30w_slope_pct"],
             "Extended_Flag": s0_gate["extended_flag"],
             "Fib_Status": fib_status,
             "Primary_Setup": cat_tag,
@@ -938,7 +940,7 @@ def enrich_top3_heavyweights_with_fib_and_winrate(
 
     out = top3_df.copy()
     for col_name in [
-        "LTP", "Chg%", "Stage0_Passed", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Extended_Flag",
+        "LTP", "Chg%", "Stage0_Passed", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%", "Extended_Flag",
         "Fib_Status", "Primary_Setup",
         "Target 1 Hit Rate %", "Target 2 Hit Rate %", "Avg R:R (T1 & T2)",
         "Historical Setups", "Target 1 (₹)", "Target 2 (₹)"

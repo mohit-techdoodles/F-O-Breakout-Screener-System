@@ -259,7 +259,7 @@ def get_evaluated_indices_cached(
     keys_tuple: tuple,
     tf: str,
     b_key: str,
-    s0_regime: str = "Both",
+    s0_regime: str = "Bullish > 30W SMA",
     s0_slope: bool = True,
     s0_slope_thr: float = 0.25,
 ):
@@ -295,7 +295,7 @@ def get_top3_2y_hist_cached(syms_tuple: tuple):
 def get_sector_top3_enriched_cached(
     tf: str,
     b_key: str,
-    s0_regime: str = "Both",
+    s0_regime: str = "Bullish > 30W SMA",
     s0_strict: bool = True,
     s0_slope: bool = True,
     s0_slope_thr: float = 0.25,
@@ -892,6 +892,7 @@ def _render_tab1_index_categories():
                     "LTP": row.get("LTP", np.nan),
                     "Chg%": row.get("Chg%", np.nan),
                     "Aligned_Regime": row.get("Aligned_Regime", "N/A"),
+                    "Index_30W_Slope%": row.get("Index_30W_Slope%", np.nan),
                     "Index_30W_SMA": row.get("Index_30W_SMA", np.nan),
                     "Index_30W_Dist%": row.get("Index_30W_Dist%", np.nan),
                     "Target 1 Hit Rate %": row.get("Target 1 Hit Rate %", ""),
@@ -1009,6 +1010,7 @@ def _render_tab2_sector_top3():
         fmt_dict=fmt_top3,
         col_labels={
             "Aligned_Regime": "30W Regime",
+            "Stock_30W_Slope%": "30W Slope %",
             "Stock_30W_SMA": "30W SMA (₹)",
             "Stock_30W_Dist%": "30W Dist %",
         },

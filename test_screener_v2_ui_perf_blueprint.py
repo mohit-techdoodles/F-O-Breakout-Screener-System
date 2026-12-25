@@ -126,6 +126,7 @@ class TestScreenerV2UiUxPerfBlueprint(unittest.TestCase):
             res = ssw.build_screener_snapshot_once(
                 universe_symbols=["INFY", "SBIN", "TATASTEEL"],
                 timeframe="5m",
+                stage0_primary_regime="Both",
                 df_1y_override=df_1y,
                 df_intra_override=df_intra,
                 df_bench_override=d_bull,

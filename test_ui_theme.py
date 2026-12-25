@@ -226,8 +226,12 @@ ui_theme.render_empty_state_card("No Matches", "Relax Stage 0 Gate", icon="ðŸ›¡ï
 
         df = pd.DataFrame([{
             "Symbol": "TCS",
+            "LTP": 4100.0,
+            "Aligned_Regime": "Stage 2",
             "Master_Confluence_Score": 82.0,
             "Stock_30W_Dist%": 3.4,
+            "Stock_30W_Slope%": 1.45,
+            "Index_30W_Slope%": 0.95,
             "Plan_Entry": 4100.0,
         }])
         cfg = ui_theme.build_clean_column_config(df, existing_config={"Symbol": st.column_config.Column("Ticker", pinned=True)})
@@ -235,10 +239,16 @@ ui_theme.render_empty_state_card("No Matches", "Relax Stage 0 Gate", icon="ðŸ›¡ï
         self.assertEqual(cfg["Symbol"]["label"], "Ticker")
         self.assertEqual(cfg["Master_Confluence_Score"]["label"], "Score")
         self.assertEqual(cfg["Stock_30W_Dist%"]["label"], "30W Dist %")
+        self.assertEqual(cfg["Stock_30W_Slope%"]["label"], "30W Slope %")
+        self.assertEqual(cfg["Index_30W_Slope%"]["label"], "30W Slope %")
         self.assertEqual(cfg["Plan_Entry"]["label"], "Entry")
+
+        compact_lb = ui_theme.get_compact_table_columns("leaderboard", list(df.columns))
+        self.assertEqual(compact_lb, ["Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%", "Master_Confluence_Score", "Plan_Entry"])
 
         card_html = ui_theme.build_signal_card_html(df.iloc[0])
         self.assertIn("tradingview.com/chart/?symbol=NSE:TCS", card_html)
+        self.assertIn("Slope +1.45%", card_html)
 
         def _app():
             import ui_theme

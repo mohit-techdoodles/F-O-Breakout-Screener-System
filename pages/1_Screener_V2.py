@@ -708,7 +708,7 @@ def get_v2_data(
     d_cb=3,
     d_vm=1.5,
     d_max_h=8.0,
-    s0_regime="Both",
+    s0_regime="Bullish > 30W SMA",
     s0_strict=True,
     s0_slope=True,
     s0_slope_thr=0.25,
@@ -1270,6 +1270,23 @@ if base_meta.get("stage0_active"):
         f"(Short-circuited `{base_meta.get('stage0_skipped_0a', 0)}` by Sector 30W & `{base_meta.get('stage0_skipped_0b', 0)}` by Stock 30W before Stage 1 scans)."
     )
 
+_stage0_active_flag = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg["primary_regime"]) != "OFF"
+_stage0_ref_df = raw_df.copy() if not raw_df.empty else pd.DataFrame()
+_stage0_passed_syms = (
+    set(_stage0_ref_df["Symbol"].astype(str).str.strip().str.upper())
+    if (not _stage0_ref_df.empty and "Symbol" in _stage0_ref_df.columns)
+    else set()
+)
+
+
+def _filter_by_stage0_syms(df_in: pd.DataFrame | None, sym_col: str = "Symbol") -> pd.DataFrame:
+    """Enforce active Stage 0 30W SMA regime across standalone secondary scanners (H&S, 100 EMA, Monday R1/S1)."""
+    if df_in is None or df_in.empty:
+        return pd.DataFrame() if df_in is None else df_in.copy()
+    if not _stage0_active_flag or sym_col not in df_in.columns:
+        return df_in
+    return df_in[df_in[sym_col].astype(str).str.strip().str.upper().isin(_stage0_passed_syms)].copy().reset_index(drop=True)
+
 # Vectorized Filter Execution
 all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
     raw_df,
@@ -1619,7 +1636,7 @@ def render_funnel_and_leaderboard_fragment(df_full: pd.DataFrame, meta_info: Dic
     view_mode = st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0])
     if not top5_master_df.empty:
         lb_cols = [
-            "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
+            "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_SMA", "Stock_30W_Dist%",
             "Stock_30W_ATR_Mult", "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
             "Master_Confluence_Score", "Master_Direction",
             "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
@@ -1825,7 +1842,7 @@ with tab1:
             st.caption("Captures 1H Initial Balance at 10:15 AM IST, 15m Anchored VWAP from 09:15 AM, and evaluates Options A, B, and C.")
 
     mtf_cols = [
-        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_SMA", "Stock_30W_Dist%", "Stock_30W_Slope%",
+        "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_SMA", "Stock_30W_Dist%",
         "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
         "Parent_Sector", "Sector_30W_Regime", "Stage0_Matrix_Verdict", "Sector_Quadrant", "Sector_Breadth%",
         "PDH", "PDL", "IB_Close", "IB_High", "IB_Low",
@@ -1839,6 +1856,9 @@ with tab1:
     mtf_fmt = {
         "LTP": "₹{:.2f}",
         "Chg%": "{:+.2f}%",
+        "Stock_30W_Slope%": "{:+.2f}%",
+        "Stock_30W_SMA": "₹{:.2f}",
+        "Stock_30W_Dist%": "{:+.2f}%",
         "Sector_Breadth%": "{:.1f}%",
         "PDH": "₹{:.2f}",
         "PDL": "₹{:.2f}",
@@ -2595,6 +2615,7 @@ with tab3:
                     bt_min_sig,
                     bt_enforce_sl
                 )
+            leaderboard_df = _filter_by_stage0_syms(leaderboard_df, sym_col="Ticker")
 
             if not leaderboard_df.empty and not rot_summary_df.empty:
                 leaderboard_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
@@ -2788,6 +2809,7 @@ with tab_mon_r1_s1:
             tuple(selected_symbols),
             strict_date_arg,
         )
+        daily_open_df = _filter_by_stage0_syms(daily_open_df, sym_col="Symbol")
 
         above_cnt = int((daily_open_df["Bias"] == "ABOVE_DAILY_R1").sum()) if not daily_open_df.empty else 0
         below_cnt = int((daily_open_df["Bias"] == "BELOW_DAILY_S1").sum()) if not daily_open_df.empty else 0
@@ -2859,7 +2881,7 @@ with tab_mon_r1_s1:
                     else disp_cols
                 )
                 view_d_mon_tbl = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                    view_daily_mon[_dm_cols], source_df=all_df, currency="₹", fmt_dict=d_mon_fmt,
+                    view_daily_mon[_dm_cols], source_df=_stage0_ref_df if not _stage0_ref_df.empty else all_df, currency="₹", fmt_dict=d_mon_fmt,
                 )
                 st.dataframe(
                     view_d_mon_tbl.style.format({k: v for k, v in d_mon_fmt.items() if k in view_d_mon_tbl.columns}, na_rep="N/A"),
@@ -2916,6 +2938,7 @@ with tab_mon_r1_s1:
             gap_filter,
             strict_date_arg,
         )
+        mr1_df = _filter_by_stage0_syms(mr1_df, sym_col="Symbol")
 
         if not mr1_df.empty and not rot_summary_df.empty:
             mr1_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
@@ -2961,7 +2984,9 @@ with tab_mon_r1_s1:
                 "Risk_%": "{:.2f}%"
             }
             filtered_mr1_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(filtered_mr1, all_df),
+                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                    filtered_mr1, _stage0_ref_df if not _stage0_ref_df.empty else all_df
+                ),
                 currency="₹",
                 fmt_dict=mr1_fmt,
             )
@@ -3053,6 +3078,7 @@ with tab_mon_r1_s1:
             gap_filter_s1,
             strict_date_arg,
         )
+        ms1_df = _filter_by_stage0_syms(ms1_df, sym_col="Symbol")
 
         multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
         mon_date_lbl_s1 = ms1_df["Monday_Date"].iloc[0] if not ms1_df.empty else ("Today" if strict_today_only else "Latest Mon")
@@ -3089,7 +3115,9 @@ with tab_mon_r1_s1:
                 "Risk_%": "{:.2f}%"
             }
             filtered_ms1_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(filtered_ms1, all_df),
+                dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                    filtered_ms1, _stage0_ref_df if not _stage0_ref_df.empty else all_df
+                ),
                 currency="₹",
                 fmt_dict=ms1_fmt,
             )
@@ -3140,11 +3168,17 @@ with tab_mon_r1_s1:
             """)
 
     elif _mon_view == _mon_seg_opts[1]:
-        mr1_df = get_monday_r1_rejections_cached(
-            tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+        mr1_df = _filter_by_stage0_syms(
+            get_monday_r1_rejections_cached(
+                tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+            ),
+            sym_col="Symbol",
         )
-        ms1_df = get_monday_s1_bounces_cached(
-            tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+        ms1_df = _filter_by_stage0_syms(
+            get_monday_s1_bounces_cached(
+                tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
+            ),
+            sym_col="Symbol",
         )
         st.markdown("##### ⚡ Unified Strict Monday Open Matrix (R1 & S1 Qualifying Stocks)")
         show_open_only_unconfirmed = st.checkbox(
@@ -3155,10 +3189,13 @@ with tab_mon_r1_s1:
         )
 
         if show_open_only_unconfirmed:
-            comb_df = get_monday_open_r1_s1_raw_cached(
-                tuple(selected_symbols),
-                open_band_pct,
-                strict_date_arg,
+            comb_df = _filter_by_stage0_syms(
+                get_monday_open_r1_s1_raw_cached(
+                    tuple(selected_symbols),
+                    open_band_pct,
+                    strict_date_arg,
+                ),
+                sym_col="Symbol",
             )
             cm1, cm2, cm3 = st.columns(3)
             r1_open_cnt = int((comb_df["Level_Type"] == "Weekly R1").sum()) if not comb_df.empty else 0
@@ -3177,7 +3214,9 @@ with tab_mon_r1_s1:
                     "1H_Close": "₹{:.2f}",
                 }
                 comb_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(comb_df, all_df),
+                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                        comb_df, _stage0_ref_df if not _stage0_ref_df.empty else all_df
+                    ),
                     currency="₹",
                     fmt_dict=comb_fmt,
                 )
@@ -3240,7 +3279,9 @@ with tab_mon_r1_s1:
                     "Risk_%": "{:.2f}%",
                 }
                 unified_view = dual_30w_sma_gatekeeper_engine.attach_30w_columns_near_price(
-                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(unified_df, all_df),
+                    dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
+                        unified_df, _stage0_ref_df if not _stage0_ref_df.empty else all_df
+                    ),
                     currency="₹",
                     fmt_dict=uni_fmt,
                 )
@@ -3422,7 +3463,10 @@ with tab_fib:
                 get_classical_patterns_cached.clear()
 
         with st.spinner(f"Analyzing 1-Hour structural peaks, dynamic necklines & measured targets for {len(selected_symbols)} F&O symbols..."):
-            hs_raw_df = get_classical_patterns_cached(tuple(selected_symbols), hs_order)
+            hs_raw_df = _filter_by_stage0_syms(
+                get_classical_patterns_cached(tuple(selected_symbols), hs_order),
+                sym_col="Symbol",
+            )
 
         hs_filtered = hs_raw_df.copy() if not hs_raw_df.empty else pd.DataFrame()
         if not hs_filtered.empty:
@@ -3458,7 +3502,7 @@ with tab_fib:
             ]
             avail_hs_cols = [c for c in display_hs_cols if c in hs_filtered.columns]
             table_hs_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
-                hs_filtered[avail_hs_cols].copy(), all_df
+                hs_filtered[avail_hs_cols].copy(), _stage0_ref_df if not _stage0_ref_df.empty else all_df
             )
             hs_fmt = {
                 "Current_Price": "₹{:.2f}",
@@ -3555,12 +3599,15 @@ with tab_fib:
         lb_bars = 1 if "Today" in lookback_sessions else (3 if "Last 3" in lookback_sessions else 5)
 
         with st.spinner("Scanning 100-Day EMA Rejections and Fibonacci Confluences across F&O universe..."):
-            ema_results_df = get_ema_fib_confluence_cached(
-                tuple(selected_symbols),
-                touch_tol=touch_tol_pct / 100.0,
-                min_rvol=rvol_thresh,
-                min_wick_body=2.0,
-                lookback_bars=lb_bars
+            ema_results_df = _filter_by_stage0_syms(
+                get_ema_fib_confluence_cached(
+                    tuple(selected_symbols),
+                    touch_tol=touch_tol_pct / 100.0,
+                    min_rvol=rvol_thresh,
+                    min_wick_body=2.0,
+                    lookback_bars=lb_bars
+                ),
+                sym_col="Symbol",
             )
 
         # Apply user filters
@@ -3599,7 +3646,7 @@ with tab_fib:
             ]
             avail_cols = [c for c in disp_cols if c in filtered_ema_df.columns]
             tbl_df = dual_30w_sma_gatekeeper_engine.merge_stage0_columns_from_ref(
-                filtered_ema_df[avail_cols].copy(), all_df
+                filtered_ema_df[avail_cols].copy(), _stage0_ref_df if not _stage0_ref_df.empty else all_df
             )
             ema_fmt = {
                 "Close": "₹{:.2f}",
