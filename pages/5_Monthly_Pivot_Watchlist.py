@@ -529,6 +529,9 @@ if _p5_active == _p5_sections[0]:
 
     df_res = df_raw[df_raw["Is_Testing_Resistance"] | (df_raw["Zone_Category"] == "Zone_R1_R2")].copy()
     df_res = apply_common_filters(df_res)
+    df_res = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+        df_res, stage0_cfg_mp["primary_regime"], direction_cols=["Trigger_Signals"],
+    )
 
     if df_res.empty:
         st.info("No stocks currently testing Monthly R1 or R2 within the selected tolerance.")
@@ -578,6 +581,9 @@ elif _p5_active == _p5_sections[1]:
         df_raw["Is_Testing_Support"] | (df_raw["Zone_Category"] == "Zone_S1_S2") | df_raw["Has_S1_Trigger"]
     ].copy()
     df_sup = apply_common_filters(df_sup)
+    df_sup = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+        df_sup, stage0_cfg_mp["primary_regime"], direction_cols=["Trigger_Signals"],
+    )
 
     if df_sup.empty:
         st.info("No stocks currently testing Monthly S1 or S2 within the selected tolerance.")
@@ -685,7 +691,13 @@ elif _p5_active == _p5_sections[3]:
     st.markdown("### ⚡ Macro Range Breakouts & Breakdowns")
     st.markdown("Identifies extreme statistical expansion beyond Monthly R2 (Bullish Macro Breakout) or below Monthly S2 (Bearish Macro Breakdown).")
 
-    df_bo = df_raw[df_raw["Is_Macro_Breakout"] | df_raw["Is_Macro_Breakdown"]].copy()
+    _p5_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg_mp["primary_regime"])
+    if _p5_dir_bias == "BULL":
+        df_bo = df_raw[df_raw["Is_Macro_Breakout"] == True].copy()
+    elif _p5_dir_bias == "BEAR":
+        df_bo = df_raw[df_raw["Is_Macro_Breakdown"] == True].copy()
+    else:
+        df_bo = df_raw[df_raw["Is_Macro_Breakout"] | df_raw["Is_Macro_Breakdown"]].copy()
     df_bo = apply_common_filters(df_bo)
 
     if df_bo.empty:
@@ -754,6 +766,9 @@ else:
             df_trig = df_raw[df_raw["Has_Any_Trigger"] == True].copy()
 
         df_trig = apply_common_filters(df_trig)
+        df_trig = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+            df_trig, stage0_cfg_mp["primary_regime"], direction_cols=["Trigger_Signals"],
+        )
 
         if df_trig.empty:
             st.info("No stocks currently matching the selected Option A Monthly S1 / Pivot / R1 trigger criteria.")

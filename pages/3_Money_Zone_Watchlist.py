@@ -361,8 +361,19 @@ if base_meta.get("stage0_active"):
 # =====================================================================
 categories_data: Dict[int, Dict[str, Any]] = {}
 
+_mz_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg_mz["primary_regime"])
+_mz_s0_active = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_mz["primary_regime"]) != "OFF"
+_mz_s0_syms = set(raw_df["Symbol"].astype(str).str.strip().str.upper()) if not raw_df.empty else set()
+raw_df = dual_30w_sma_gatekeeper_engine.suppress_opposite_direction_columns(
+    raw_df,
+    stage0_cfg_mz["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg_mz["bypass_early_dist"],
+)
+
 # 1. Core MTF Bullish Breakouts (LTP > Yesterday's VAH + MTF Confluence)
-mask_1 = (raw_df.get("Bullish_Breakout", False) == True) | ((raw_df["LTP"] > raw_df["PD_VAH"]) & raw_df.get("MTF_Bullish", False))
+mask_1 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (
+    (raw_df.get("Bullish_Breakout", False) == True) | ((raw_df["LTP"] > raw_df["PD_VAH"]) & raw_df.get("MTF_Bullish", False))
+)
 df_cat1 = raw_df[mask_1].copy().sort_values(by="Dist_52W_High%", ascending=False).reset_index(drop=True)
 categories_data[1] = {
     "num": 1,
@@ -382,7 +393,9 @@ categories_data[1] = {
 }
 
 # 2. Core MTF Bearish Breakdowns (LTP < Yesterday's VAL + MTF Confluence)
-mask_2 = (raw_df.get("Bearish_Breakdown", False) == True) | ((raw_df["LTP"] < raw_df["PD_VAL"]) & raw_df.get("MTF_Bearish", False))
+mask_2 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BULL" else (
+    (raw_df.get("Bearish_Breakdown", False) == True) | ((raw_df["LTP"] < raw_df["PD_VAL"]) & raw_df.get("MTF_Bearish", False))
+)
 df_cat2 = raw_df[mask_2].copy().sort_values(by="Dist_52W_Low%", ascending=True).reset_index(drop=True)
 categories_data[2] = {
     "num": 2,
@@ -402,7 +415,7 @@ categories_data[2] = {
 }
 
 # 3. 1H Initial Balance (IB) Range Breakouts (> 10:15 AM High)
-mask_3 = raw_df["LTP"] > raw_df["IB_High"]
+mask_3 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (raw_df["LTP"] > raw_df["IB_High"])
 df_cat3 = raw_df[mask_3].copy().sort_values(by="Symbol").reset_index(drop=True)
 categories_data[3] = {
     "num": 3,
@@ -422,7 +435,7 @@ categories_data[3] = {
 }
 
 # 4. 1H Initial Balance (IB) Range Breakdowns (< 10:15 AM Low)
-mask_4 = raw_df["LTP"] < raw_df["IB_Low"]
+mask_4 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BULL" else (raw_df["LTP"] < raw_df["IB_Low"])
 df_cat4 = raw_df[mask_4].copy().sort_values(by="Symbol").reset_index(drop=True)
 categories_data[4] = {
     "num": 4,
@@ -482,7 +495,7 @@ categories_data[6] = {
 }
 
 # 7. Trend Continuation (Higher Upcoming CPR & POC)
-mask_7 = raw_df.get("Setup_Trend_Cont", False) == True
+mask_7 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (raw_df.get("Setup_Trend_Cont", False) == True)
 df_cat7 = raw_df[mask_7].copy().sort_values(by="Symbol").reset_index(drop=True)
 categories_data[7] = {
     "num": 7,
@@ -502,7 +515,7 @@ categories_data[7] = {
 }
 
 # 8. Camarilla Level Alignment (H4 ≈ VAH ±0.2%)
-mask_8 = raw_df.get("Setup_Cam_Align", False) == True
+mask_8 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (raw_df.get("Setup_Cam_Align", False) == True)
 df_cat8 = raw_df[mask_8].copy().sort_values(by="Symbol").reset_index(drop=True)
 categories_data[8] = {
     "num": 8,
@@ -562,7 +575,7 @@ categories_data[10] = {
 }
 
 # 11. Derivatives 1D Long Buildup (Price Up + OI Up)
-mask_11 = raw_df.get("OI_Buildup", "") == "Long Buildup"
+mask_11 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (raw_df.get("OI_Buildup", "") == "Long Buildup")
 df_cat11 = raw_df[mask_11].copy().sort_values(by="OI_Change%", ascending=False).reset_index(drop=True)
 categories_data[11] = {
     "num": 11,
@@ -582,7 +595,7 @@ categories_data[11] = {
 }
 
 # 12. Derivatives 1D Short Covering (Price Up + OI Down)
-mask_12 = raw_df.get("OI_Buildup", "") == "Short Covering"
+mask_12 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BEAR" else (raw_df.get("OI_Buildup", "") == "Short Covering")
 df_cat12 = raw_df[mask_12].copy().sort_values(by="Chg%", ascending=False).reset_index(drop=True)
 categories_data[12] = {
     "num": 12,
@@ -602,7 +615,7 @@ categories_data[12] = {
 }
 
 # 13. Derivatives 1D Short Buildup (Price Down + OI Up)
-mask_13 = raw_df.get("OI_Buildup", "") == "Short Buildup"
+mask_13 = pd.Series(False, index=raw_df.index) if _mz_dir_bias == "BULL" else (raw_df.get("OI_Buildup", "") == "Short Buildup")
 df_cat13 = raw_df[mask_13].copy().sort_values(by="OI_Change%", ascending=False).reset_index(drop=True)
 categories_data[13] = {
     "num": 13,
@@ -644,7 +657,11 @@ categories_data[14] = {
 # 15. Exact .70 / .75 Decimal Tick Precision (Spot & Future)
 raw_df = ensure_decimal_columns(raw_df)
 mask_15 = raw_df["Has_Exact_Decimal_70_75"] if "Has_Exact_Decimal_70_75" in raw_df.columns else pd.Series(False, index=raw_df.index)
-df_cat15 = raw_df[mask_15].copy().reset_index(drop=True)
+df_cat15 = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+    raw_df[mask_15].copy().reset_index(drop=True),
+    stage0_cfg_mz["primary_regime"],
+    direction_cols=["One_Hour_Break_Status"],
+)
 categories_data[15] = {
     "num": 15,
     "icon": "🪙",
@@ -673,25 +690,28 @@ categories_data[15] = {
 # 16. Monday Weekly R1 1st-Hour Rejection & Resistance Confluences
 mr1_records = []
 d_1y_dict = base_meta.get("daily_cache") or get_daily_1y_data_cached(selected_symbols) or {}
-for sym in selected_symbols:
-    df_d = d_1y_dict.get(sym)
-    if df_d is not None and isinstance(df_d, pd.DataFrame) and len(df_d) >= 200:
-        df_1h = st.session_state.get("hourly_cache_v2", {}).get(sym)
-        if df_1h is not None and isinstance(df_1h, pd.DataFrame) and not df_1h.empty:
-            res = monday_r1_rejection_scanner.scan_monday_r1_from_data(sym, df_d, df_1h)
-            if res is not None:
-                mr1_records.append({
-                    "Symbol": res["symbol"],
-                    "LTP": res["1h_close"],
-                    "Weekly_R1": res["weekly_r1"],
-                    "1H_High": res["1h_high"],
-                    "Entry_Trigger": res["entry_trigger_below"],
-                    "Stop_Loss": res["stop_loss_above"],
-                    "Risk_%": res["risk_pct"],
-                    "Confluences": res["confluence_count"],
-                    "Overlapping_Levels": res["confluences_str"],
-                    "Pattern": res["pattern_tag"]
-                })
+if _mz_dir_bias != "BULL":
+    for sym in selected_symbols:
+        if _mz_s0_active and str(sym).strip().upper() not in _mz_s0_syms:
+            continue
+        df_d = d_1y_dict.get(sym)
+        if df_d is not None and isinstance(df_d, pd.DataFrame) and len(df_d) >= 200:
+            df_1h = st.session_state.get("hourly_cache_v2", {}).get(sym)
+            if df_1h is not None and isinstance(df_1h, pd.DataFrame) and not df_1h.empty:
+                res = monday_r1_rejection_scanner.scan_monday_r1_from_data(sym, df_d, df_1h)
+                if res is not None:
+                    mr1_records.append({
+                        "Symbol": res["symbol"],
+                        "LTP": res["1h_close"],
+                        "Weekly_R1": res["weekly_r1"],
+                        "1H_High": res["1h_high"],
+                        "Entry_Trigger": res["entry_trigger_below"],
+                        "Stop_Loss": res["stop_loss_above"],
+                        "Risk_%": res["risk_pct"],
+                        "Confluences": res["confluence_count"],
+                        "Overlapping_Levels": res["confluences_str"],
+                        "Pattern": res["pattern_tag"]
+                    })
 df_cat16 = pd.DataFrame(mr1_records) if mr1_records else pd.DataFrame(columns=[
     "Symbol", "LTP", "Weekly_R1", "1H_High", "Entry_Trigger", "Stop_Loss", "Risk_%", "Confluences", "Overlapping_Levels", "Pattern"
 ])
@@ -715,25 +735,28 @@ categories_data[16] = {
 
 # 17. Monday Weekly S1 1st-Hour Support Bounce & Confluences
 ms1_records = []
-for sym in selected_symbols:
-    df_d = d_1y_dict.get(sym)
-    if df_d is not None and isinstance(df_d, pd.DataFrame) and len(df_d) >= 200:
-        df_1h = st.session_state.get("hourly_cache_v2", {}).get(sym)
-        if df_1h is not None and isinstance(df_1h, pd.DataFrame) and not df_1h.empty:
-            res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h)
-            if res is not None:
-                ms1_records.append({
-                    "Symbol": res["symbol"],
-                    "LTP": res["1h_close"],
-                    "Weekly_S1": res["weekly_s1"],
-                    "1H_Low": res["1h_low"],
-                    "Entry_Trigger": res["entry_trigger_above"],
-                    "Stop_Loss": res["stop_loss_below"],
-                    "Risk_%": res["risk_pct"],
-                    "Confluences": res["confluence_count"],
-                    "Overlapping_Levels": res["confluences_str"],
-                    "Pattern": res["pattern_tag"]
-                })
+if _mz_dir_bias != "BEAR":
+    for sym in selected_symbols:
+        if _mz_s0_active and str(sym).strip().upper() not in _mz_s0_syms:
+            continue
+        df_d = d_1y_dict.get(sym)
+        if df_d is not None and isinstance(df_d, pd.DataFrame) and len(df_d) >= 200:
+            df_1h = st.session_state.get("hourly_cache_v2", {}).get(sym)
+            if df_1h is not None and isinstance(df_1h, pd.DataFrame) and not df_1h.empty:
+                res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h)
+                if res is not None:
+                    ms1_records.append({
+                        "Symbol": res["symbol"],
+                        "LTP": res["1h_close"],
+                        "Weekly_S1": res["weekly_s1"],
+                        "1H_Low": res["1h_low"],
+                        "Entry_Trigger": res["entry_trigger_above"],
+                        "Stop_Loss": res["stop_loss_below"],
+                        "Risk_%": res["risk_pct"],
+                        "Confluences": res["confluence_count"],
+                        "Overlapping_Levels": res["confluences_str"],
+                        "Pattern": res["pattern_tag"]
+                    })
 df_cat17 = pd.DataFrame(ms1_records) if ms1_records else pd.DataFrame(columns=[
     "Symbol", "LTP", "Weekly_S1", "1H_Low", "Entry_Trigger", "Stop_Loss", "Risk_%", "Confluences", "Overlapping_Levels", "Pattern"
 ])

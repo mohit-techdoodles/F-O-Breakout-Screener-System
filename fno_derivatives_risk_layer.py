@@ -330,7 +330,10 @@ def enrich_fno_risk_layer(
     }
 
 
-def compute_confluence_score_and_plan(row: pd.Series) -> Dict[str, Any]:
+def compute_confluence_score_and_plan(
+    row: pd.Series,
+    forced_direction: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Computes a deterministic 0-100 Composite Confluence Score (`Confluence_Score`)
     plus actionable Trade Plan (`Direction`, `Plan_Entry`, `Plan_SL`, `Plan_T1`, `Plan_T2`,
@@ -399,7 +402,9 @@ def compute_confluence_score_and_plan(row: pd.Series) -> Dict[str, Any]:
     bear_votes = int(mtf_bear) + int(opt_bear) + int(bool(row.get("Is_Golden_Pivot_Bearish", False))) + int(bool(row.get("Is_Short_Buildup_2D", False))) + int(bool(row.get("Is_RS_Underperforming", False))) + (2 if bool(row.get("Stage3_Active", False)) else 0)
     chg_pct = float(row.get("Chg%", 0.0)) if pd.notna(row.get("Chg%", 0.0)) else 0.0
 
-    if bull_votes > bear_votes:
+    if forced_direction in ("BULLISH", "BEARISH"):
+        direction = forced_direction
+    elif bull_votes > bear_votes:
         direction = "BULLISH"
     elif bear_votes > bull_votes:
         direction = "BEARISH"
@@ -485,6 +490,8 @@ def enrich_screener_v2_with_risk_layer(
     ivp_high: float = IVP_HIGH_THRESHOLD,
     market_breadth_info: Optional[Dict[str, Any]] = None,
     override_breadth_throttle: bool = False,
+    stage0_primary_regime: str = "Off",
+    bypass_stage3_early_dist: bool = False,
 ) -> pd.DataFrame:
     """
     Enriches a Screener V2 DataFrame with Confluence Scores (Freshness bonus &
@@ -512,9 +519,17 @@ def enrich_screener_v2_with_risk_layer(
     series_list, ivps, ivp_tags = [], [], []
     in_bans, actionables, lot_list, risk_lot_list, rec_lots_list, sizing_list = [], [], [], [], [], []
 
+    import dual_30w_sma_gatekeeper_engine
+
+    _s0_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_primary_regime)
     for _, row in out.iterrows():
         sym = str(row.get("Symbol", "")).replace(".NS", "").strip().upper()
-        plan = compute_confluence_score_and_plan(row)
+        _forced_dir: Optional[str] = None
+        if _s0_bias == "BULL" and not (bypass_stage3_early_dist and bool(row.get("Stage3_Active", False))):
+            _forced_dir = "BULLISH"
+        elif _s0_bias == "BEAR":
+            _forced_dir = "BEARISH"
+        plan = compute_confluence_score_and_plan(row, forced_direction=_forced_dir)
         sym_daily = d_cache.get(sym)
         ivp_val = compute_hvp_252(sym_daily)
         lot_sz = int(l_map.get(sym, 250))

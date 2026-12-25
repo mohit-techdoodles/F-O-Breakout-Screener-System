@@ -522,9 +522,15 @@ all_df, bull_df, bear_df, meta = apply_screener_filters(
 )
 
 # Extract squeezing & MTF stocks
+_s0_v1_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg_v1["primary_regime"])
+if _s0_v1_dir_bias == "BULL":
+    bear_df = bear_df.iloc[0:0].copy()
+elif _s0_v1_dir_bias == "BEAR":
+    bull_df = bull_df.iloc[0:0].copy()
+
 squeeze_df = all_df[all_df["BB_Is_Squeezing"]].sort_values(by="BB_Bandwidth%", ascending=True).copy()
-mtf_bull_df = all_df[all_df["MTF_Bullish"]].sort_values(by="Dist_VWAP%", ascending=False).copy()
-mtf_bear_df = all_df[all_df["MTF_Bearish"]].sort_values(by="Dist_VWAP%", ascending=True).copy()
+mtf_bull_df = pd.DataFrame() if _s0_v1_dir_bias == "BEAR" else all_df[all_df["MTF_Bullish"]].sort_values(by="Dist_VWAP%", ascending=False).copy()
+mtf_bear_df = pd.DataFrame() if _s0_v1_dir_bias == "BULL" else all_df[all_df["MTF_Bearish"]].sort_values(by="Dist_VWAP%", ascending=True).copy()
 mtf_total_count = len(mtf_bull_df) + len(mtf_bear_df)
 
 # Top Hero KPI Row (4 Clean Primary Metrics)
@@ -1271,39 +1277,42 @@ with tab3:
         d_cache = meta.get("daily_cache", {})
         h_cache = st.session_state.get("hourly_cache_v2", {})
         mr1_rows = []
-        for sym in selected_symbols:
-            if _s0_v1_active and str(sym).strip().upper() not in _s0_v1_syms:
-                continue
-            df_d = d_cache.get(sym)
-            if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
-                continue
-            df_1h = h_cache.get(sym)
-            if df_1h is None or not isinstance(df_1h, pd.DataFrame) or df_1h.empty:
-                try:
-                    yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
-                    df_1h = yf.download(yf_sym, period="14d", interval="60m", auto_adjust=True, progress=False)
-                    if "hourly_cache_v2" not in st.session_state:
-                        st.session_state["hourly_cache_v2"] = {}
-                    st.session_state["hourly_cache_v2"][sym] = df_1h
-                except Exception:
+        if _s0_v1_dir_bias == "BULL":
+            st.info("🛡️ **Hidden under Stage 0 (`Bullish > 30W SMA`):** Monday Weekly R1 Rejections are Short setups. Switch Primary Regime to `Bearish < 30W SMA` or `Both` to scan R1 Shorts.")
+        else:
+            for sym in selected_symbols:
+                if _s0_v1_active and str(sym).strip().upper() not in _s0_v1_syms:
                     continue
-            res = monday_r1_rejection_scanner.scan_monday_r1_from_data(sym, df_d, df_1h, cfg_app)
-            if res is not None:
-                mr1_rows.append({
-                    "Symbol": res["symbol"],
-                    "Monday_Date": res["monday_date"],
-                    "Weekly_R1": res["weekly_r1"],
-                    "1H_Open": res["1h_open"],
-                    "1H_High": res["1h_high"],
-                    "1H_Low": res["1h_low"],
-                    "1H_Close": res["1h_close"],
-                    "Entry_Trigger": res["entry_trigger_below"],
-                    "Stop_Loss": res["stop_loss_above"],
-                    "Risk_%": res["risk_pct"],
-                    "Confluences": res["confluence_count"],
-                    "Overlapping_Levels": res["confluences_str"],
-                    "Pattern": res["pattern_tag"]
-                })
+                df_d = d_cache.get(sym)
+                if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
+                    continue
+                df_1h = h_cache.get(sym)
+                if df_1h is None or not isinstance(df_1h, pd.DataFrame) or df_1h.empty:
+                    try:
+                        yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
+                        df_1h = yf.download(yf_sym, period="14d", interval="60m", auto_adjust=True, progress=False)
+                        if "hourly_cache_v2" not in st.session_state:
+                            st.session_state["hourly_cache_v2"] = {}
+                        st.session_state["hourly_cache_v2"][sym] = df_1h
+                    except Exception:
+                        continue
+                res = monday_r1_rejection_scanner.scan_monday_r1_from_data(sym, df_d, df_1h, cfg_app)
+                if res is not None:
+                    mr1_rows.append({
+                        "Symbol": res["symbol"],
+                        "Monday_Date": res["monday_date"],
+                        "Weekly_R1": res["weekly_r1"],
+                        "1H_Open": res["1h_open"],
+                        "1H_High": res["1h_high"],
+                        "1H_Low": res["1h_low"],
+                        "1H_Close": res["1h_close"],
+                        "Entry_Trigger": res["entry_trigger_below"],
+                        "Stop_Loss": res["stop_loss_above"],
+                        "Risk_%": res["risk_pct"],
+                        "Confluences": res["confluence_count"],
+                        "Overlapping_Levels": res["confluences_str"],
+                        "Pattern": res["pattern_tag"]
+                    })
 
         if mr1_rows:
             mr1_app_df = pd.DataFrame(mr1_rows).sort_values(by=["Confluences", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
@@ -1383,39 +1392,42 @@ with tab3:
         d_cache = meta.get("daily_cache", {})
         h_cache = st.session_state.get("hourly_cache_v2", {})
         ms1_rows = []
-        for sym in selected_symbols:
-            if _s0_v1_active_s1 and str(sym).strip().upper() not in _s0_v1_syms_s1:
-                continue
-            df_d = d_cache.get(sym)
-            if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
-                continue
-            df_1h = h_cache.get(sym)
-            if df_1h is None or not isinstance(df_1h, pd.DataFrame) or df_1h.empty:
-                try:
-                    yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
-                    df_1h = yf.download(yf_sym, period="14d", interval="60m", auto_adjust=True, progress=False)
-                    if "hourly_cache_v2" not in st.session_state:
-                        st.session_state["hourly_cache_v2"] = {}
-                    st.session_state["hourly_cache_v2"][sym] = df_1h
-                except Exception:
+        if _s0_v1_dir_bias == "BEAR":
+            st.info("🛡️ **Hidden under Stage 0 (`Bearish < 30W SMA`):** Monday Weekly S1 Bounces are Long setups. Switch Primary Regime to `Bullish > 30W SMA` or `Both` to scan S1 Bounces.")
+        else:
+            for sym in selected_symbols:
+                if _s0_v1_active_s1 and str(sym).strip().upper() not in _s0_v1_syms_s1:
                     continue
-            res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h, cfg_s1_app)
-            if res is not None:
-                ms1_rows.append({
-                    "Symbol": res["symbol"],
-                    "Monday_Date": res["monday_date"],
-                    "Weekly_S1": res["weekly_s1"],
-                    "1H_Open": res["1h_open"],
-                    "1H_High": res["1h_high"],
-                    "1H_Low": res["1h_low"],
-                    "1H_Close": res["1h_close"],
-                    "Entry_Trigger": res["entry_trigger_above"],
-                    "Stop_Loss": res["stop_loss_below"],
-                    "Risk_%": res["risk_pct"],
-                    "Confluences": res["confluence_count"],
-                    "Overlapping_Levels": res["confluences_str"],
-                    "Pattern": res["pattern_tag"]
-                })
+                df_d = d_cache.get(sym)
+                if df_d is None or not isinstance(df_d, pd.DataFrame) or len(df_d) < 200:
+                    continue
+                df_1h = h_cache.get(sym)
+                if df_1h is None or not isinstance(df_1h, pd.DataFrame) or df_1h.empty:
+                    try:
+                        yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
+                        df_1h = yf.download(yf_sym, period="14d", interval="60m", auto_adjust=True, progress=False)
+                        if "hourly_cache_v2" not in st.session_state:
+                            st.session_state["hourly_cache_v2"] = {}
+                        st.session_state["hourly_cache_v2"][sym] = df_1h
+                    except Exception:
+                        continue
+                res = monday_s1_bounce_scanner.scan_monday_s1_from_data(sym, df_d, df_1h, cfg_s1_app)
+                if res is not None:
+                    ms1_rows.append({
+                        "Symbol": res["symbol"],
+                        "Monday_Date": res["monday_date"],
+                        "Weekly_S1": res["weekly_s1"],
+                        "1H_Open": res["1h_open"],
+                        "1H_High": res["1h_high"],
+                        "1H_Low": res["1h_low"],
+                        "1H_Close": res["1h_close"],
+                        "Entry_Trigger": res["entry_trigger_above"],
+                        "Stop_Loss": res["stop_loss_below"],
+                        "Risk_%": res["risk_pct"],
+                        "Confluences": res["confluence_count"],
+                        "Overlapping_Levels": res["confluences_str"],
+                        "Pattern": res["pattern_tag"]
+                    })
 
         if ms1_rows:
             ms1_app_df = pd.DataFrame(ms1_rows).sort_values(by=["Confluences", "Risk_%"], ascending=[False, True]).reset_index(drop=True)
@@ -1502,7 +1514,10 @@ with tab3:
                 enforce_sl_invalidation=app_enforce_sl
             )
 
-        if not app_lb_df.empty and dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF":
+        if _s0_v1_dir_bias == "BULL":
+            app_lb_df = pd.DataFrame()
+            st.info("🛡️ **Hidden under Stage 0 (`Bullish > 30W SMA`):** Monday 1H Red Candle Short Follow-Through Backtest is hidden while Stage 0 is Bullish.")
+        elif not app_lb_df.empty and dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg_v1["primary_regime"]) != "OFF":
             _s0_v1_bt_syms = set(master_df["Symbol"].astype(str).str.strip().str.upper()) if not master_df.empty else set()
             app_lb_df = app_lb_df[app_lb_df["Ticker"].astype(str).str.strip().str.upper().isin(_s0_v1_bt_syms)].copy().reset_index(drop=True)
 

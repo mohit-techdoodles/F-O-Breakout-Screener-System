@@ -329,6 +329,111 @@ class TestNearPriceAndPage7Index30W(unittest.TestCase):
         self.assertEqual(bear_df["Symbol"].tolist(), ["TATASTEEL"])
         self.assertLess(float(bear_df["Stock_30W_Slope%"].iloc[0]), 0.0)
 
+    def test_directional_suppression_and_scanner_filtering_both_ways(self):
+        import fno_derivatives_risk_layer as fno
+        import master_confluence_dedup as mcd
+
+        # Verify classify_setup_direction_text distinguishes compound/nuanced phrases cleanly
+        self.assertEqual(d30w.classify_setup_direction_text("Short Covering"), "BULL")
+        self.assertEqual(d30w.classify_setup_direction_text("Bullish Wick Rejection (0.618)"), "BULL")
+        self.assertEqual(d30w.classify_setup_direction_text("🟢 Monthly S1 Support Bounce"), "BULL")
+        self.assertEqual(d30w.classify_setup_direction_text("ABOVE_DAILY_R1"), "BULL")
+        self.assertEqual(d30w.classify_setup_direction_text("Short Buildup"), "BEAR")
+        self.assertEqual(d30w.classify_setup_direction_text("Bearish Wick Rejection (0.618)"), "BEAR")
+        self.assertEqual(d30w.classify_setup_direction_text("🔴 Monthly R1 Rejection / Test"), "BEAR")
+        self.assertEqual(d30w.classify_setup_direction_text("BELOW_DAILY_S1"), "BEAR")
+
+        # H&S & 100-EMA style Direction filtering (BULL -> Bullish only; BEAR -> Bearish only; Both -> both)
+        mixed_setups = pd.DataFrame([
+            {"Symbol": "INFY", "Direction": "BULLISH"},
+            {"Symbol": "TCS", "Direction": "BEARISH"},
+        ])
+        bull_only = d30w.filter_df_by_regime_direction(
+            mixed_setups, "Bullish > 30W SMA", direction_cols=["Direction"], allow_neutral=False
+        )
+        self.assertEqual(bull_only["Symbol"].tolist(), ["INFY"])
+
+        bear_only = d30w.filter_df_by_regime_direction(
+            mixed_setups, "Bearish < 30W SMA", direction_cols=["Direction"], allow_neutral=False
+        )
+        self.assertEqual(bear_only["Symbol"].tolist(), ["TCS"])
+
+        both_kept = d30w.filter_df_by_regime_direction(
+            mixed_setups, "Both", direction_cols=["Direction"], allow_neutral=False
+        )
+        self.assertEqual(both_kept["Symbol"].tolist(), ["INFY", "TCS"])
+
+        # suppress_opposite_direction_columns + Risk + Master Confluence clamping
+        sample = pd.DataFrame([
+            {
+                "Symbol": "INFY", "LTP": 1500.0, "Chg%": -0.3,
+                "MTF_Bullish": False, "MTF_Bearish": True, "MTF_Signal": "🔴 Bearish Breakdown",
+                "Bearish_Breakdown": True, "Bullish_Breakout": False,
+                "Opt_A_Bull": False, "Opt_A_Bear": True,
+                "Is_Golden_Pivot_Bullish": False, "Is_Golden_Pivot_Bearish": True,
+                "Is_Camarilla_Trap_Bull": False, "Is_Camarilla_Trap_Bear": True,
+                "Is_Macro_Anchor_Bull": False, "Is_Macro_Anchor_Bear": True,
+                "Is_Inside_Week_GP_Bull": False, "Is_Inside_Week_GP_Bear": True,
+                "Cluster_Bias": "🔴 Bearish (< Cluster)", "Is_Cluster_Active": True,
+                "Rejection_Tag": "Bearish Wick Rejection (0.618)", "Is_Fib_Rejection": True,
+                "Darvas_State_D": "BREAKDOWN", "Darvas_Any_Breakdown": True, "Darvas_Any_Breakout": False,
+                "BB_KC_Alert_D": "BEAR_SQUEEZE_FIRE", "BB_KC_Fire_Any": True,
+                "Stage3_Active": True, "Stage3_Mode": "MODE_A_IMMEDIATE",
+                "OI_Buildup": "Short Buildup", "Swing_High_1H": 1520.0, "Swing_Low_1H": 1480.0,
+            }
+        ])
+        sup_bull = d30w.suppress_opposite_direction_columns(sample, "Bullish > 30W SMA", bypass_stage3_early_dist=False)
+        self.assertFalse(bool(sup_bull["MTF_Bearish"].iloc[0]))
+        self.assertFalse(bool(sup_bull["Bearish_Breakdown"].iloc[0]))
+        self.assertFalse(bool(sup_bull["Is_Golden_Pivot_Bearish"].iloc[0]))
+        self.assertFalse(bool(sup_bull["Is_Cluster_Active"].iloc[0]))
+        self.assertFalse(bool(sup_bull["Is_Fib_Rejection"].iloc[0]))
+        self.assertFalse(bool(sup_bull["Stage3_Active"].iloc[0]))
+        self.assertFalse(bool(sup_bull["BB_KC_Fire_Any"].iloc[0]))
+        self.assertEqual(sup_bull["MTF_Signal"].iloc[0], "Neutral / Mixed")
+
+        risk_bull = fno.enrich_screener_v2_with_risk_layer(
+            sup_bull, daily_cache={}, ban_list=set(), lot_sizes={"INFY": 100},
+            trading_days_to_expiry=15, stage0_primary_regime="Bullish > 30W SMA", bypass_stage3_early_dist=False,
+        )
+        self.assertEqual(risk_bull["Risk_Direction"].iloc[0], "BULLISH")
+
+        mc_bull = mcd.enrich_master_confluence_df(
+            risk_bull, stage0_primary_regime="Bullish > 30W SMA", bypass_stage3_early_dist=False,
+        )
+        self.assertNotEqual(mc_bull["Master_Direction"].iloc[0], "SHORT")
+
+        # Symmetric opposite check: BEAR suppresses Bullish signals and keeps Stage 3 / Short signals
+        bull_sample = pd.DataFrame([
+            {
+                "Symbol": "TCS", "LTP": 3800.0, "Chg%": 0.4,
+                "MTF_Bullish": True, "MTF_Bearish": False, "MTF_Signal": "🟢 Bullish Breakout",
+                "Bullish_Breakout": True, "Bearish_Breakdown": False,
+                "Is_Golden_Pivot_Bullish": True, "Is_Golden_Pivot_Bearish": False,
+                "Is_Macro_Anchor_Bull": True, "Is_Macro_Anchor_Bear": False,
+                "Cluster_Bias": "🟢 Bullish (>= Cluster)", "Is_Cluster_Active": True,
+                "Rejection_Tag": "Bullish Wick Rejection (0.618)", "Is_Fib_Rejection": True,
+                "Darvas_State_D": "BREAKOUT", "Darvas_Any_Breakout": True, "Darvas_Any_Breakdown": False,
+                "BB_KC_Alert_D": "BULL_SQUEEZE_FIRE", "BB_KC_Fire_Any": True,
+                "Swing_High_1H": 3850.0, "Swing_Low_1H": 3760.0,
+            }
+        ])
+        sup_bear = d30w.suppress_opposite_direction_columns(bull_sample, "Bearish < 30W SMA")
+        self.assertFalse(bool(sup_bear["MTF_Bullish"].iloc[0]))
+        self.assertFalse(bool(sup_bear["Bullish_Breakout"].iloc[0]))
+        self.assertFalse(bool(sup_bear["Is_Golden_Pivot_Bullish"].iloc[0]))
+        self.assertFalse(bool(sup_bear["Is_Cluster_Active"].iloc[0]))
+        self.assertFalse(bool(sup_bear["Is_Fib_Rejection"].iloc[0]))
+        self.assertFalse(bool(sup_bear["Darvas_Any_Breakout"].iloc[0]))
+        self.assertFalse(bool(sup_bear["BB_KC_Fire_Any"].iloc[0]))
+        risk_bear = fno.enrich_screener_v2_with_risk_layer(
+            sup_bear, daily_cache={}, ban_list=set(), lot_sizes={"TCS": 100},
+            trading_days_to_expiry=15, stage0_primary_regime="Bearish < 30W SMA",
+        )
+        self.assertEqual(risk_bear["Risk_Direction"].iloc[0], "BEARISH")
+        mc_bear = mcd.enrich_master_confluence_df(risk_bear, stage0_primary_regime="Bearish < 30W SMA")
+        self.assertNotEqual(mc_bear["Master_Direction"].iloc[0], "LONG")
+
     def test_index_fib_and_index_tracker_30w_evaluation(self):
         import index_fib_watchlist_engine as ifw
         import index_tracker_engine as itk

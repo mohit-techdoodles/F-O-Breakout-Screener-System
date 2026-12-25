@@ -226,10 +226,16 @@ ui_theme.render_page_header(
 use_broad_s2 = ms2_mode.startswith("Broad")
 s2_col = "Is_Setup2_Broad" if use_broad_s2 else "Is_Setup2_Strict"
 
-df_s1 = _filter_search(df_raw[df_raw["Is_Setup1_Match"] == True])
-df_s2 = _filter_search(df_raw[df_raw[s2_col] == True])
+_p8_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg_mr2["primary_regime"])
+df_s1 = pd.DataFrame() if _p8_dir_bias == "BEAR" else _filter_search(df_raw[df_raw["Is_Setup1_Match"] == True])
+df_s2 = pd.DataFrame() if _p8_dir_bias == "BEAR" else _filter_search(df_raw[df_raw[s2_col] == True])
 mr2_close_cnt = int((df_raw["Is_Last_M_MR2_Close"] == True).sum())
 ms2_qual_cnt = int((df_raw["Is_MS2_Broad" if use_broad_s2 else "Is_Last_M_MS2_Close"] == True).sum())
+if _p8_dir_bias == "BEAR":
+    st.info(
+        "🛡️ **Hidden under Stage 0 (`Bearish < 30W SMA`):** Both MR2 + Weekly PP Continuation and MS2 + Weekly PP Reclaim "
+        "require `Daily Close >= Weekly Pivot (PP)` (Bullish setup). Switch Primary Regime to `Bullish > 30W SMA`, `Both`, or `Off` to view them."
+    )
 
 
 # ----------------- Top Summary KPIs (Responsive Bento Grid) -----------------

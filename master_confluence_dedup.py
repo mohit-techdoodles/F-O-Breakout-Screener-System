@@ -304,7 +304,11 @@ def compute_confluence_score(row: dict) -> int:
     return int(evaluate_master_confluence_row(row)["Master_Confluence_Score"])
 
 
-def enrich_master_confluence_df(df: pd.DataFrame) -> pd.DataFrame:
+def enrich_master_confluence_df(
+    df: pd.DataFrame,
+    stage0_primary_regime: str = "Off",
+    bypass_stage3_early_dist: bool = False,
+) -> pd.DataFrame:
     """Enrich Screener V2 DataFrame with Master Confluence columns."""
     if df is None or df.empty:
         out = pd.DataFrame() if df is None else df.copy()
@@ -318,12 +322,27 @@ def enrich_master_confluence_df(df: pd.DataFrame) -> pd.DataFrame:
                 out[col] = default
         return out
 
+    import dual_30w_sma_gatekeeper_engine
+
     out = df.copy()
     records = out.to_dict("records")
     evaluated = [evaluate_master_confluence_row(rec) for rec in records]
     eval_df = pd.DataFrame(evaluated, index=out.index)
     for col in eval_df.columns:
         out[col] = eval_df[col]
+
+    s0_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_primary_regime)
+    if s0_bias == "BULL":
+        s3_ok = (out["Stage3_Active"] == True) if ("Stage3_Active" in out.columns and bypass_stage3_early_dist) else pd.Series(False, index=out.index)
+        m_opp = (out["Master_Direction"] == "SHORT") & ~s3_ok
+        if m_opp.any():
+            out.loc[m_opp, "Master_Direction"] = "NEUTRAL"
+            out.loc[m_opp, "Master_Confluence_Score"] = 0
+    elif s0_bias == "BEAR":
+        m_opp = out["Master_Direction"] == "LONG"
+        if m_opp.any():
+            out.loc[m_opp, "Master_Direction"] = "NEUTRAL"
+            out.loc[m_opp, "Master_Confluence_Score"] = 0
     return out
 
 

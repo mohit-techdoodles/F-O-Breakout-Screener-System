@@ -382,6 +382,13 @@ if base_meta.get("stage0_active"):
 # =====================================================================
 categories_data: Dict[int, Dict[str, Any]] = {}
 
+_p2_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg_fib["primary_regime"])
+raw_df = dual_30w_sma_gatekeeper_engine.suppress_opposite_direction_columns(
+    raw_df,
+    stage0_cfg_fib["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg_fib["bypass_early_dist"],
+)
+
 # Pre-filter all 13 categories so we fetch 730d 1H + 3Y 1D data ONCE across unique qualifying symbols
 raw_masks = {
     1: raw_df.get("Is_Cluster_Active", False) == True,
@@ -395,7 +402,7 @@ raw_masks = {
     9: raw_df.get("Weekly_CPR_Squeeze_Active", False) == True,
     10: (raw_df.get("Is_Inside_Week_GP_Bull", False) == True) | (raw_df.get("Is_Inside_Week_GP_Bear", False) == True),
     11: (raw_df.get("Is_Long_Buildup_2D", False) == True) | (raw_df.get("Is_Short_Buildup_2D", False) == True),
-    12: raw_df.get("Is_RS_Outperforming", False) == True,
+    12: (raw_df.get("Is_RS_Outperforming", False) == True) if _p2_dir_bias != "BEAR" else pd.Series(False, index=raw_df.index),
     13: raw_df.get("Is_Coiled_Spring", False) == True,
 }
 

@@ -1712,3 +1712,193 @@ def add_slope_colored_30w_sma_ribbon(
             **trace_kw,
         )
     return fig
+
+
+def get_regime_direction_bias(primary_regime: str) -> str:
+    """Return 'BULL', 'BEAR', or 'ALL' for the active Stage 0 Primary Regime choice."""
+    mode = _normalize_primary_regime(primary_regime)
+    return mode if mode in ("BULL", "BEAR") else "ALL"
+
+
+def classify_setup_direction_text(text: Any) -> str:
+    """Classify a setup/signal label into 'BULL', 'BEAR', or 'NEUTRAL' unambiguously."""
+    if text is None or (isinstance(text, float) and np.isnan(text)):
+        return "NEUTRAL"
+    raw = str(text).strip()
+    if not raw or raw in ("—", "-", "None", "N/A", "NEUTRAL", "Neutral", "OK"):
+        return "NEUTRAL"
+    up = raw.upper()
+
+    if "SHORT COVERING" in up:
+        return "BULL"
+    if "SHORT BUILDUP" in up or "LONG UNWINDING" in up:
+        return "BEAR"
+    if any(tok in up for tok in (
+        "BULL", "LONG", "BUY", "ABOVE_DAILY_R1", "ABOVE R1", "ABOVE_R1",
+        "STACKED_UP", "RETEST_HOLD_LONG", "DARVAS_TRAP_LONG", "CROSS ABOVE",
+        "S1 BOUNCE", "S1 SUPPORT", "S1 RECLAIM", "OVERSOLD", "ACCUMULATION",
+        "ABSORPTION", "OUTPERFORM", "BLUE SKY", "WEEKLY S1",
+    )) or "🟢" in raw or "🚀" in raw:
+        return "BULL"
+    if any(tok in up for tok in (
+        "BEAR", "SHORT", "SELL", "BELOW_DAILY_S1", "BELOW S1", "BELOW_S1",
+        "BELOW S2", "BELOW_S2", "STACKED_DOWN", "RETEST_HOLD_SHORT", "DARVAS_TRAP_SHORT",
+        "CROSS BELOW", "R1 REJECTION", "MONTHLY R1 REJECTION", "OVERBOUGHT",
+        "DISTRIBUTION", "SUPPLY", "UNDERPERFORM", "BREAKDOWN", "WEEKLY R1",
+    )) or "🔴" in raw or "🔻" in raw:
+        return "BEAR"
+    if "BREAKOUT" in up:
+        return "BULL"
+    return "NEUTRAL"
+
+
+def filter_df_by_regime_direction(
+    df: Optional[pd.DataFrame],
+    primary_regime: str,
+    direction_cols: Optional[List[str]] = None,
+    allow_neutral: bool = True,
+    bull_flag_col: Optional[str] = None,
+    bear_flag_col: Optional[str] = None,
+) -> pd.DataFrame:
+    """Hide opposite-direction setups when Stage 0 Primary Regime is strictly BULL or BEAR."""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    bias = get_regime_direction_bias(primary_regime)
+    if bias == "ALL":
+        return df.copy()
+
+    if bull_flag_col and bear_flag_col and bull_flag_col in df.columns and bear_flag_col in df.columns:
+        flag_col = bull_flag_col if bias == "BULL" else bear_flag_col
+        return df[df[flag_col] == True].copy().reset_index(drop=True)
+
+    cols = [c for c in (direction_cols or []) if c in df.columns]
+    if not cols:
+        return df.copy()
+
+    keep_mask = []
+    for _, row in df.iterrows():
+        row_dir = "NEUTRAL"
+        for col in cols:
+            d = classify_setup_direction_text(row.get(col))
+            if d in ("BULL", "BEAR"):
+                row_dir = d
+                break
+        keep_mask.append(row_dir == bias or (allow_neutral and row_dir == "NEUTRAL"))
+
+    return df[pd.Series(keep_mask, index=df.index)].copy().reset_index(drop=True)
+
+
+_OPPOSITE_SUPPRESS_SPEC: Dict[str, Dict[str, Any]] = {
+    "BULL": {
+        "opp_dir": "BEAR",
+        "bool_cols": (
+            "Bearish_Breakdown", "MTF_Bearish", "Opt_A_Bear", "Opt_B_Bear", "Opt_C_Bear",
+            "Is_Golden_Pivot_Bearish", "Is_Camarilla_Trap_Bear", "Is_Prem_Disc_Overbought",
+            "Is_Macro_Anchor_Bear", "Is_Inside_Week_GP_Bear",
+            "Is_Bearish_High_Conviction", "Is_Short_Buildup_2D",
+            "Sector_Bear_Pass", "Darvas_Any_Breakdown",
+        ),
+        "pair_flags": (
+            ("Cluster_Bias", "Is_Cluster_Active"),
+            ("Ext_Setup_Tag", "Is_Ext_Breakout"),
+            ("Rejection_Tag", "Is_Fib_Rejection"),
+            ("Golden_Pivot_Tag", "Is_Golden_Pivot_Bearish"),
+            ("Camarilla_Trap_Tag", "Is_Camarilla_Trap_Bear"),
+            ("Macro_Anchor_Tag", "Is_Macro_Anchor_Bear"),
+        ),
+        "opp_retest": "RETEST_HOLD_SHORT",
+        "keep_fire": "BULL_SQUEEZE_FIRE",
+        "opp_fire": "BEAR_SQUEEZE_FIRE",
+    },
+    "BEAR": {
+        "opp_dir": "BULL",
+        "bool_cols": (
+            "Bullish_Breakout", "MTF_Bullish", "Opt_A_Bull", "Opt_B_Bull", "Opt_C_Bull",
+            "Is_Golden_Pivot_Bullish", "Is_Camarilla_Trap_Bull", "Is_Prem_Disc_Oversold",
+            "Is_Macro_Anchor_Bull", "Is_Inside_Week_GP_Bull",
+            "Is_Bullish_High_Conviction", "Is_Long_Buildup_2D",
+            "Sector_Bull_Pass", "Darvas_Any_Breakout",
+        ),
+        "pair_flags": (
+            ("Cluster_Bias", "Is_Cluster_Active"),
+            ("Ext_Setup_Tag", "Is_Ext_Breakout"),
+            ("Rejection_Tag", "Is_Fib_Rejection"),
+            ("Golden_Pivot_Tag", "Is_Golden_Pivot_Bullish"),
+            ("Camarilla_Trap_Tag", "Is_Camarilla_Trap_Bull"),
+            ("Macro_Anchor_Tag", "Is_Macro_Anchor_Bull"),
+        ),
+        "opp_retest": "RETEST_HOLD_LONG",
+        "keep_fire": "BEAR_SQUEEZE_FIRE",
+        "opp_fire": "BULL_SQUEEZE_FIRE",
+    },
+}
+
+
+def suppress_opposite_direction_columns(
+    df: Optional[pd.DataFrame],
+    primary_regime: str,
+    bypass_stage3_early_dist: bool = False,
+) -> pd.DataFrame:
+    """Zero out opposite-direction setup flags and text tags under strictly BULL or BEAR Stage 0."""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    bias = get_regime_direction_bias(primary_regime)
+    if bias not in _OPPOSITE_SUPPRESS_SPEC:
+        return df.copy()
+
+    out = df.copy()
+    spec = _OPPOSITE_SUPPRESS_SPEC[bias]
+    opp_dir = spec["opp_dir"]
+
+    for col in spec["bool_cols"]:
+        if col in out.columns:
+            out[col] = False
+
+    if bias == "BULL" and not bypass_stage3_early_dist:
+        for col in ("Stage3_Active", "Stage3_Mode_A", "Stage3_Mode_B", "Stage3_Wait_Retest"):
+            if col in out.columns:
+                out[col] = False
+        if "Stage3_Mode" in out.columns:
+            out["Stage3_Mode"] = "NONE"
+
+    for text_col, flag_col in spec["pair_flags"]:
+        if text_col in out.columns:
+            m_opp = out[text_col].map(classify_setup_direction_text) == opp_dir
+            if m_opp.any():
+                out.loc[m_opp, text_col] = "None"
+                if flag_col in out.columns:
+                    out.loc[m_opp, flag_col] = False
+
+    for col, repl in (
+        ("MTF_Signal", "Neutral / Mixed"),
+        ("Prem_Disc_Status", "Neutral"),
+        ("Inside_Week_GP_Status", "None"),
+        ("Swing_Setup_Tag", "Neutral"),
+        ("Darvas_Upgrade_Signal_D", "NONE"),
+        ("Darvas_Upgrade_Signal_1H", "NONE"),
+        ("Darvas_Upgrade_Signal_15m", "NONE"),
+    ):
+        if col in out.columns:
+            m_opp = out[col].map(classify_setup_direction_text) == opp_dir
+            if m_opp.any():
+                out.loc[m_opp, col] = repl
+
+    if "Darvas_Any_Retest" in out.columns:
+        has_opp_rt = pd.Series(False, index=out.index)
+        for col in ("Darvas_Upgrade_Signal_D", "Darvas_Upgrade_Signal_1H", "Darvas_Upgrade_Signal_15m"):
+            if col in out.columns:
+                has_opp_rt = has_opp_rt | (out[col].astype(str).str.upper() == spec["opp_retest"])
+        out["Darvas_Any_Retest"] = out["Darvas_Any_Retest"] & ~has_opp_rt
+
+    if "BB_KC_Fire_Any" in out.columns and "BB_KC_Alert_D" in out.columns:
+        m_opp_fire = out["BB_KC_Alert_D"].astype(str) == spec["opp_fire"]
+        m_keep_fire = (
+            (out["BB_KC_Alert_D"].astype(str) == spec["keep_fire"])
+            | (out.get("BB_KC_Alert_1H", pd.Series("", index=out.index)).astype(str) == spec["keep_fire"])
+            | (out.get("BB_KC_Alert_15m", pd.Series("", index=out.index)).astype(str) == spec["keep_fire"])
+        )
+        out["BB_KC_Fire_Any"] = out["BB_KC_Fire_Any"] & (~m_opp_fire | m_keep_fire)
+
+    return out

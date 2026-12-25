@@ -1271,6 +1271,12 @@ if base_meta.get("stage0_active"):
     )
 
 _stage0_active_flag = dual_30w_sma_gatekeeper_engine._normalize_primary_regime(stage0_cfg["primary_regime"]) != "OFF"
+_stage0_dir_bias = dual_30w_sma_gatekeeper_engine.get_regime_direction_bias(stage0_cfg["primary_regime"])
+raw_df = dual_30w_sma_gatekeeper_engine.suppress_opposite_direction_columns(
+    raw_df,
+    stage0_cfg["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg["bypass_early_dist"],
+)
 _stage0_ref_df = raw_df.copy() if not raw_df.empty else pd.DataFrame()
 _stage0_passed_syms = (
     set(_stage0_ref_df["Symbol"].astype(str).str.strip().str.upper())
@@ -1392,6 +1398,8 @@ all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     rollover_days=risk_rollover_days,
     market_breadth_info=base_meta.get("market_breadth"),
     override_breadth_throttle=_breadth_override_active,
+    stage0_primary_regime=stage0_cfg["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg["bypass_early_dist"],
 )
 all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
     all_df,
@@ -1401,7 +1409,16 @@ all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(
     max_risk_inr=risk_max_inr,
     rollover_days=max(8, int(risk_rollover_days)),
 )
-all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
+all_df = dual_30w_sma_gatekeeper_engine.suppress_opposite_direction_columns(
+    all_df,
+    stage0_cfg["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg["bypass_early_dist"],
+)
+all_df = master_confluence_dedup.enrich_master_confluence_df(
+    all_df,
+    stage0_primary_regime=stage0_cfg["primary_regime"],
+    bypass_stage3_early_dist=stage0_cfg["bypass_early_dist"],
+)
 
 # Persist compact snapshot atomically on Full Universe live scan or first cold boot so next loads take < 10ms
 if not _snap_loaded and not all_df.empty and (
@@ -1802,12 +1819,12 @@ if not all_df.empty:
         all_df = all_df[all_df["Symbol"].astype(str).str.upper().str.contains(sv2_quick_search, na=False)].copy()
     if sv2_dir_filter == "🟢 Bullish" and not all_df.empty:
         _b_mask = (all_df.get("Bullish_Breakout", False) == True) | (
-            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BULL")
+            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BULL|LONG")
         )
         all_df = all_df[_b_mask].copy()
     elif sv2_dir_filter == "🔴 Bearish" and not all_df.empty:
         _s_mask = (all_df.get("Bearish_Breakdown", False) == True) | (
-            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BEAR")
+            all_df.get("Master_Direction", pd.Series("", index=all_df.index)).astype(str).str.upper().str.contains("BEAR|SHORT")
         )
         all_df = all_df[_s_mask].copy()
     elif sv2_dir_filter == "🔥 Score ≥ 70" and not all_df.empty and "Master_Confluence_Score" in all_df.columns:
@@ -2371,8 +2388,8 @@ with tab2:
             ohol_tg = telegram_bot_watchlist.extract_open_high_low_matches(
                 all_df, watchlist_symbols=selected_tg_syms
             )
-            ohol_low_df = ohol_tg["open_eq_low_df"]
-            ohol_high_df = ohol_tg["open_eq_high_df"]
+            ohol_low_df = pd.DataFrame() if _stage0_dir_bias == "BEAR" else ohol_tg["open_eq_low_df"]
+            ohol_high_df = pd.DataFrame() if _stage0_dir_bias == "BULL" else ohol_tg["open_eq_high_df"]
 
             tg_sc1_col, tg_sc2_col = st.columns(2)
             with tg_sc1_col:
@@ -2615,7 +2632,11 @@ with tab3:
                     bt_min_sig,
                     bt_enforce_sl
                 )
-            leaderboard_df = _filter_by_stage0_syms(leaderboard_df, sym_col="Ticker")
+            if _stage0_dir_bias == "BULL":
+                leaderboard_df = pd.DataFrame()
+                st.info("🛡️ **Hidden under Stage 0 (`Bullish > 30W SMA`):** Monday 1H Red Candle Short Follow-Through Backtest only runs for Short (`Bearish < 30W SMA` / `Both` / `Off`) modes.")
+            else:
+                leaderboard_df = _filter_by_stage0_syms(leaderboard_df, sym_col="Ticker")
 
             if not leaderboard_df.empty and not rot_summary_df.empty:
                 leaderboard_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
@@ -2810,6 +2831,9 @@ with tab_mon_r1_s1:
             strict_date_arg,
         )
         daily_open_df = _filter_by_stage0_syms(daily_open_df, sym_col="Symbol")
+        daily_open_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+            daily_open_df, stage0_cfg["primary_regime"], direction_cols=["Bias", "Signal"],
+        )
 
         above_cnt = int((daily_open_df["Bias"] == "ABOVE_DAILY_R1").sum()) if not daily_open_df.empty else 0
         below_cnt = int((daily_open_df["Bias"] == "BELOW_DAILY_S1").sum()) if not daily_open_df.empty else 0
@@ -2938,7 +2962,11 @@ with tab_mon_r1_s1:
             gap_filter,
             strict_date_arg,
         )
-        mr1_df = _filter_by_stage0_syms(mr1_df, sym_col="Symbol")
+        if _stage0_dir_bias == "BULL":
+            mr1_df = pd.DataFrame()
+            st.info("🛡️ **Hidden under Stage 0 (`Bullish > 30W SMA`):** Monday Weekly R1 Rejections are Short setups. Switch Primary Regime to `Bearish < 30W SMA` or `Both` to view Short R1 setups.")
+        else:
+            mr1_df = _filter_by_stage0_syms(mr1_df, sym_col="Symbol")
 
         if not mr1_df.empty and not rot_summary_df.empty:
             mr1_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(
@@ -3078,7 +3106,11 @@ with tab_mon_r1_s1:
             gap_filter_s1,
             strict_date_arg,
         )
-        ms1_df = _filter_by_stage0_syms(ms1_df, sym_col="Symbol")
+        if _stage0_dir_bias == "BEAR":
+            ms1_df = pd.DataFrame()
+            st.info("🛡️ **Hidden under Stage 0 (`Bearish < 30W SMA`):** Monday Weekly S1 Bounces are Long setups. Switch Primary Regime to `Bullish > 30W SMA` or `Both` to view Long S1 setups.")
+        else:
+            ms1_df = _filter_by_stage0_syms(ms1_df, sym_col="Symbol")
 
         multi_conf_s1 = int((ms1_df["Confluence_Count"] >= 2).sum()) if not ms1_df.empty else 0
         mon_date_lbl_s1 = ms1_df["Monday_Date"].iloc[0] if not ms1_df.empty else ("Today" if strict_today_only else "Latest Mon")
@@ -3168,13 +3200,13 @@ with tab_mon_r1_s1:
             """)
 
     elif _mon_view == _mon_seg_opts[1]:
-        mr1_df = _filter_by_stage0_syms(
+        mr1_df = pd.DataFrame() if _stage0_dir_bias == "BULL" else _filter_by_stage0_syms(
             get_monday_r1_rejections_cached(
                 tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
             ),
             sym_col="Symbol",
         )
-        ms1_df = _filter_by_stage0_syms(
+        ms1_df = pd.DataFrame() if _stage0_dir_bias == "BEAR" else _filter_by_stage0_syms(
             get_monday_s1_bounces_cached(
                 tuple(selected_symbols), 0.0020, 0.0075, strict_mon_open_default, strict_date_arg
             ),
@@ -3196,6 +3228,9 @@ with tab_mon_r1_s1:
                     strict_date_arg,
                 ),
                 sym_col="Symbol",
+            )
+            comb_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                comb_df, stage0_cfg["primary_regime"], direction_cols=["Level_Type"],
             )
             cm1, cm2, cm3 = st.columns(3)
             r1_open_cnt = int((comb_df["Level_Type"] == "Weekly R1").sum()) if not comb_df.empty else 0
@@ -3467,6 +3502,13 @@ with tab_fib:
                 get_classical_patterns_cached(tuple(selected_symbols), hs_order),
                 sym_col="Symbol",
             )
+            hs_raw_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                hs_raw_df, stage0_cfg["primary_regime"], direction_cols=["Direction"], allow_neutral=False,
+            )
+        if _stage0_dir_bias == "BULL":
+            st.caption("🛡️ **Stage 0 Directional Filter (`Bullish > 30W SMA`):** Auto-hiding Bearish Head & Shoulders Tops (showing Bullish Inverse H&S only).")
+        elif _stage0_dir_bias == "BEAR":
+            st.caption("🛡️ **Stage 0 Directional Filter (`Bearish < 30W SMA`):** Auto-hiding Bullish Inverse H&S Bottoms (showing Bearish H&S Tops only).")
 
         hs_filtered = hs_raw_df.copy() if not hs_raw_df.empty else pd.DataFrame()
         if not hs_filtered.empty:
@@ -3609,6 +3651,13 @@ with tab_fib:
                 ),
                 sym_col="Symbol",
             )
+            ema_results_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                ema_results_df, stage0_cfg["primary_regime"], direction_cols=["Direction"], allow_neutral=False,
+            )
+        if _stage0_dir_bias == "BULL":
+            st.caption("🛡️ **Stage 0 Directional Filter (`Bullish > 30W SMA`):** Auto-hiding Bearish 100-Day EMA Rejections (showing Bullish setups only).")
+        elif _stage0_dir_bias == "BEAR":
+            st.caption("🛡️ **Stage 0 Directional Filter (`Bearish < 30W SMA`):** Auto-hiding Bullish 100-Day EMA Rejections (showing Bearish setups only).")
 
         # Apply user filters
         filtered_ema_df = ema_results_df.copy()
@@ -3810,6 +3859,9 @@ with tab_swing:
         st.caption("Requires Coiled Spring compression directly at a Fibonacci or Money Zone structural level, validated by Relative Strength vs Nifty Total Market and Derivatives Open Interest buildup.")
         
         high_conv_df = all_df[all_df["Is_Swing_Setup"] == True].copy() if not all_df.empty else pd.DataFrame()
+        high_conv_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+            high_conv_df, stage0_cfg["primary_regime"], direction_cols=["Swing_Setup_Tag", "OI_Buildup_2D", "Master_Direction"],
+        )
         if not high_conv_df.empty:
             sc_cols = [
                 "Symbol", "LTP", "Chg%", "Swing_Setup_Tag", "RS_Alpha%", "Ret_Stock_14D%", "Ret_Index_14D%",
@@ -3874,6 +3926,9 @@ with tab_swing:
                 bbkc_df = bbkc_df[bbkc_df["BB_KC_Confluence_Boost"] == True]
             elif bbkc_view_filter.startswith("⚠️"):
                 bbkc_df = bbkc_df[bbkc_df["BB_KC_Exit_Warn_D"] == True]
+            bbkc_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                bbkc_df, stage0_cfg["primary_regime"], direction_cols=["BB_KC_Alert_D", "BB_KC_State_D"],
+            )
 
             if not bbkc_df.empty:
                 bbkc_df = bbkc_df.sort_values(
@@ -4002,6 +4057,11 @@ with tab_swing:
                 db_df = db_df[db_df["Darvas_Tight_OK_D"] == True]
             elif darvas_view_filter.startswith("⭐"):
                 db_df = db_df[(db_df["Darvas_Confluence_Count"] > 0) | (db_df.get("Darvas_Sector_Aligned", False) == True)]
+            if darvas_view_filter != "All Universe":
+                db_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                    db_df, stage0_cfg["primary_regime"],
+                    direction_cols=["Darvas_State_D", "Darvas_Upgrade_Signal_D", "Darvas_Stack_State_D"],
+                )
 
             if not db_df.empty:
                 sort_db_cols = [
@@ -4123,7 +4183,12 @@ with tab_swing:
 
         # Recompute live snapshots across daily cache using chosen Section 3 parameters
         daily_cache_s3 = st.session_state.get("daily_cache_v2", {})
-        if not all_df.empty and daily_cache_s3:
+        if _stage0_dir_bias == "BULL" and not stage0_cfg["bypass_early_dist"]:
+            st.info(
+                "🛡️ **Hidden under Stage 0 (`Bullish > 30W SMA`):** Stage 3 (52W High ➔ 50 EMA Breakdown) is a Short scanner. "
+                "Switch Primary Regime to `Bearish < 30W SMA` / `Both`, or enable `Bypass 30W for Stage 3 Early-Dist Shorts` in the sidebar to view Stage 3 Short candidates."
+            )
+        elif not all_df.empty and daily_cache_s3:
             live_s3_rows = []
             for _, row_s3 in all_df.iterrows():
                 sym_s3 = str(row_s3.get("Symbol", "")).strip()
@@ -4527,6 +4592,10 @@ with tab_risk:
             rk4.metric("Top Confluence Score", f"{r_df['Confluence_Score'].max():.1f}/100" if not r_df.empty else "0/100")
 
             view_r = r_df[(r_df["Actionable"] == True) & (r_df["Is_In_Ban"] == False)].copy() if hide_banned_overcap else r_df.copy()
+            if not stage0_cfg["bypass_early_dist"]:
+                view_r = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+                    view_r, stage0_cfg["primary_regime"], direction_cols=["Risk_Direction"], allow_neutral=False,
+                )
 
             risk_cols = [
                 "Symbol", "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D",
