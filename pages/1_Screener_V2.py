@@ -703,6 +703,56 @@ def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str, sn
     )
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_daily_map_from_parquet_cached(pq_path_str: str, pq_mtime: float = 0.0) -> Dict[str, pd.DataFrame]:
+    _ = pq_mtime
+    out_map: Dict[str, pd.DataFrame] = {}
+    p = parquet_store_engine.Path(pq_path_str)
+    if not p.exists():
+        return out_map
+    try:
+        if parquet_store_engine.HAS_POLARS and parquet_store_engine.pl is not None:
+            pdf = parquet_store_engine.pl.read_parquet(str(p)).to_pandas()
+        else:
+            pdf = pd.read_parquet(p)
+        if pdf.empty or "ticker" not in pdf.columns or "date" not in pdf.columns:
+            return out_map
+        pdf["date"] = pd.to_datetime(pdf["date"], errors="coerce")
+        pdf = pdf.dropna(subset=["ticker", "date", "Close"])
+        for sym, grp in pdf.groupby("ticker", sort=False):
+            sub = grp.set_index("date")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+            out_map[str(sym).strip().upper()] = sub
+    except Exception:
+        pass
+    return out_map
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_custom_daily_1y_cached(custom_syms_tuple: tuple) -> Dict[str, pd.DataFrame]:
+    out_map: Dict[str, pd.DataFrame] = {}
+    if not custom_syms_tuple:
+        return out_map
+    yf_list = [f"{s}.NS" if not str(s).endswith(".NS") else str(s) for s in custom_syms_tuple]
+    try:
+        raw_dl = yf.download(
+            tickers=yf_list,
+            period="1y",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=True,
+            threads=True,
+            progress=False,
+        )
+        single = len(yf_list) == 1
+        for sym, yf_s in zip(custom_syms_tuple, yf_list):
+            sub = screener_v2_engine._slice_ticker_frame(raw_dl, yf_s, single_ticker_universe=single)
+            if sub is not None and not sub.empty:
+                out_map[str(sym).replace(".NS", "").strip().upper()] = sub
+    except Exception:
+        pass
+    return out_map
+
+
 @st.cache_data(ttl=900, refresh_mode="background", show_spinner=False)
 def get_v2_data(
     syms,
@@ -1862,9 +1912,10 @@ if not all_df.empty:
             all_df = all_df[all_df["Has_Exact_Decimal_70_75"] == True].copy()
 
 # ----------------- Main View Tabs (Short Clean Labels) -----------------
-tab1, tab_playbooks, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
+tab1, tab_playbooks, tab_30w_slope, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
     "🎯 Breakouts",
     "🧩 Playbooks",
+    "📐 30W Slope",
     "🔮 Money Zone",
     "📅 Mon R1/S1",
     "📐 Fibonacci",
@@ -1874,6 +1925,192 @@ tab1, tab_playbooks, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, ta
     "📈 Charts",
     "📜 Spec"
 ], key="main_v2_tabs", on_change="rerun")
+
+# =====================================================================
+# TAB 30W SLOPE: UNFILTERED 30-WEEK MOVING AVERAGE & SLOPE (ALL STOCKS)
+# =====================================================================
+with tab_30w_slope:
+    st.markdown("#### 📐 Unfiltered 30-Week Moving Average & Slope Checker (No Strategy Filters)")
+    st.caption(
+        "Displays exact **30W SMA**, **30W Slope % (4W)**, **Slope Trend** (`RISING` / `FALLING` / `FLAT`), and distance for "
+        "**every stock** in the active universe plus any custom NSE symbol — **zero** Stage 0, Sector, Volume, or Breakout exclusions."
+    )
+
+    _s30_c1, _s30_c2, _s30_c3 = st.columns([2.0, 1.3, 1.7], gap="small")
+    with _s30_c1:
+        _custom_slope_raw = st.text_input(
+            "Check Any NSE Stock(s) (comma-separated)",
+            value="",
+            placeholder="e.g. RELIANCE, TCS, CDSL, MRF, ZOMATO",
+            key="unfiltered_30w_custom_syms",
+            help="Type any NSE symbol (even outside F&O) to inspect its 30W SMA & Slope alongside the selected universe.",
+        )
+    with _s30_c2:
+        _slope_search_q = st.text_input(
+            "Filter Symbol",
+            value="",
+            placeholder="Filter list...",
+            key="unfiltered_30w_search",
+        ).strip().upper()
+    with _s30_c3:
+        _slope_dir_opt = st.segmented_control(
+            "Slope Filter",
+            options=["All (Unfiltered)", "📈 Rising", "📉 Falling", "➖ Flat"],
+            default="All (Unfiltered)",
+            required=True,
+            key="unfiltered_30w_dir_filter",
+        ) or "All (Unfiltered)"
+
+    _custom_syms_list: list[str] = []
+    for _tok in str(_custom_slope_raw or "").replace(";", ",").split(","):
+        _clean_t = _tok.replace(".NS", "").strip().upper()
+        if _clean_t and _clean_t not in _custom_syms_list:
+            _custom_syms_list.append(_clean_t)
+
+    _base_daily_map: Dict[str, pd.DataFrame] = {}
+    if isinstance(st.session_state.get("daily_cache_v2"), dict):
+        _base_daily_map.update(st.session_state["daily_cache_v2"])
+    if len(_base_daily_map) < len(selected_symbols) and parquet_store_engine.DAILY_MULTI_PARQUET.exists():
+        try:
+            _pq_d_mtime = float(parquet_store_engine.DAILY_MULTI_PARQUET.stat().st_mtime)
+        except OSError:
+            _pq_d_mtime = 0.0
+        _pq_d_map = load_daily_map_from_parquet_cached(str(parquet_store_engine.DAILY_MULTI_PARQUET), _pq_d_mtime)
+        for _k_s, _v_df in _pq_d_map.items():
+            if _k_s not in _base_daily_map:
+                _base_daily_map[_k_s] = _v_df
+
+    _missing_for_1y = [s for s in selected_symbols if str(s).replace(".NS", "").strip().upper() not in _base_daily_map]
+    _df_1y_slope = get_daily_1y_data_cached(tuple(selected_symbols)) if _missing_for_1y else None
+
+    _missing_custom = tuple(
+        s for s in _custom_syms_list
+        if s not in _base_daily_map and s not in {str(x).replace(".NS", "").strip().upper() for x in selected_symbols}
+    )
+    if _missing_custom:
+        _base_daily_map.update(fetch_custom_daily_1y_cached(_missing_custom))
+
+    _all_check_syms = list(dict.fromkeys([*_custom_syms_list, *selected_symbols]))
+    _ltp_map_30w = (
+        dict(zip(raw_df["Symbol"].astype(str).str.upper(), raw_df["LTP"]))
+        if (not raw_df.empty and "Symbol" in raw_df.columns and "LTP" in raw_df.columns)
+        else {}
+    )
+    _slope_all_df = dual_30w_sma_gatekeeper_engine.build_unfiltered_30w_slope_table(
+        symbols=_all_check_syms,
+        df_1y=_df_1y_slope,
+        daily_map=_base_daily_map,
+        slope_threshold_pct=float(stage0_cfg.get("slope_threshold_pct", 0.25)),
+        live_ltp_map=_ltp_map_30w,
+    )
+
+    if _slope_all_df.empty:
+        st.info("ℹ️ Daily price history not available yet for these symbols. Verify market feed or type an NSE symbol above.")
+    else:
+        _n_tot_30w = len(_slope_all_df)
+        _n_rise_30w = int((_slope_all_df["Stock_30W_Slope"] == "RISING").sum())
+        _n_fall_30w = int((_slope_all_df["Stock_30W_Slope"] == "FALLING").sum())
+        _n_flat_30w = int((_slope_all_df["Stock_30W_Slope"] == "FLAT").sum())
+
+        ui_theme.render_bento_kpi_grid(
+            [
+                {"label": "Total Stocks (Unfiltered)", "value": _n_tot_30w, "color": "#60A5FA"},
+                {"label": "📈 Rising 30W Slope", "value": _n_rise_30w, "color": "#10B981"},
+                {"label": "📉 Falling 30W Slope", "value": _n_fall_30w, "color": "#FB7185"},
+                {"label": "➖ Flat 30W Slope", "value": _n_flat_30w, "color": "#94A3B8"},
+            ],
+            desktop_cols=4,
+            mobile_cols=2,
+            margin_bottom="10px",
+        )
+
+        _slope_view = _slope_all_df.copy()
+        if _slope_search_q:
+            _slope_view = _slope_view[_slope_view["Symbol"].astype(str).str.upper().str.contains(_slope_search_q, na=False)].copy()
+        if _slope_dir_opt.startswith("📈"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "RISING"].copy()
+        elif _slope_dir_opt.startswith("📉"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FALLING"].copy()
+        elif _slope_dir_opt.startswith("➖"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FLAT"].copy()
+
+        if _custom_syms_list and not _slope_view.empty:
+            _c_set = set(_custom_syms_list)
+            _slope_view["_pin"] = _slope_view["Symbol"].isin(_c_set)
+            _slope_view = _slope_view.sort_values(
+                by=["_pin", "Stock_30W_Slope%"], ascending=[False, False], na_position="last"
+            ).drop(columns=["_pin"]).reset_index(drop=True)
+
+        _slope_fmt = {
+            "LTP": "₹{:.2f}",
+            "Chg%": "{:+.2f}%",
+            "Stock_30W_Slope%": "{:+.2f}%",
+            "Stock_30W_SMA": "₹{:.2f}",
+            "Stock_30W_Dist%": "{:+.2f}%",
+        }
+        st.dataframe(
+            _slope_view.style.format(_slope_fmt, na_rep="N/A"),
+            key="unfiltered_30w_slope_grid",
+            width="stretch",
+            height=min(560, max(240, 56 + len(_slope_view) * 35)),
+            hide_index=True,
+            column_config={
+                "Symbol": st.column_config.Column("Symbol", pinned=True),
+                "LTP": st.column_config.Column("Close / LTP"),
+                "30W Position": st.column_config.Column("Position"),
+                "Aligned_Regime": st.column_config.Column("30W Regime"),
+                "Stock_30W_Slope%": st.column_config.Column("30W Slope %"),
+                "Stock_30W_Slope": st.column_config.Column("Slope Trend"),
+                "Stock_30W_SMA": st.column_config.Column("30W SMA"),
+                "Stock_30W_Dist%": st.column_config.Column("30W Dist %"),
+                "Parent_Sector": st.column_config.Column("Sector"),
+            },
+        )
+
+        st.download_button(
+            "📥 Export Unfiltered 30W Slope Table (CSV)",
+            data=_slope_view.to_csv(index=False).encode("utf-8"),
+            file_name=f"unfiltered_30w_sma_slope_{datetime.date.today()}.csv",
+            mime="text/csv",
+            key="dl_unfiltered_30w_slope_csv",
+        )
+
+        if not _slope_view.empty:
+            _chart_sym_30w = st.selectbox(
+                "📈 Inspect 30W Moving Average Slope Chart for Any Stock:",
+                options=_slope_view["Symbol"].tolist(),
+                index=0,
+                key="unfiltered_30w_chart_sym",
+            )
+            _df_ch_30w = _base_daily_map.get(_chart_sym_30w)
+            if (_df_ch_30w is None or _df_ch_30w.empty) and _df_1y_slope is not None and not _df_1y_slope.empty:
+                _df_ch_30w = screener_v2_engine._slice_ticker_frame(
+                    _df_1y_slope, f"{_chart_sym_30w}.NS", single_ticker_universe=(len(selected_symbols) == 1)
+                )
+            if _df_ch_30w is not None and not _df_ch_30w.empty:
+                _c_sl = _df_ch_30w.tail(200).copy()
+                _fig_30w = make_subplots(rows=1, cols=1)
+                _fig_30w.add_trace(
+                    go.Candlestick(
+                        x=_c_sl.index, open=_c_sl["Open"], high=_c_sl["High"], low=_c_sl["Low"], close=_c_sl["Close"],
+                        name=_chart_sym_30w, increasing_line_color="#00E676", decreasing_line_color="#FF5252",
+                    )
+                )
+                dual_30w_sma_gatekeeper_engine.add_slope_colored_30w_sma_ribbon(
+                    _fig_30w,
+                    df_daily_full=_df_ch_30w,
+                    plot_index=_c_sl.index,
+                    slope_lookback_weeks=4,
+                    slope_threshold_pct=float(stage0_cfg.get("slope_threshold_pct", 0.25)),
+                )
+                _fig_30w.update_layout(
+                    title=f"{_chart_sym_30w} • Daily Candles + Slope-Colored 30W Moving Average",
+                    template="plotly_dark",
+                    height=420,
+                    margin=dict(l=8, r=8, t=34, b=12),
+                    xaxis_rangeslider_visible=False,
+                )
+                st.plotly_chart(_fig_30w, key=f"unfiltered_30w_ribbon_{_chart_sym_30w}", width="stretch", config={"displayModeBar": False, "scrollZoom": False})
 
 # =====================================================================
 # TAB PLAYBOOKS: CONFLUENCE SCREENER & SWING PLAYBOOK ENGINE (SPEC SEC 5)

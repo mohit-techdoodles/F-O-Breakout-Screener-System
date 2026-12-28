@@ -1902,3 +1902,85 @@ def suppress_opposite_direction_columns(
         out["BB_KC_Fire_Any"] = out["BB_KC_Fire_Any"] & (~m_opp_fire | m_keep_fire)
 
     return out
+
+
+def build_unfiltered_30w_slope_table(
+    symbols: Iterable[str],
+    df_1y: Optional[pd.DataFrame] = None,
+    daily_map: Optional[Dict[str, pd.DataFrame]] = None,
+    slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
+    slope_threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
+    ma_weeks: int = DEFAULT_MA_WEEKS,
+    live_ltp_map: Optional[Dict[str, float]] = None,
+) -> pd.DataFrame:
+    """Evaluate 30-Week SMA & 4-Week Slope across ANY list of symbols with ZERO Stage 0 or strategy filters."""
+    from sector_rotation_engine import STOCK_SECTOR_MAP
+    import screener_v2_engine
+
+    clean_syms: List[str] = []
+    seen = set()
+    for s in (symbols or []):
+        sym_u = str(s or "").replace(".NS", "").strip().upper()
+        if sym_u and sym_u not in seen:
+            seen.add(sym_u)
+            clean_syms.append(sym_u)
+    if not clean_syms:
+        return pd.DataFrame()
+
+    single_mode = len(clean_syms) == 1
+    d_map = daily_map or {}
+    ltp_ovr = live_ltp_map or {}
+    rows: List[Dict[str, Any]] = []
+
+    for sym in clean_syms:
+        df_d = d_map.get(sym)
+        if (df_d is None or not isinstance(df_d, pd.DataFrame) or df_d.empty) and df_1y is not None and not df_1y.empty:
+            yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
+            df_d = screener_v2_engine._slice_ticker_frame(df_1y, yf_sym, single_ticker_universe=single_mode)
+            if (df_d is None or df_d.empty) and sym in getattr(df_1y, "columns", []):
+                df_d = screener_v2_engine._slice_ticker_frame(df_1y, sym, single_ticker_universe=single_mode)
+
+        if df_d is None or not isinstance(df_d, pd.DataFrame) or df_d.empty or "Close" not in df_d.columns:
+            continue
+
+        closes = _ensure_datetime_series(df_d["Close"])
+        if closes.empty:
+            continue
+
+        ltp_val = ltp_ovr.get(sym)
+        curr_px = float(ltp_val) if (ltp_val is not None and pd.notna(ltp_val) and float(ltp_val) > 0) else float(closes.iloc[-1])
+        prev_px = float(closes.iloc[-2]) if len(closes) >= 2 else curr_px
+        chg_pct = round(((curr_px - prev_px) / prev_px) * 100.0, 2) if prev_px > 0 else 0.0
+
+        gate = evaluate_30w_ma_gatekeeper(
+            df_daily=df_d,
+            ma_weeks=ma_weeks,
+            require_slope=True,
+            slope_lookback_weeks=slope_lookback_weeks,
+            slope_threshold_pct=slope_threshold_pct,
+            live_ltp=curr_px,
+        )
+        sma_val = gate["stock_30w_sma"]
+        if pd.notna(sma_val) and sma_val > 0:
+            pos_30w = "Above 30W" if curr_px > float(sma_val) else ("Below 30W" if curr_px < float(sma_val) else "At 30W")
+        else:
+            pos_30w = "Insufficient (<30W)"
+
+        rows.append({
+            "Symbol": sym,
+            "LTP": round(curr_px, 2),
+            "Chg%": chg_pct,
+            "30W Position": pos_30w,
+            "Aligned_Regime": gate["aligned_regime"],
+            "Stock_30W_Slope%": gate["stock_30w_slope_pct"],
+            "Stock_30W_Slope": gate["slope"],
+            "Stock_30W_SMA": gate["stock_30w_sma"],
+            "Stock_30W_Dist%": gate["stock_30w_dist_pct"],
+            "Parent_Sector": STOCK_SECTOR_MAP.get(sym, "NSE Equity"),
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    out_df = pd.DataFrame(rows)
+    return out_df.sort_values(by="Stock_30W_Slope%", ascending=False, na_position="last").reset_index(drop=True)

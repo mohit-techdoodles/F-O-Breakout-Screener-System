@@ -637,6 +637,51 @@ class TestUpdatedSpecSections2Through8(unittest.TestCase):
             self.assertEqual(res["confirmed_holds"][0]["symbol"], "INFY")
             self.assertEqual(res["failed_traps"][0]["symbol"], "TCS")
 
+    def test_build_unfiltered_30w_slope_table_shows_all_stocks_no_filters(self):
+        import dual_30w_sma_gatekeeper_engine as d30w
+
+        dates = pd.bdate_range("2025-11-01", "2026-09-18")
+        n = len(dates)
+        # Steadily rising, falling, and flat prices across > 35 weeks
+        bull_close = np.linspace(100.0, 220.0, n)
+        bear_close = np.linspace(220.0, 100.0, n)
+        flat_close = np.full(n, 150.0)
+
+        def _make_ohlcv(close_arr):
+            return pd.DataFrame(
+                {
+                    "Open": close_arr,
+                    "High": close_arr * 1.01,
+                    "Low": close_arr * 0.99,
+                    "Close": close_arr,
+                    "Volume": np.full(n, 100000.0),
+                },
+                index=dates,
+            )
+
+        daily_map = {
+            "RELIANCE": _make_ohlcv(bull_close),
+            "TCS": _make_ohlcv(bear_close),
+            "HDFCBANK": _make_ohlcv(flat_close),
+        }
+
+        out = d30w.build_unfiltered_30w_slope_table(
+            symbols=["TCS", "HDFCBANK", "RELIANCE"],
+            daily_map=daily_map,
+        )
+        # Must include ALL 3 stocks (no Stage 0 / sector / strategy filtering)
+        self.assertEqual(len(out), 3)
+        self.assertEqual(set(out["Symbol"].tolist()), {"RELIANCE", "TCS", "HDFCBANK"})
+        # Sorted descending by Stock_30W_Slope% -> RISING first, FLAT middle, FALLING last
+        self.assertEqual(out["Symbol"].tolist(), ["RELIANCE", "HDFCBANK", "TCS"])
+        by_sym = out.set_index("Symbol")
+        self.assertEqual(by_sym.loc["RELIANCE", "Stock_30W_Slope"], "RISING")
+        self.assertGreater(by_sym.loc["RELIANCE", "Stock_30W_Slope%"], 0.0)
+        self.assertEqual(by_sym.loc["HDFCBANK", "Stock_30W_Slope"], "FLAT")
+        self.assertEqual(by_sym.loc["HDFCBANK", "Stock_30W_Slope%"], 0.0)
+        self.assertEqual(by_sym.loc["TCS", "Stock_30W_Slope"], "FALLING")
+        self.assertLess(by_sym.loc["TCS", "Stock_30W_Slope%"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
