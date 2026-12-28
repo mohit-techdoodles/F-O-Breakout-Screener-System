@@ -153,6 +153,8 @@ class TestScreenerV2UiUxPerfBlueprint(unittest.TestCase):
             self.assertEqual(loaded_meta["funnel_counts"]["aligned_30w"], 2)
             self.assertEqual(len(loaded_meta["stage0a_excluded"]), 1)
             self.assertEqual(loaded_meta["stage0a_excluded"][0]["Symbol"], "TATASTEEL")
+            self.assertEqual(loaded_meta["snapshot_params"]["universe_symbols_count"], 3)
+            self.assertEqual(loaded_meta["snapshot_params"]["universe_choice"], "Custom Subset")
 
     def test_rubber_band_gauge_and_slope_colored_30w_ribbon(self):
         d_full = _make_daily(days=280, start=100.0, step=0.25)

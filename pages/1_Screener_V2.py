@@ -694,7 +694,8 @@ def get_benchmark_data_cached(b_key):
     return swing_optimization_filters.fetch_benchmark_daily_data(b_key)
 
 @st.cache_data(ttl=900, refresh_mode="background", show_spinner=False)
-def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str):
+def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str, snap_mtime: float = 0.0):
+    _ = snap_mtime
     return parquet_store_engine.load_screener_snapshot(
         parquet_path=snapshot_path_str,
         meta_path=meta_path_str,
@@ -1171,20 +1172,28 @@ base_meta: Dict[str, Any] = {}
 if (
     use_precomputed_snapshot
     and not _force_live
-    and universe_choice in ("Top 30 Liquid F&O", "Nifty 50", "Bank Nifty", "Full F&O Universe (180+)")
+    and universe_choice == "Full F&O Universe (180+)"
     and parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.exists()
 ):
+    try:
+        _snap_mtime = float(parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.stat().st_mtime)
+    except OSError:
+        _snap_mtime = 0.0
     _snap_df, _snap_meta = load_screener_snapshot_cached(
         str(parquet_store_engine.SCREENER_SNAPSHOT_PARQUET),
         str(parquet_store_engine.FUNNEL_META_JSON),
+        _snap_mtime,
     )
     _sp = (_snap_meta or {}).get("snapshot_params", {})
     _params_ok = (
         not _snap_df.empty
+        and str(_sp.get("universe_choice", "")) == str(universe_choice)
+        and int(_sp.get("universe_symbols_count", 0) or 0) == len(selected_symbols)
         and str(_sp.get("timeframe", timeframe)) == str(timeframe)
         and str(_sp.get("stage0_primary_regime", "Both")).lower() == str(stage0_cfg["primary_regime"]).lower()
         and bool(_sp.get("stage0_strict_align", True)) == bool(stage0_cfg["strict_align"])
         and bool(_sp.get("stage0_require_slope", True)) == bool(stage0_cfg["require_slope"])
+        and bool(_sp.get("stage0_bypass_early_dist", False)) == bool(stage0_cfg["bypass_early_dist"])
         and abs(float(_sp.get("stage0_slope_threshold_pct", 0.25)) - float(stage0_cfg["slope_threshold_pct"])) < 1e-6
     )
     if _params_ok:
@@ -1317,6 +1326,12 @@ all_df, bull_df, bear_df, stats = apply_screener_v2_filters(
     darvas_filter=darvas_signal_mode,
 )
 all_df = ensure_decimal_columns(all_df)
+if _stage0_dir_bias == "BULL":
+    bear_df = bear_df.iloc[0:0].copy()
+    stats["bearish_count"] = 0
+elif _stage0_dir_bias == "BEAR":
+    bull_df = bull_df.iloc[0:0].copy()
+    stats["bullish_count"] = 0
 
 # Top-Down Sector Rotation Annotation & Optional Gatekeeper (Spec Section 6)
 rot_pipeline_res = get_sector_rotation_summary_cached(
@@ -1337,8 +1352,8 @@ if not rot_summary_df.empty:
         bull_df = sector_rotation_engine.apply_sector_gatekeeper(bull_df, sector_gate_mode)
         bear_df = sector_rotation_engine.apply_sector_gatekeeper(bear_df, sector_gate_mode)
         stats["total_scanned"] = len(all_df)
-        stats["bullish_count"] = len(bull_df)
-        stats["bearish_count"] = len(bear_df)
+        stats["bullish_count"] = 0 if _stage0_dir_bias == "BEAR" else len(bull_df)
+        stats["bearish_count"] = 0 if _stage0_dir_bias == "BULL" else len(bear_df)
         st.info(
             f"🔄 **Top-Down Sector Gatekeeper Active ({sector_gate_mode}):** "
             f"Filtered **{pre_gate_cnt}** stocks down to **{len(all_df)}** stocks aligned with confirmed institutional sector rotation."
@@ -1430,10 +1445,8 @@ if (not _snap_loaded) or ("confluence_score" not in all_df.columns) or ("playboo
         allow_early_dist_override=stage0_cfg["bypass_early_dist"],
     )
 
-# Persist compact snapshot atomically on Full Universe live scan or first cold boot so next loads take < 10ms
-if not _snap_loaded and not all_df.empty and (
-    universe_choice == "Full F&O Universe (180+)" or not parquet_store_engine.SCREENER_SNAPSHOT_PARQUET.exists()
-):
+# Persist compact snapshot atomically on Full Universe live scan only (never overwrite with subset scans)
+if not _snap_loaded and not all_df.empty and universe_choice == "Full F&O Universe (180+)":
     try:
         _hc_tmp = int((pd.to_numeric(all_df["Master_Confluence_Score"], errors="coerce").fillna(0.0) >= 65.0).sum())
         _save_meta = {
@@ -1445,11 +1458,14 @@ if not _snap_loaded and not all_df.empty and (
                 "high_confluence": _hc_tmp,
             },
             "snapshot_params": {
+                "universe_choice": universe_choice,
+                "universe_symbols_count": int(len(selected_symbols)),
                 "timeframe": timeframe,
                 "stage0_primary_regime": stage0_cfg["primary_regime"],
                 "stage0_strict_align": stage0_cfg["strict_align"],
                 "stage0_require_slope": stage0_cfg["require_slope"],
                 "stage0_slope_threshold_pct": stage0_cfg["slope_threshold_pct"],
+                "stage0_bypass_early_dist": bool(stage0_cfg["bypass_early_dist"]),
             },
         }
         parquet_store_engine.save_screener_snapshot(all_df, _save_meta)

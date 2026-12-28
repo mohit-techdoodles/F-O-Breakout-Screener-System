@@ -179,11 +179,14 @@ def build_screener_snapshot_once(
         },
         "low_confluence_excluded": low_conf_list,
         "snapshot_params": {
+            "universe_choice": "Full F&O Universe (180+)" if len(syms) > 50 else "Custom Subset",
+            "universe_symbols_count": int(len(syms)),
             "timeframe": timeframe,
             "stage0_primary_regime": stage0_primary_regime,
             "stage0_strict_align": stage0_strict_align,
             "stage0_require_slope": stage0_require_slope,
             "stage0_slope_threshold_pct": stage0_slope_threshold_pct,
+            "stage0_bypass_early_dist": False,
         },
     }
 
