@@ -875,6 +875,11 @@ _CLEAN_COL_LABELS: Dict[str, str] = {
     "Bullish_Gate_Pass": "Bull Gate",
     "Bearish_Gate_Pass": "Bear Gate",
     "Stage0_Matrix_Verdict": "Matrix Verdict",
+    "Playbook_Tag": "Playbook",
+    "Sub_Stage": "Sub-Stage",
+    "Clear_Air_Tag": "Clear Air",
+    "Stage1_Base_Weeks": "Base (W)",
+    "Stage3_Churn_Flag": "Stage 3 Churn",
 }
 
 

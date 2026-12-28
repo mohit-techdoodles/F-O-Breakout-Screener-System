@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 import dual_30w_sma_gatekeeper_engine
+import confluence_screener_engine
 import fno_derivatives_risk_layer
 import master_confluence_dedup
 import parquet_store_engine
@@ -150,6 +151,9 @@ def build_screener_snapshot_once(
         )
         all_df = stage3_52w_high_50ema_short_engine.annotate_stage3_confluence_and_risk(all_df)
         all_df = master_confluence_dedup.enrich_master_confluence_df(all_df)
+        all_df = confluence_screener_engine.enrich_confluence_playbook_df(
+            all_df, daily_cache=base_meta.get("daily_cache", {})
+        )
 
     hc_count = 0
     low_conf_list: List[Dict[str, Any]] = []

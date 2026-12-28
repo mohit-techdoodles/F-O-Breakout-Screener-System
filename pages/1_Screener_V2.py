@@ -37,6 +37,8 @@ import master_confluence_dedup
 import parquet_store_engine
 import stage3_52w_high_50ema_short_engine
 import dual_30w_sma_gatekeeper_engine
+import confluence_screener_engine
+import tabs.confluence_screener
 import ui_theme
 
 importlib.reload(fo_stocks)
@@ -60,6 +62,8 @@ importlib.reload(darvas_box_engine)
 importlib.reload(master_confluence_dedup)
 importlib.reload(stage3_52w_high_50ema_short_engine)
 importlib.reload(dual_30w_sma_gatekeeper_engine)
+importlib.reload(confluence_screener_engine)
+importlib.reload(tabs.confluence_screener)
 
 from fo_stocks import TOP_30_LIQUID, NIFTY_50, BANK_NIFTY, get_fo_universe
 from screener_v2_engine import (
@@ -1419,6 +1423,12 @@ all_df = master_confluence_dedup.enrich_master_confluence_df(
     stage0_primary_regime=stage0_cfg["primary_regime"],
     bypass_stage3_early_dist=stage0_cfg["bypass_early_dist"],
 )
+if (not _snap_loaded) or ("confluence_score" not in all_df.columns) or ("playbook" not in all_df.columns):
+    all_df = confluence_screener_engine.enrich_confluence_playbook_df(
+        all_df,
+        daily_cache=base_meta.get("daily_cache", {}),
+        allow_early_dist_override=stage0_cfg["bypass_early_dist"],
+    )
 
 # Persist compact snapshot atomically on Full Universe live scan or first cold boot so next loads take < 10ms
 if not _snap_loaded and not all_df.empty and (
@@ -1654,6 +1664,7 @@ def render_funnel_and_leaderboard_fragment(df_full: pd.DataFrame, meta_info: Dic
     if not top5_master_df.empty:
         lb_cols = [
             "Symbol", "LTP", "Chg%", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_SMA", "Stock_30W_Dist%",
+            "Playbook_Tag", "Sub_Stage", "Clear_Air_Tag", "Stage1_Base_Weeks",
             "Stock_30W_ATR_Mult", "Weekly_Confirm_Status", "Chop_Zone_Badge", "Freshness_Tag", "ATR%_14D", "UD_Vol_Ratio_50D", "Extended_Flag",
             "Master_Confluence_Score", "Master_Direction",
             "Master_Structural_State", "Darvas_Stack_State_D", "Darvas_Upgrade_Signal_D",
@@ -1835,8 +1846,9 @@ if not all_df.empty:
             all_df = all_df[all_df["Has_Exact_Decimal_70_75"] == True].copy()
 
 # ----------------- Main View Tabs (Short Clean Labels) -----------------
-tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
+tab1, tab_playbooks, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
     "🎯 Breakouts",
+    "🧩 Playbooks",
     "🔮 Money Zone",
     "📅 Mon R1/S1",
     "📐 Fibonacci",
@@ -1846,6 +1858,47 @@ tab1, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.t
     "📈 Charts",
     "📜 Spec"
 ], key="main_v2_tabs", on_change="rerun")
+
+# =====================================================================
+# TAB PLAYBOOKS: CONFLUENCE SCREENER & SWING PLAYBOOK ENGINE (SPEC SEC 5)
+# =====================================================================
+with tab_playbooks:
+    def _load_lazy_200(sym_k: str):
+        d_df = parquet_store_engine.load_ticker_history_lazy(
+            sym_k,
+            parquet_path=parquet_store_engine.DAILY_MULTI_PARQUET,
+            engine="polars",
+            allow_1d_fallback=True,
+        )
+        if d_df is None or d_df.empty:
+            d_df = st.session_state.get("daily_cache_v2", {}).get(sym_k)
+        return d_df.tail(200).copy() if (d_df is not None and not d_df.empty) else None
+
+    def _render_pb_drawer_with_sizer(picked_row: pd.Series, ohlcv_200):
+        tabs.confluence_screener._render_default_execution_drawer(picked_row, ohlcv_200)
+        lot_sz = int(picked_row.get("Lot_Size", 0) or 0)
+        rec_lots = int(picked_row.get("Recommended_Lots", 0) or 0)
+        c_series = str(picked_row.get("Contract_Series", "CURRENT_MONTH") or "CURRENT_MONTH")
+        sizing_st = str(picked_row.get("Sizing_Status", "OK") or "OK")
+        r_lot = float(picked_row.get("Risk_Per_Lot_INR", 0.0) or 0.0)
+        sc1, sc2, sc3, sc4 = st.columns(4)
+        sc1.metric("Contract Series", c_series)
+        sc2.metric("NSE Lot Size", f"{lot_sz:,}" if lot_sz > 0 else "N/A")
+        sc3.metric("Recommended Lots", f"{rec_lots}", sizing_st)
+        sc4.metric("Risk / Lot", f"₹{r_lot:,.0f}" if r_lot > 0 else "N/A")
+
+    _pb_tab_df = all_df.copy()
+    if not stage0_cfg["bypass_early_dist"]:
+        _pb_tab_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
+            _pb_tab_df, stage0_cfg["primary_regime"], direction_cols=["bias"], allow_neutral=True,
+        )
+    _mkt_breadth_pct = float((base_meta.get("market_breadth") or {}).get("fno_breadth_pct", 50.0) or 50.0)
+    tabs.confluence_screener.render_confluence_screener_tab(
+        snapshot_df=_pb_tab_df,
+        market_breadth_pct=_mkt_breadth_pct,
+        load_ohlcv_fn=_load_lazy_200,
+        render_deep_dive_fn=_render_pb_drawer_with_sizer,
+    )
 
 # =====================================================================
 # TAB 1: CORE MTF BREAKOUTS
