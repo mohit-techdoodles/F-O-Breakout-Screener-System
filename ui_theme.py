@@ -381,6 +381,21 @@ SHARED_RESPONSIVE_CSS = """
             min-height: 38px !important;
             font-size: 0.78rem !important;
         }
+        [data-testid="stPills"] {
+            display: flex !important;
+            flex-wrap: wrap !important;
+            gap: 6px !important;
+        }
+        [data-testid="stPills"] button {
+            min-height: 38px !important;
+            padding: 5px 10px !important;
+            font-size: 0.78rem !important;
+            white-space: nowrap !important;
+        }
+        [data-testid="stSlider"] {
+            padding-top: 2px !important;
+            padding-bottom: 4px !important;
+        }
         .skeleton-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
             gap: 8px !important;
@@ -598,6 +613,14 @@ def get_compact_table_columns(view_type: str, available_cols: List[str]) -> List
             "Symbol", "LTP (₹)", "30W Regime", "30W Slope %",
             "Trigger Signal", "Monthly PP (₹)",
         ],
+        "playbooks": [
+            "ticker", "stock_slope_badge", "playbook_display",
+            "confluence_score", "structural_stop", "target_1",
+        ],
+        "slope_30w": [
+            "Symbol", "LTP", "Aligned_Regime",
+            "Stock_30W_Slope%", "Stock_30W_Slope", "Stock_30W_Dist%",
+        ],
     }
     wanted = presets.get(view_type, [])
     avail_set = set(available_cols)
@@ -614,23 +637,27 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
         except Exception:
             return default
 
-    sym = str(_g("Symbol", _g("Index / Sector", "N/A")))
-    ltp = _g("LTP", _g("LTP (₹)", None))
+    sym = str(_g("Symbol", _g("ticker", _g("Index / Sector", "N/A"))))
+    ltp = _g("LTP", _g("close", _g("LTP (₹)", None)))
     chg = _g("Chg%", _g("Chg %", _g("Day Chg %", None)))
-    score = _g("Master_Confluence_Score", _g("Confluence_Score", _g("Target 1 Hit Rate %", None)))
-    direction = str(_g("Master_Direction", _g("Risk_Direction", _g("Cluster Bias", _g("Monthly_Pivot_Trend", "NEUTRAL")))) or "NEUTRAL").upper()
+    score = _g("confluence_score", _g("Master_Confluence_Score", _g("Confluence_Score", _g("Target 1 Hit Rate %", None))))
+    direction = str(_g("bias", _g("Master_Direction", _g("Risk_Direction", _g("Cluster Bias", _g("Monthly_Pivot_Trend", "NEUTRAL"))))) or "NEUTRAL").upper()
     regime = str(_g("Aligned_Regime", _g("30W Regime", "NEUTRAL")) or "NEUTRAL")
-    slope_pct = _g("Stock_30W_Slope%", _g("Index_30W_Slope%", _g("30W Slope %", None)))
-    dist_pct = _g("Stock_30W_Dist%", _g("Index_30W_Dist%", _g("30W Dist %", None)))
-    atr_m = _g("Stock_30W_ATR_Mult", None)
-    entry = _g("Plan_Entry", _g("Monthly PP (₹)", _g("Weekly Pivot PP (₹)", _g("Monthly_PP", _g("PD_VAH", None)))))
-    sl = _g("Plan_SL", _g("Stop Loss", _g("Monthly S1 (₹)", _g("Monthly_S1", None))))
-    t1 = _g("Plan_T1", _g("Target 1 (₹)", _g("Target 1 [-0.272] (₹)", _g("Target 1", _g("Monthly R1 (₹)", None)))))
-    sizing = str(_g("Sizing_Status", _g("MTF_Signal", _g("Trigger Signal", _g("Trigger_Signals", _g("MS2 Match Type", "OK"))))) or "OK")
-    w_conf = str(_g("Weekly_Confirm_Status", "") or "")
+    slope_pct = _g("Stock_30W_Slope%", _g("stock_slope_4w_pct", _g("Index_30W_Slope%", _g("30W Slope %", None))))
+    dist_pct = _g("Stock_30W_Dist%", _g("stock_dist_30w_pct", _g("Index_30W_Dist%", _g("30W Dist %", None))))
+    atr_m = _g("Stock_30W_ATR_Mult", _g("ext_atr", None))
+    entry = _g("Plan_Entry", _g("close", _g("Monthly PP (₹)", _g("Weekly Pivot PP (₹)", _g("Monthly_PP", _g("PD_VAH", None))))))
+    sl = _g("structural_stop", _g("Plan_SL", _g("Stop Loss", _g("Monthly S1 (₹)", _g("Monthly_S1", None)))))
+    t1 = _g("target_1", _g("Plan_T1", _g("Target 1 (₹)", _g("Target 1 [-0.272] (₹)", _g("Target 1", _g("Monthly R1 (₹)", None))))))
+    sizing = str(_g("playbook_display", _g("Playbook_Tag", _g("Sizing_Status", _g("MTF_Signal", _g("Trigger Signal", _g("Trigger_Signals", _g("MS2 Match Type", "OK"))))))) or "OK")
+    if sizing in ("None", ""):
+        sizing = str(_g("Sizing_Status", _g("Stock_30W_Slope", "OK")) or "OK")
+    w_conf = str(_g("Weekly_Confirm_Status", _g("weekly_confirm_status", "")) or "")
     chop = str(_g("Chop_Zone_Badge", "") or "")
-    fresh = str(_g("Freshness_Tag", "") or "")
-    struct_st = str(_g("Master_Structural_State", _g("MTF_Signal", _g("Macro Zone", ""))) or "")
+    fresh = str(_g("Freshness_Tag", _g("sub_stage", "")) or "")
+    struct_st = str(_g("Master_Structural_State", _g("guardrail_summary", _g("MTF_Signal", _g("Macro Zone", "")))) or "")
+    stk_badge = str(_g("stock_slope_badge", "") or "")
+    sec_badge = str(_g("sector_slope_badge", "") or "")
 
     def _to_float(val: Any) -> Optional[float]:
         if val in (None, ""):
@@ -683,6 +710,10 @@ def build_signal_card_html(row: Any, is_selected: bool = False) -> str:
         tags.append(f'<span class="signal-pill" style="background:rgba(148,163,184,0.14); color:#CBD5E1;">{html.escape(fresh)}</span>')
     if struct_st and struct_st not in ("None", "FORMING", "NEUTRAL"):
         tags.append(f'<span class="signal-pill" style="background:rgba(168,85,247,0.14); color:#D8B4FE;">{html.escape(struct_st[:26])}</span>')
+    if stk_badge and "N/A" not in stk_badge:
+        tags.append(f'<span class="signal-pill" style="background:rgba(16,185,129,0.14); color:#6EE7B7;">Stk: {html.escape(stk_badge)}</span>')
+    if sec_badge and "N/A" not in sec_badge:
+        tags.append(f'<span class="signal-pill" style="background:rgba(148,163,184,0.14); color:#CBD5E1;">Sec: {html.escape(sec_badge)}</span>')
 
     sel_cls = " signal-card-selected" if is_selected else ""
     sc_pill = (
@@ -724,7 +755,7 @@ def render_signal_cards_grid(df: pd.DataFrame, max_cards: int = 20, selected_sym
         return
     sub = df.head(max_cards)
     cards_html = "".join(
-        build_signal_card_html(row, is_selected=(str(row.get("Symbol", "")) == str(selected_sym or "")))
+        build_signal_card_html(row, is_selected=(str(row.get("Symbol", row.get("ticker", ""))) == str(selected_sym or "")))
         for _, row in sub.iterrows()
     )
     st.markdown(

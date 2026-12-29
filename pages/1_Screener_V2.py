@@ -1936,22 +1936,23 @@ with tab_30w_slope:
         "**every stock** in the active universe plus any custom NSE symbol — **zero** Stage 0, Sector, Volume, or Breakout exclusions."
     )
 
-    _s30_c1, _s30_c2, _s30_c3 = st.columns([2.0, 1.3, 1.7], gap="small")
+    _s30_c1, _s30_c2, _s30_c3 = st.columns([1.9, 1.3, 1.8], gap="small")
     with _s30_c1:
         _custom_slope_raw = st.text_input(
-            "Check Any NSE Stock(s) (comma-separated)",
+            "Search NSE Stock(s) (any symbol, comma-separated)",
             value="",
-            placeholder="e.g. RELIANCE, TCS, CDSL, MRF, ZOMATO",
+            placeholder="e.g. RELIANCE or TCS, CDSL (empty = all)",
             key="unfiltered_30w_custom_syms",
-            help="Type any NSE symbol (even outside F&O) to inspect its 30W SMA & Slope alongside the selected universe.",
+            help="Leave empty to view the full active universe. Enter specific symbol(s) (even non-F&O) to view ONLY those stock(s).",
         )
     with _s30_c2:
-        _slope_search_q = st.text_input(
-            "Filter Symbol",
-            value="",
-            placeholder="Filter list...",
-            key="unfiltered_30w_search",
-        ).strip().upper()
+        _stage_filter_opt = st.selectbox(
+            "Stage Filter",
+            options=["All Stages", "Stage 1", "Stage 2", "Stage 3", "Stage 4"],
+            index=0,
+            key="unfiltered_30w_stage_filter",
+            help="Filter stocks by Stan Weinstein 30W SMA Stage (Stage 1: Basing, Stage 2: Advancing, Stage 3: Topping, Stage 4: Declining).",
+        )
     with _s30_c3:
         _slope_dir_opt = st.segmented_control(
             "Slope Filter",
@@ -1983,14 +1984,34 @@ with tab_30w_slope:
     _missing_for_1y = [s for s in selected_symbols if str(s).replace(".NS", "").strip().upper() not in _base_daily_map]
     _df_1y_slope = get_daily_1y_data_cached(tuple(selected_symbols)) if _missing_for_1y else None
 
-    _missing_custom = tuple(
-        s for s in _custom_syms_list
-        if s not in _base_daily_map and s not in {str(x).replace(".NS", "").strip().upper() for x in selected_symbols}
-    )
-    if _missing_custom:
-        _base_daily_map.update(fetch_custom_daily_1y_cached(_missing_custom))
+    _universe_clean_syms = [str(x).replace(".NS", "").strip().upper() for x in selected_symbols]
+    _all_known_fo = {str(x).replace(".NS", "").strip().upper() for x in get_fo_universe()} | set(_universe_clean_syms)
+    _matched_search_syms: list[str] = []
+    _fetch_custom_syms: list[str] = []
+    if _custom_syms_list:
+        for _q_tok in _custom_syms_list:
+            if _q_tok in _all_known_fo:
+                if _q_tok not in _matched_search_syms:
+                    _matched_search_syms.append(_q_tok)
+                if _q_tok not in _base_daily_map and _q_tok not in _universe_clean_syms:
+                    _fetch_custom_syms.append(_q_tok)
+            else:
+                _sub_hits = [u for u in _universe_clean_syms if _q_tok in u]
+                if _sub_hits:
+                    for _h in _sub_hits:
+                        if _h not in _matched_search_syms:
+                            _matched_search_syms.append(_h)
+                else:
+                    if _q_tok not in _matched_search_syms:
+                        _matched_search_syms.append(_q_tok)
+                    if _q_tok not in _base_daily_map:
+                        _fetch_custom_syms.append(_q_tok)
+        if _fetch_custom_syms:
+            _base_daily_map.update(fetch_custom_daily_1y_cached(tuple(_fetch_custom_syms)))
+        _all_check_syms = _matched_search_syms
+    else:
+        _all_check_syms = _universe_clean_syms
 
-    _all_check_syms = list(dict.fromkeys([*_custom_syms_list, *selected_symbols]))
     _ltp_map_30w = (
         dict(zip(raw_df["Symbol"].astype(str).str.upper(), raw_df["LTP"]))
         if (not raw_df.empty and "Symbol" in raw_df.columns and "LTP" in raw_df.columns)
@@ -2007,14 +2028,24 @@ with tab_30w_slope:
     if _slope_all_df.empty:
         st.info("ℹ️ Daily price history not available yet for these symbols. Verify market feed or type an NSE symbol above.")
     else:
-        _n_tot_30w = len(_slope_all_df)
-        _n_rise_30w = int((_slope_all_df["Stock_30W_Slope"] == "RISING").sum())
-        _n_fall_30w = int((_slope_all_df["Stock_30W_Slope"] == "FALLING").sum())
-        _n_flat_30w = int((_slope_all_df["Stock_30W_Slope"] == "FLAT").sum())
+        _slope_view = _slope_all_df.copy()
+        if _stage_filter_opt != "All Stages" and "Weinstein_Stage" in _slope_view.columns:
+            _slope_view = _slope_view[_slope_view["Weinstein_Stage"] == _stage_filter_opt].copy()
+        if _slope_dir_opt.startswith("📈"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "RISING"].copy()
+        elif _slope_dir_opt.startswith("📉"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FALLING"].copy()
+        elif _slope_dir_opt.startswith("➖"):
+            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FLAT"].copy()
+
+        _n_tot_30w = len(_slope_view)
+        _n_rise_30w = int((_slope_view["Stock_30W_Slope"] == "RISING").sum()) if not _slope_view.empty else 0
+        _n_fall_30w = int((_slope_view["Stock_30W_Slope"] == "FALLING").sum()) if not _slope_view.empty else 0
+        _n_flat_30w = int((_slope_view["Stock_30W_Slope"] == "FLAT").sum()) if not _slope_view.empty else 0
 
         ui_theme.render_bento_kpi_grid(
             [
-                {"label": "Total Stocks (Unfiltered)", "value": _n_tot_30w, "color": "#60A5FA"},
+                {"label": "Matching Stocks", "value": _n_tot_30w, "color": "#60A5FA"},
                 {"label": "📈 Rising 30W Slope", "value": _n_rise_30w, "color": "#10B981"},
                 {"label": "📉 Falling 30W Slope", "value": _n_fall_30w, "color": "#FB7185"},
                 {"label": "➖ Flat 30W Slope", "value": _n_flat_30w, "color": "#94A3B8"},
@@ -2024,22 +2055,10 @@ with tab_30w_slope:
             margin_bottom="10px",
         )
 
-        _slope_view = _slope_all_df.copy()
-        if _slope_search_q:
-            _slope_view = _slope_view[_slope_view["Symbol"].astype(str).str.upper().str.contains(_slope_search_q, na=False)].copy()
-        if _slope_dir_opt.startswith("📈"):
-            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "RISING"].copy()
-        elif _slope_dir_opt.startswith("📉"):
-            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FALLING"].copy()
-        elif _slope_dir_opt.startswith("➖"):
-            _slope_view = _slope_view[_slope_view["Stock_30W_Slope"] == "FLAT"].copy()
-
-        if _custom_syms_list and not _slope_view.empty:
-            _c_set = set(_custom_syms_list)
-            _slope_view["_pin"] = _slope_view["Symbol"].isin(_c_set)
+        if not _slope_view.empty:
             _slope_view = _slope_view.sort_values(
-                by=["_pin", "Stock_30W_Slope%"], ascending=[False, False], na_position="last"
-            ).drop(columns=["_pin"]).reset_index(drop=True)
+                by=["Stock_30W_Slope%"], ascending=[False], na_position="last"
+            ).reset_index(drop=True)
 
         _slope_fmt = {
             "LTP": "₹{:.2f}",
@@ -2048,24 +2067,43 @@ with tab_30w_slope:
             "Stock_30W_SMA": "₹{:.2f}",
             "Stock_30W_Dist%": "{:+.2f}%",
         }
-        st.dataframe(
-            _slope_view.style.format(_slope_fmt, na_rep="N/A"),
-            key="unfiltered_30w_slope_grid",
-            width="stretch",
-            height=min(560, max(240, 56 + len(_slope_view) * 35)),
-            hide_index=True,
-            column_config={
+        _slope_view_mode = str(st.session_state.get("sv2_view_mode", _VIEW_MODE_OPTS[0]) or _VIEW_MODE_OPTS[0])
+        _is_slope_mobile = bool(
+            st.session_state.get("sv2_mobile_preset", False)
+            or st.session_state.get("tab4_compact_chart", False)
+            or _slope_view_mode == "📱 Signal Cards"
+        )
+        if _slope_view.empty:
+            st.info(f"ℹ️ No stocks match Stage `{_stage_filter_opt}` and Slope `{_slope_dir_opt}`. Switch Stage Filter back to `All Stages` or adjust Slope Filter above.")
+        elif _slope_view_mode == "📱 Signal Cards":
+            ui_theme.render_signal_cards_grid(_slope_view, max_cards=30, selected_sym=st.session_state.get("unfiltered_30w_chart_sym"))
+        else:
+            _disp_slope_cols = (
+                ui_theme.get_compact_table_columns("slope_30w", list(_slope_view.columns))
+                if _slope_view_mode == "📋 Compact (6 Cols)"
+                else list(_slope_view.columns)
+            )
+            _disp_slope_df = _slope_view[_disp_slope_cols].copy()
+            _slope_col_cfg = {
                 "Symbol": st.column_config.Column("Symbol", pinned=True),
                 "LTP": st.column_config.Column("Close / LTP"),
                 "30W Position": st.column_config.Column("Position"),
+                "Weinstein_Stage": st.column_config.Column("Stage"),
                 "Aligned_Regime": st.column_config.Column("30W Regime"),
                 "Stock_30W_Slope%": st.column_config.Column("30W Slope %"),
                 "Stock_30W_Slope": st.column_config.Column("Slope Trend"),
                 "Stock_30W_SMA": st.column_config.Column("30W SMA"),
                 "Stock_30W_Dist%": st.column_config.Column("30W Dist %"),
                 "Parent_Sector": st.column_config.Column("Sector"),
-            },
-        )
+            }
+            st.dataframe(
+                _disp_slope_df.style.format({k: v for k, v in _slope_fmt.items() if k in _disp_slope_df.columns}, na_rep="N/A"),
+                key="unfiltered_30w_slope_grid",
+                width="stretch",
+                height=min(560, max(240, 56 + len(_disp_slope_df) * 35)),
+                hide_index=True,
+                column_config={k: v for k, v in _slope_col_cfg.items() if k in _disp_slope_df.columns},
+            )
 
         st.download_button(
             "📥 Export Unfiltered 30W Slope Table (CSV)",
@@ -2106,11 +2144,16 @@ with tab_30w_slope:
                 _fig_30w.update_layout(
                     title=f"{_chart_sym_30w} • Daily Candles + Slope-Colored 30W Moving Average",
                     template="plotly_dark",
-                    height=420,
+                    height=340 if _is_slope_mobile else 420,
                     margin=dict(l=8, r=8, t=34, b=12),
                     xaxis_rangeslider_visible=False,
                 )
-                st.plotly_chart(_fig_30w, key=f"unfiltered_30w_ribbon_{_chart_sym_30w}", width="stretch", config={"displayModeBar": False, "scrollZoom": False})
+                st.plotly_chart(
+                    _fig_30w,
+                    key=f"unfiltered_30w_ribbon_{_chart_sym_30w}",
+                    width="stretch",
+                    config=ui_theme.get_mobile_chart_config(compact=_is_slope_mobile),
+                )
 
 # =====================================================================
 # TAB PLAYBOOKS: CONFLUENCE SCREENER & SWING PLAYBOOK ENGINE (SPEC SEC 5)
@@ -2134,17 +2177,50 @@ with tab_playbooks:
         c_series = str(picked_row.get("Contract_Series", "CURRENT_MONTH") or "CURRENT_MONTH")
         sizing_st = str(picked_row.get("Sizing_Status", "OK") or "OK")
         r_lot = float(picked_row.get("Risk_Per_Lot_INR", 0.0) or 0.0)
-        sc1, sc2, sc3, sc4 = st.columns(4)
-        sc1.metric("Contract Series", c_series)
-        sc2.metric("NSE Lot Size", f"{lot_sz:,}" if lot_sz > 0 else "N/A")
-        sc3.metric("Recommended Lots", f"{rec_lots}", sizing_st)
-        sc4.metric("Risk / Lot", f"₹{r_lot:,.0f}" if r_lot > 0 else "N/A")
-
-    _pb_tab_df = all_df.copy()
-    if not stage0_cfg["bypass_early_dist"]:
-        _pb_tab_df = dual_30w_sma_gatekeeper_engine.filter_df_by_regime_direction(
-            _pb_tab_df, stage0_cfg["primary_regime"], direction_cols=["bias"], allow_neutral=True,
+        ui_theme.render_bento_kpi_grid(
+            [
+                {"label": "Contract Series", "value": c_series, "color": "#94A3B8"},
+                {"label": "NSE Lot Size", "value": f"{lot_sz:,}" if lot_sz > 0 else "N/A", "color": "#60A5FA"},
+                {"label": "Recommended Lots", "value": f"{rec_lots}", "sub": sizing_st, "color": "#10B981" if rec_lots > 0 else "#F59E0B"},
+                {"label": "Risk / Lot", "value": f"₹{r_lot:,.0f}" if r_lot > 0 else "N/A", "color": "#F8FAFC"},
+            ],
+            desktop_cols=4,
+            mobile_cols=2,
+            margin_bottom="8px",
         )
+
+    _d_map_pb: Dict[str, pd.DataFrame] = dict(_base_daily_map) if isinstance(locals().get("_base_daily_map"), dict) else {}
+    if isinstance(st.session_state.get("daily_cache_v2"), dict):
+        for _ks_pb, _vdf_pb in st.session_state["daily_cache_v2"].items():
+            _k_clean = str(_ks_pb).replace(".NS", "").strip().upper()
+            if _k_clean not in _d_map_pb and isinstance(_vdf_pb, pd.DataFrame) and not _vdf_pb.empty:
+                _d_map_pb[_k_clean] = _vdf_pb
+    _df_1y_ref = locals().get("_df_1y_slope")
+    if _df_1y_ref is not None and isinstance(_df_1y_ref, pd.DataFrame) and not _df_1y_ref.empty:
+        _single_u = len(selected_symbols) == 1
+        for _s_pb in selected_symbols:
+            _sc_pb = str(_s_pb).replace(".NS", "").strip().upper()
+            if _sc_pb not in _d_map_pb:
+                _sl_pb = screener_v2_engine._slice_ticker_frame(_df_1y_ref, f"{_sc_pb}.NS", single_ticker_universe=_single_u)
+                if _sl_pb is not None and not _sl_pb.empty:
+                    _d_map_pb[_sc_pb] = _sl_pb
+
+    _s_gates_pb = base_meta.get("sector_gates") or {}
+    if not _s_gates_pb:
+        try:
+            _s_gates_pb = dual_30w_sma_gatekeeper_engine.load_sector_gates_parquet()
+        except Exception:
+            _s_gates_pb = {}
+
+    _pb_tab_df = confluence_screener_engine.build_dual_direction_confluence_universe(
+        symbols=list(selected_symbols),
+        base_df=all_df,
+        daily_map=_d_map_pb,
+        sector_gates=_s_gates_pb,
+        lot_sizes=nse_lot_map,
+        max_risk_inr=float(risk_max_inr),
+        allow_early_dist_override=bool(stage0_cfg["bypass_early_dist"]),
+    )
     _mkt_breadth_pct = float((base_meta.get("market_breadth") or {}).get("fno_breadth_pct", 50.0) or 50.0)
     tabs.confluence_screener.render_confluence_screener_tab(
         snapshot_df=_pb_tab_df,

@@ -63,25 +63,62 @@ def _ensure_datetime_series(s: pd.Series) -> pd.Series:
     return out[~out.index.duplicated(keep="last")].sort_index()
 
 
+def format_30w_slope_badge(slope_state: Any, slope_4w_pct: Any) -> str:
+    """Format canonical 3-state 30W slope badge, e.g. 'Rising (+1.45%)'."""
+    st_u = str(slope_state or "FLAT").strip().upper()
+    if st_u == "RISING":
+        lbl = "Rising"
+    elif st_u == "FALLING":
+        lbl = "Falling"
+    else:
+        lbl = "Flat"
+    val = pd.to_numeric(slope_4w_pct, errors="coerce")
+    if pd.notna(val) and np.isfinite(float(val)):
+        return f"{lbl} ({float(val):+.2f}%)"
+    return f"{lbl} (N/A)"
+
+
+def classify_30w_slope(
+    sma_30w_series: pd.Series,
+    dead_zone_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
+    lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
+) -> Dict[str, Any]:
+    """Classifies 30W SMA slope into RISING, FLAT, or FALLING using 4-week % change."""
+    if sma_30w_series is None or len(sma_30w_series.dropna()) < int(lookback_weeks) + 1:
+        return {"slope_state": "FLAT", "slope_4w_pct": np.nan, "slope_badge": "Flat (N/A)"}
+    clean_s = pd.to_numeric(sma_30w_series, errors="coerce").dropna()
+    curr_ma = float(clean_s.iloc[-1])
+    prev_4w_ma = float(clean_s.iloc[-(int(lookback_weeks) + 1)])
+    if prev_4w_ma <= 0 or not np.isfinite(curr_ma) or not np.isfinite(prev_4w_ma):
+        return {"slope_state": "FLAT", "slope_4w_pct": np.nan, "slope_badge": "Flat (N/A)"}
+    slope_4w_pct = ((curr_ma - prev_4w_ma) / prev_4w_ma) * 100.0
+    dz = float(dead_zone_pct)
+    if slope_4w_pct >= dz:
+        state = "RISING"
+    elif slope_4w_pct <= -dz:
+        state = "FALLING"
+    else:
+        state = "FLAT"
+    slope_round = round(slope_4w_pct, 2)
+    return {
+        "slope_state": state,
+        "slope_4w_pct": slope_round,
+        "slope_badge": format_30w_slope_badge(state, slope_round),
+    }
+
+
 def _classify_slope(
     sma_series: pd.Series,
     lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
     threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
 ) -> Tuple[str, float]:
     """Computes N-week percentage slope and classifies RISING, FALLING, or FLAT."""
-    if sma_series is None or len(sma_series) < int(lookback_weeks) + 1:
-        return "FLAT", np.nan
-    curr_ma = float(sma_series.iloc[-1])
-    prev_ma = float(sma_series.iloc[-(int(lookback_weeks) + 1)])
-    if prev_ma <= 0 or not np.isfinite(curr_ma) or not np.isfinite(prev_ma):
-        return "FLAT", np.nan
-    slope_pct = ((curr_ma - prev_ma) / prev_ma) * 100.0
-    thr = float(threshold_pct)
-    if slope_pct >= thr:
-        return "RISING", round(slope_pct, 2)
-    if slope_pct <= -thr:
-        return "FALLING", round(slope_pct, 2)
-    return "FLAT", round(slope_pct, 2)
+    res = classify_30w_slope(
+        sma_30w_series=sma_series,
+        dead_zone_pct=threshold_pct,
+        lookback_weeks=lookback_weeks,
+    )
+    return str(res["slope_state"]), res["slope_4w_pct"]
 
 
 def evaluate_sector_30w_gates(
@@ -615,6 +652,9 @@ def check_stage0_stock_gate(
     sec_regime = str(sec_info.get("regime", "INSUFFICIENT_DATA")).upper()
     sec_dist = sec_info.get("dist_pct", np.nan)
     sec_atr_mult = sec_info.get("atr_mult", np.nan)
+    sec_slope = str(sec_info.get("slope", "FLAT")).upper()
+    sec_slope_pct = sec_info.get("slope_pct", np.nan)
+    sec_slope_badge = format_30w_slope_badge(sec_slope, sec_slope_pct)
     sec_quad = (sector_quadrants or {}).get(parent_sec, "")
     matrix = classify_sector_30w_rotation_matrix(
         sec_regime, sec_quad, bypass_30w_early_dist=bypass_30w_early_dist
@@ -797,7 +837,11 @@ def check_stage0_stock_gate(
         "sector_30w_regime": sec_regime,
         "sector_30w_dist_pct": sec_dist,
         "sector_30w_atr_mult": sec_atr_mult,
+        "sector_30w_slope": sec_slope,
+        "sector_30w_slope_pct": sec_slope_pct,
+        "sector_slope_badge": sec_slope_badge,
         "stock_30w_atr_mult": stock_atr_mult,
+        "stock_slope_badge": format_30w_slope_badge(st_res.get("slope"), st_res.get("stock_30w_slope_pct")),
         "stage0_verdict": matrix["macro_verdict"],
         "early_dist_override": early_dist_override,
         **st_res,
@@ -1040,10 +1084,20 @@ def filter_dataframe_by_stage0(
         row_dict["Stock_30W_Dist%"] = gate["stock_30w_dist_pct"]
         row_dict["Stock_30W_Slope"] = gate["slope"]
         row_dict["Stock_30W_Slope%"] = gate["stock_30w_slope_pct"]
+        row_dict["stock_slope_badge"] = gate.get(
+            "stock_slope_badge",
+            format_30w_slope_badge(gate["slope"], gate["stock_30w_slope_pct"]),
+        )
         row_dict["Is_Extended"] = gate["is_extended"]
         row_dict["Extended_Flag"] = gate["extended_flag"]
         row_dict["Sector_30W_Regime"] = gate["sector_30w_regime"]
         row_dict["Sector_30W_Dist%"] = gate["sector_30w_dist_pct"]
+        row_dict["Sector_30W_Slope"] = gate.get("sector_30w_slope", "FLAT")
+        row_dict["Sector_30W_Slope%"] = gate.get("sector_30w_slope_pct", np.nan)
+        row_dict["sector_slope_badge"] = gate.get(
+            "sector_slope_badge",
+            format_30w_slope_badge(gate.get("sector_30w_slope", "FLAT"), gate.get("sector_30w_slope_pct", np.nan)),
+        )
         row_dict["Stage0_Matrix_Verdict"] = gate["stage0_verdict"]
         row_dict["Weekly_Confirm_Status"] = gate["weekly_confirm_status"]
         row_dict["Weekly_Confirm_Warning"] = gate["warning_msg"]
@@ -1904,6 +1958,51 @@ def suppress_opposite_direction_columns(
     return out
 
 
+def classify_weinstein_4stage(
+    closes: pd.Series,
+    ma_weeks: int = DEFAULT_MA_WEEKS,
+    slope_lookback_weeks: int = DEFAULT_SLOPE_LOOKBACK_WEEKS,
+    slope_threshold_pct: float = DEFAULT_SLOPE_THRESHOLD_PCT,
+    live_ltp: Optional[float] = None,
+) -> str:
+    """Classify a price series into Stan Weinstein Stage 1, Stage 2, Stage 3, or Stage 4 via 30W SMA & slope."""
+    c_ser = _ensure_datetime_series(closes)
+    if c_ser.empty:
+        return "Insufficient (<30W)"
+    weekly = c_ser.resample("W-FRI").last()
+    sma_30w = weekly.rolling(window=int(ma_weeks)).mean().dropna()
+    min_bars = int(slope_lookback_weeks) + 1
+    if len(sma_30w) < min_bars:
+        return "Insufficient (<30W)"
+
+    curr_px = float(live_ltp) if (live_ltp is not None and pd.notna(live_ltp) and float(live_ltp) > 0) else float(c_ser.iloc[-1])
+    curr_ma = float(sma_30w.iloc[-1])
+    if curr_ma <= 0 or not np.isfinite(curr_ma):
+        return "Insufficient (<30W)"
+
+    ma_slope, _ = _classify_slope(sma_30w, slope_lookback_weeks, slope_threshold_pct)
+    if curr_px > curr_ma and ma_slope == "RISING":
+        return "Stage 2"
+    if curr_px < curr_ma and ma_slope == "FALLING":
+        return "Stage 4"
+    if curr_px < curr_ma and ma_slope == "RISING":
+        return "Stage 3"
+    if curr_px > curr_ma and ma_slope == "FALLING":
+        return "Stage 1"
+
+    # FLAT 30W SMA: determine prior trend before flattening (after uptrend -> Stage 3 topping; else Stage 1 base)
+    lb_idx = min(len(sma_30w), int(slope_lookback_weeks) + 9)
+    prev_4w_ma = float(sma_30w.iloc[-(int(slope_lookback_weeks) + 1)])
+    earlier_ma = float(sma_30w.iloc[-lb_idx])
+    if earlier_ma > 0 and prev_4w_ma > earlier_ma * (1.0 + float(slope_threshold_pct) / 200.0):
+        return "Stage 3"
+    if len(weekly) >= 26:
+        mid_rng = (float(weekly.tail(52).max()) + float(weekly.tail(52).min())) * 0.5
+        if curr_px >= mid_rng and curr_px > prev_4w_ma:
+            return "Stage 3"
+    return "Stage 1"
+
+
 def build_unfiltered_30w_slope_table(
     symbols: Iterable[str],
     df_1y: Optional[pd.DataFrame] = None,
@@ -1960,6 +2059,13 @@ def build_unfiltered_30w_slope_table(
             slope_threshold_pct=slope_threshold_pct,
             live_ltp=curr_px,
         )
+        w_stage = classify_weinstein_4stage(
+            closes=closes,
+            ma_weeks=ma_weeks,
+            slope_lookback_weeks=slope_lookback_weeks,
+            slope_threshold_pct=slope_threshold_pct,
+            live_ltp=curr_px,
+        )
         sma_val = gate["stock_30w_sma"]
         if pd.notna(sma_val) and sma_val > 0:
             pos_30w = "Above 30W" if curr_px > float(sma_val) else ("Below 30W" if curr_px < float(sma_val) else "At 30W")
@@ -1971,6 +2077,7 @@ def build_unfiltered_30w_slope_table(
             "LTP": round(curr_px, 2),
             "Chg%": chg_pct,
             "30W Position": pos_30w,
+            "Weinstein_Stage": w_stage,
             "Aligned_Regime": gate["aligned_regime"],
             "Stock_30W_Slope%": gate["stock_30w_slope_pct"],
             "Stock_30W_Slope": gate["slope"],

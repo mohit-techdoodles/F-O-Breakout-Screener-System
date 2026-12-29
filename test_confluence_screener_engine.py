@@ -253,6 +253,169 @@ class TestConfluenceScreenerEngine(unittest.TestCase):
         # Breadth 28% < 35% auto-defaults Min Score slider to 80!
         self.assertEqual(at.session_state["conf_min_score"], 80)
 
+    def test_three_state_slope_classifier_and_dual_deck_split_tabs(self):
+        # Verify classify_30w_slope exact 4-week +/-0.25% classification & badge format
+        s_rise = cse.classify_30w_slope(pd.Series([100.0, 100.2, 100.5, 101.0, 102.0]))
+        self.assertEqual(s_rise["slope_state"], "RISING")
+        self.assertEqual(s_rise["slope_4w_pct"], 2.0)
+        self.assertEqual(s_rise["slope_badge"], "Rising (+2.00%)")
+
+        s_flat = cse.classify_30w_slope(pd.Series([100.0, 100.05, 100.08, 100.10, 100.12]))
+        self.assertEqual(s_flat["slope_state"], "FLAT")
+        self.assertEqual(s_flat["slope_4w_pct"], 0.12)
+        self.assertEqual(s_flat["slope_badge"], "Flat (+0.12%)")
+
+        s_fall = cse.classify_30w_slope(pd.Series([100.0, 99.5, 99.0, 98.5, 98.0]))
+        self.assertEqual(s_fall["slope_state"], "FALLING")
+        self.assertEqual(s_fall["slope_4w_pct"], -2.0)
+        self.assertEqual(s_fall["slope_badge"], "Falling (-2.00%)")
+
+        def _app_dual_deck():
+            import pandas as pd
+            import tabs.confluence_screener as tcs
+            df_in = pd.DataFrame([
+                {
+                    "ticker": "INFY", "Symbol": "INFY", "sector": "NIFTY_IT",
+                    "Aligned_Regime": "Stage 2", "Stock_30W_Slope": "RISING", "Stock_30W_Slope%": 1.45,
+                    "stock_slope_state": "RISING", "stock_slope_badge": "Rising (+1.45%)",
+                    "sector_slope_state": "RISING", "sector_slope_badge": "Rising (+0.95%)",
+                    "playbook": "L1_STAGE2A_LAUNCH", "bias": "LONG",
+                    "confluence_score": 88, "sub_stage": "2A", "clear_air_tag": "CLEAR_AIR",
+                    "base_weeks": 14, "stock_dist_30w_pct": 8.5, "ext_atr": 1.1, "abs_ext_atr": 1.1,
+                    "extension_tag": "NORMAL", "close": 1560.0, "structural_stop": 1492.5,
+                    "target_1": 1680.0, "rr_ratio": 1.78, "weekly_confirm_status": "CONFIRMED_BULL",
+                    "guardrail_summary": "Clean", "pilot_size_cap": 1.0,
+                    "s3_override_eligible": False,
+                },
+                {
+                    "ticker": "RELIANCE", "Symbol": "RELIANCE", "sector": "NIFTY_ENERGY",
+                    "Aligned_Regime": "Stage 2", "Stock_30W_Slope": "FLAT", "Stock_30W_Slope%": 0.10,
+                    "stock_slope_state": "FLAT", "stock_slope_badge": "Flat (+0.10%)",
+                    "sector_slope_state": "FLAT", "sector_slope_badge": "Flat (+0.05%)",
+                    "playbook": "L2_GOLDEN_VAH_RETEST", "bias": "LONG",
+                    "confluence_score": 82, "sub_stage": "2A", "clear_air_tag": "CLEAR_AIR",
+                    "base_weeks": 12, "stock_dist_30w_pct": 6.0, "ext_atr": 0.8, "abs_ext_atr": 0.8,
+                    "extension_tag": "NORMAL", "close": 2950.0, "structural_stop": 2840.0,
+                    "target_1": 3180.0, "rr_ratio": 2.09, "weekly_confirm_status": "CONFIRMED_BULL",
+                    "guardrail_summary": "Clean", "pilot_size_cap": 1.0,
+                    "s3_override_eligible": False,
+                },
+                {
+                    "ticker": "WIPRO", "Symbol": "WIPRO", "sector": "NIFTY_IT",
+                    "Aligned_Regime": "Stage 4", "Stock_30W_Slope": "FALLING", "Stock_30W_Slope%": -1.10,
+                    "stock_slope_state": "FALLING", "stock_slope_badge": "Falling (-1.10%)",
+                    "sector_slope_state": "FALLING", "sector_slope_badge": "Falling (-0.65%)",
+                    "playbook": "S1_STAGE4A_TRAPDOOR", "bias": "SHORT",
+                    "confluence_score": 84, "sub_stage": "4A", "clear_air_tag": "MODERATE",
+                    "base_weeks": 8, "stock_dist_30w_pct": -7.5, "ext_atr": -1.3, "abs_ext_atr": 1.3,
+                    "extension_tag": "NORMAL", "close": 445.0, "structural_stop": 472.0,
+                    "target_1": 405.0, "rr_ratio": 1.48, "weekly_confirm_status": "CONFIRMED_BEAR",
+                    "guardrail_summary": "Clean", "pilot_size_cap": 1.0,
+                    "s3_override_eligible": False,
+                },
+                {
+                    "ticker": "TRENT", "Symbol": "TRENT", "sector": "NIFTY_CONSUMPTION",
+                    "Aligned_Regime": "Stage 2", "Stock_30W_Slope": "RISING", "Stock_30W_Slope%": 0.80,
+                    "stock_slope_state": "RISING", "stock_slope_badge": "Rising (+0.80%)",
+                    "sector_slope_state": "RISING", "sector_slope_badge": "Rising (+0.40%)",
+                    "playbook": None, "bias": "LONG",
+                    "confluence_score": 60, "sub_stage": "2C->3", "clear_air_tag": "MODERATE",
+                    "base_weeks": 4, "stock_dist_30w_pct": 14.0, "ext_atr": 2.2, "abs_ext_atr": 2.2,
+                    "extension_tag": "EXTENDED", "close": 6120.0, "structural_stop": 5890.0,
+                    "target_1": 6500.0, "rr_ratio": 1.65, "weekly_confirm_status": "CONFIRMED_BULL",
+                    "guardrail_summary": "EXTENDED(-10)", "pilot_size_cap": 1.0,
+                    "s3_override_eligible": True, "s3_override_score": 85,
+                    "s3_override_stop": 6350.0, "s3_override_target_1": 5720.0,
+                    "s3_override_rr": 1.74, "s3_override_guardrail": "STAGE3_CHURN",
+                },
+            ])
+            tcs.render_confluence_screener_tab(df_in, 55.0, lambda s: None, None)
+
+        at = AppTest.from_function(_app_dual_deck).run(timeout=30)
+        self.assertEqual(len(at.exception), 0)
+        # Default 30W slope filter is ["RISING", "FALLING"] -> excludes FLAT RELIANCE initially
+        self.assertEqual(set(at.session_state["conf_30w_slopes"]), {"RISING", "FALLING"})
+        self.assertEqual(len(at.dataframe), 2)
+        df_long_out = at.dataframe[0].value
+        df_short_out = at.dataframe[1].value
+        self.assertEqual(df_long_out["ticker"].tolist(), ["INFY"])
+        self.assertEqual(df_short_out["ticker"].tolist(), ["WIPRO"])
+        self.assertIn("sector_slope_badge", df_long_out.columns)
+        self.assertIn("stock_slope_badge", df_long_out.columns)
+
+        # Turning ON Allow S3 Override surfaces TRENT (> 30W SMA breakdown) inside Falling / Short Setups
+        s3_toggles = [t for t in at.toggle if t.key == "conf_allow_s3_override"]
+        self.assertEqual(len(s3_toggles), 1)
+        s3_toggles[0].set_value(True).run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertEqual(set(at.dataframe[1].value["ticker"].tolist()), {"WIPRO", "TRENT"})
+
+    def test_mobile_signal_cards_and_compact_columns_for_playbooks_and_30w_slope(self):
+        import ui_theme
+
+        css = ui_theme.SHARED_RESPONSIVE_CSS
+        self.assertIn('[data-testid="stPills"]', css)
+
+        pb_compact = ui_theme.get_compact_table_columns(
+            "playbooks",
+            ["ticker", "sector", "sector_slope_badge", "stock_slope_badge", "playbook_display", "confluence_score", "structural_stop", "target_1", "rr_ratio"],
+        )
+        self.assertEqual(
+            pb_compact,
+            ["ticker", "stock_slope_badge", "playbook_display", "confluence_score", "structural_stop", "target_1"],
+        )
+
+        slp_compact = ui_theme.get_compact_table_columns(
+            "slope_30w",
+            ["Symbol", "LTP", "Chg%", "30W Position", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_Slope", "Stock_30W_SMA", "Stock_30W_Dist%", "Parent_Sector"],
+        )
+        self.assertEqual(
+            slp_compact,
+            ["Symbol", "LTP", "Aligned_Regime", "Stock_30W_Slope%", "Stock_30W_Slope", "Stock_30W_Dist%"],
+        )
+
+        card_html = ui_theme.build_signal_card_html({
+            "ticker": "SOLARINDS",
+            "close": 11200.0,
+            "confluence_score": 85,
+            "bias": "LONG",
+            "Aligned_Regime": "Stage 2",
+            "stock_slope_badge": "Rising (+1.23%)",
+            "sector_slope_badge": "Rising (+0.85%)",
+            "playbook_display": "L2: Golden VAH Retest",
+            "structural_stop": 10750.0,
+            "target_1": 12100.0,
+        })
+        self.assertIn("SOLARINDS", card_html)
+        self.assertIn("Stk: Rising (+1.23%)", card_html)
+        self.assertIn("Sec: Rising (+0.85%)", card_html)
+
+        def _app_mobile_cards():
+            import pandas as pd
+            import streamlit as st
+            import tabs.confluence_screener as tcs
+            st.session_state["sv2_view_mode"] = "📱 Signal Cards"
+            st.session_state["sv2_mobile_preset"] = True
+            df_in = pd.DataFrame([
+                {
+                    "ticker": "INFY", "Symbol": "INFY", "sector": "NIFTY_IT",
+                    "Aligned_Regime": "Stage 2", "Stock_30W_Slope": "RISING", "Stock_30W_Slope%": 1.45,
+                    "stock_slope_state": "RISING", "stock_slope_badge": "Rising (+1.45%)",
+                    "sector_slope_state": "RISING", "sector_slope_badge": "Rising (+0.95%)",
+                    "playbook": "L1_STAGE2A_LAUNCH", "bias": "LONG",
+                    "confluence_score": 88, "sub_stage": "2A", "clear_air_tag": "CLEAR_AIR",
+                    "base_weeks": 14, "stock_dist_30w_pct": 8.5, "ext_atr": 1.1, "abs_ext_atr": 1.1,
+                    "extension_tag": "NORMAL", "close": 1560.0, "structural_stop": 1492.5,
+                    "target_1": 1680.0, "rr_ratio": 1.78, "weekly_confirm_status": "CONFIRMED_BULL",
+                    "guardrail_summary": "Clean", "pilot_size_cap": 1.0,
+                }
+            ])
+            tcs.render_confluence_screener_tab(df_in, 55.0, lambda s: None, None)
+
+        at = AppTest.from_function(_app_mobile_cards).run(timeout=30)
+        self.assertEqual(len(at.exception), 0)
+        self.assertTrue(any(s.key == "confluence_long_leaderboard_table_mobile_pick" for s in at.selectbox))
+
 
 if __name__ == "__main__":
     unittest.main()

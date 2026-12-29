@@ -25,14 +25,30 @@ import pandas as pd
 import dual_30w_sma_gatekeeper_engine
 
 
-PLAYBOOK_LABELS: Dict[str, str] = {
+LONG_PLAYBOOKS: Dict[str, str] = {
     "L1_STAGE2A_LAUNCH": "L1: Stage 2A Launch",
     "L2_GOLDEN_VAH_RETEST": "L2: Golden VAH Retest",
     "L3_STAGE2B_SQUEEZE": "L3: Stage 2B Squeeze",
+}
+
+SHORT_PLAYBOOKS: Dict[str, str] = {
     "S1_STAGE4A_TRAPDOOR": "S1: Stage 4A Trapdoor",
     "S2_BEAR_RALLY_REJECT": "S2: Bear Rally Reject",
     "S3_CLIMAX_50EMA_BREAK": "S3: Climax 50EMA Break",
 }
+
+PLAYBOOK_LABELS: Dict[str, str] = {
+    **LONG_PLAYBOOKS,
+    **SHORT_PLAYBOOKS,
+}
+
+SLOPE_LABELS: Dict[str, str] = {
+    "RISING": "Rising (>= +0.25%)",
+    "FLAT": "Flat (+/-0.25%)",
+    "FALLING": "Falling (<= -0.25%)",
+}
+
+classify_30w_slope = dual_30w_sma_gatekeeper_engine.classify_30w_slope
 
 
 def _round_nse_tick(val: float) -> float:
@@ -300,7 +316,15 @@ def compute_weinstein_enhancements(
         # Estimate run-rate pace if current week has < 5 bars
         curr_wk_period = df_d.index[-1].to_period("W-FRI")
         days_in_curr_wk = max(1, int((df_d.index.to_period("W-FRI") == curr_wk_period).sum()))
-        curr_w_vol = float(w_vols.iloc[-1]) * (5.0 / min(5, days_in_curr_wk))
+        prior_20d_avg = float(df_d["Volume"].iloc[-21:-1].mean()) if len(df_d) >= 21 else float(df_d["Volume"].iloc[:-1].mean())
+        last_d_vol = float(df_d["Volume"].iloc[-1])
+        # Guard against an early intraday session bar distorting weekly pace down to ~0.05x-0.20x
+        if days_in_curr_wk < 5 and len(df_d) >= 2 and prior_20d_avg > 0 and last_d_vol < 0.45 * prior_20d_avg:
+            prev_full_d_vol = float(df_d["Volume"].iloc[-2])
+            curr_w_adj = float(w_vols.iloc[-1]) - last_d_vol + max(last_d_vol, prev_full_d_vol)
+            curr_w_vol = curr_w_adj * (5.0 / min(5, days_in_curr_wk))
+        else:
+            curr_w_vol = float(w_vols.iloc[-1]) * (5.0 / min(5, days_in_curr_wk))
         prior_4w_vol = float(w_vols.iloc[-5:-1].mean()) if len(w_vols) >= 5 else float(w_vols.iloc[:-1].mean())
         weekly_vol_ratio_4w = round(curr_w_vol / max(prior_4w_vol, 1.0), 2)
 
@@ -385,16 +409,16 @@ def compute_weinstein_enhancements(
         overhead_pct = 100.0
         clear_air_tag = "CLEAR_AIR"
 
-    # Rule 4: Sub-Stage & Extension Tags
+    # Rule 4: Sub-Stage & Extension Tags (Spec Sec 5: Climax >= +4.5x ATR, Capitulation <= -4.0x ATR)
     ext_atr = float(r.get("Stock_30W_ATR_Mult", 0.0) or 0.0) if pd.notna(r.get("Stock_30W_ATR_Mult", np.nan)) else 0.0
     dist_30w = float(r.get("Stock_30W_Dist%", 0.0) or 0.0) if pd.notna(r.get("Stock_30W_Dist%", np.nan)) else 0.0
     w_since = int(r.get("Weeks_Since_30W_Cross", 0) or 0)
 
-    if ext_atr >= 3.0 or dist_30w >= 25.0:
+    if ext_atr >= 4.5 or dist_30w >= 30.0:
         extension_tag = "CLIMAX_OVERBOUGHT"
-    elif ext_atr <= -3.0 or dist_30w <= -25.0:
+    elif ext_atr <= -4.0 or dist_30w <= -25.0:
         extension_tag = "CAPITULATION_OVERSOLD"
-    elif abs(ext_atr) >= 2.0 or abs(dist_30w) >= 20.0:
+    elif abs(ext_atr) >= 2.5 or abs(dist_30w) >= 20.0:
         extension_tag = "EXTENDED"
     else:
         extension_tag = "NORMAL"
@@ -698,20 +722,39 @@ def enrich_confluence_playbook_df(
     df: Optional[pd.DataFrame],
     daily_cache: Optional[Dict[str, pd.DataFrame]] = None,
     allow_early_dist_override: bool = False,
+    sector_gates: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> pd.DataFrame:
-    """Enrich Screener V2 / snapshot DataFrame with Stan Weinstein, Playbook & Scoring columns."""
+    """Enrich Screener V2 / snapshot DataFrame with Stan Weinstein, Playbook, 3-State Slope & Scoring columns."""
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df.copy()
 
     out = df.copy()
     d_cache = daily_cache if daily_cache is not None else {}
+    s_gates = sector_gates if sector_gates is not None else {}
+    if not s_gates:
+        try:
+            s_gates = dual_30w_sma_gatekeeper_engine.load_sector_gates_parquet()
+        except Exception:
+            s_gates = {}
     enriched_rows: List[Dict[str, Any]] = []
+
+    def _resolve_t1_and_rr(close_v: float, stop_v: float, bias_v: str, rec_v: Dict[str, Any]) -> Tuple[float, float]:
+        cand_t1_v = rec_v.get("Ext_Target_1", rec_v.get("Fib_Target_1", rec_v.get("Plan_T1", np.nan)))
+        if pd.isna(cand_t1_v) and pd.notna(close_v) and pd.notna(stop_v):
+            rk_v = max(0.05, abs(close_v - stop_v))
+            cand_t1_v = close_v - 2.0 * rk_v if bias_v == "SHORT" else close_v + 2.0 * rk_v
+        t1_out = round(float(cand_t1_v), 2) if pd.notna(cand_t1_v) else np.nan
+        if pd.notna(close_v) and pd.notna(stop_v) and pd.notna(t1_out) and abs(close_v - stop_v) > 0:
+            rr_out = round(abs(t1_out - close_v) / abs(close_v - stop_v), 2)
+        else:
+            rr_out = np.nan
+        return t1_out, rr_out
 
     for _, row_s in out.iterrows():
         rec = row_s.to_dict()
         sym = str(rec.get("Symbol", rec.get("ticker", "")) or "").replace(".NS", "").strip().upper()
         df_d = d_cache.get(sym)
-        if (df_d is None or (isinstance(df_d, pd.DataFrame) and df_d.empty)):
+        if df_d is None or (isinstance(df_d, pd.DataFrame) and df_d.empty):
             try:
                 import parquet_store_engine
                 df_d = parquet_store_engine.load_ticker_history_lazy(sym, engine="polars", allow_1d_fallback=True)
@@ -723,6 +766,11 @@ def enrich_confluence_playbook_df(
         pb_res = classify_swing_trigger(pb_input, allow_early_dist_override=allow_early_dist_override)
         sc_res = score_confluence_playbook(pb_input, pb_res)
 
+        # Precompute live S3 Climax -> 50 EMA override candidate metadata so the UI toggle filters instantaneously
+        pb_s3 = classify_swing_trigger(pb_input, allow_early_dist_override=True) if pb_res is None else None
+        s3_eligible = bool(pb_s3 is not None and pb_s3.get("playbook") == "S3_CLIMAX_50EMA_BREAK")
+        s3_sc_res = score_confluence_playbook(pb_input, pb_s3) if s3_eligible else None
+
         close_px = float(enh["close"]) if pd.notna(enh["close"]) else np.nan
         pb_id = pb_res["playbook"] if pb_res else None
         bias = pb_res["bias"] if pb_res else ("SHORT" if enh["aligned_regime"] == "BEAR" else "LONG")
@@ -730,22 +778,55 @@ def enrich_confluence_playbook_df(
             rec.get("Plan_SL", close_px * (1.02 if bias == "SHORT" else 0.98)),
             bias=bias,
         )
+        t1_px, rr_val = _resolve_t1_and_rr(close_px, stop_px, bias, rec)
 
-        # Resolve T1 (1.272 Fib extension fallback or risk multiple) & R:R ratio cleanly
-        cand_t1 = rec.get("Ext_Target_1", rec.get("Fib_Target_1", rec.get("Plan_T1", np.nan)))
-        if pd.isna(cand_t1) and pd.notna(close_px) and pd.notna(stop_px):
-            rk = max(0.05, abs(close_px - stop_px))
-            cand_t1 = close_px - 2.0 * rk if bias == "SHORT" else close_px + 2.0 * rk
-        t1_px = round(float(cand_t1), 2) if pd.notna(cand_t1) else np.nan
-
-        if pd.notna(close_px) and pd.notna(stop_px) and pd.notna(t1_px) and abs(close_px - stop_px) > 0:
-            rr_val = round(abs(t1_px - close_px) / abs(close_px - stop_px), 2)
+        if s3_eligible and pb_s3 is not None and s3_sc_res is not None:
+            s3_stop = float(pb_s3["stop"])
+            s3_t1, s3_rr = _resolve_t1_and_rr(close_px, s3_stop, "SHORT", rec)
+            s3_score = int(s3_sc_res["confluence_score"])
+            s3_guard = str(s3_sc_res["guardrail_summary"])
         else:
-            rr_val = np.nan
+            s3_stop, s3_t1, s3_rr, s3_score, s3_guard = np.nan, np.nan, np.nan, np.nan, ""
+
+        # Three-state 30W SMA slope states & badges for BOTH Sector and Stock (Spec Sec 5.1)
+        stk_slope_st = str(rec.get("Stock_30W_Slope", "") or "").upper()
+        stk_slope_pct = pd.to_numeric(rec.get("Stock_30W_Slope%", np.nan), errors="coerce")
+        if stk_slope_st not in ("RISING", "FLAT", "FALLING") or pd.isna(stk_slope_pct):
+            try:
+                d_norm = _normalize_daily_ohlcv(df_d)
+                if not d_norm.empty:
+                    w_close = d_norm["Close"].resample("W-FRI").last()
+                    s30_cls = classify_30w_slope(w_close.rolling(30).mean())
+                    if stk_slope_st not in ("RISING", "FLAT", "FALLING"):
+                        stk_slope_st = str(s30_cls["slope_state"])
+                    if pd.isna(stk_slope_pct):
+                        stk_slope_pct = s30_cls["slope_4w_pct"]
+            except Exception:
+                pass
+        if stk_slope_st not in ("RISING", "FLAT", "FALLING"):
+            stk_slope_st = "FLAT"
+        stk_slope_pct_f = round(float(stk_slope_pct), 2) if pd.notna(stk_slope_pct) else np.nan
+        stk_slope_badge = str(
+            rec.get("stock_slope_badge")
+            or dual_30w_sma_gatekeeper_engine.format_30w_slope_badge(stk_slope_st, stk_slope_pct_f)
+        )
+
+        sector_name = str(rec.get("Parent_Sector", rec.get("sector", "UNKNOWN")) or "UNKNOWN")
+        sec_info = s_gates.get(sector_name, {}) if isinstance(s_gates, dict) else {}
+        sec_slope_st = str(rec.get("Sector_30W_Slope", sec_info.get("slope", "")) or "").upper()
+        sec_slope_pct = pd.to_numeric(rec.get("Sector_30W_Slope%", sec_info.get("slope_pct", np.nan)), errors="coerce")
+        if sec_slope_st not in ("RISING", "FLAT", "FALLING"):
+            sec_reg_u = str(rec.get("Sector_30W_Regime", sec_info.get("regime", "")) or "").upper()
+            sec_slope_st = "RISING" if sec_reg_u == "BULL" else ("FALLING" if sec_reg_u == "BEAR" else "FLAT")
+        sec_slope_pct_f = round(float(sec_slope_pct), 2) if pd.notna(sec_slope_pct) else np.nan
+        sec_slope_badge = str(
+            rec.get("sector_slope_badge")
+            or dual_30w_sma_gatekeeper_engine.format_30w_slope_badge(sec_slope_st, sec_slope_pct_f)
+        )
 
         enriched_rows.append({
             "ticker": sym,
-            "sector": str(rec.get("Parent_Sector", rec.get("sector", "UNKNOWN")) or "UNKNOWN"),
+            "sector": sector_name,
             "playbook": pb_id,
             "bias": bias if pb_id else str(rec.get("Master_Direction", "LONG" if enh["aligned_regime"] == "BULL" else ("SHORT" if enh["aligned_regime"] == "BEAR" else "NEUTRAL"))),
             "confluence_score": sc_res["confluence_score"],
@@ -771,6 +852,23 @@ def enrich_confluence_playbook_df(
             "weekly_confirm_status": pb_input["weekly_confirm_status"],
             "guardrail_summary": sc_res["guardrail_summary"],
             "pilot_size_cap": sc_res["pilot_size_cap"],
+            "stock_slope_state": stk_slope_st,
+            "stock_slope_4w_pct": stk_slope_pct_f,
+            "stock_slope_badge": stk_slope_badge,
+            "Stock_30W_Slope": stk_slope_st,
+            "Stock_30W_Slope%": stk_slope_pct_f,
+            "sector_slope_state": sec_slope_st,
+            "sector_slope_4w_pct": sec_slope_pct_f,
+            "sector_slope_badge": sec_slope_badge,
+            "Sector_30W_Slope": sec_slope_st,
+            "Sector_30W_Slope%": sec_slope_pct_f,
+            "s3_override_eligible": s3_eligible,
+            "s3_override_score": s3_score,
+            "s3_override_stop": s3_stop,
+            "s3_override_target_1": s3_t1,
+            "s3_override_rr": s3_rr,
+            "s3_override_guardrail": s3_guard,
+            "_playbook_v2": True,
             "Playbook_Tag": PLAYBOOK_LABELS.get(pb_id, "None") if pb_id else "None",
             "Playbook_Score": sc_res["confluence_score"],
             "Clear_Air_Tag": enh["clear_air_tag"],
@@ -783,3 +881,155 @@ def enrich_confluence_playbook_df(
     for col in enr_df.columns:
         out[col] = enr_df[col]
     return out
+
+
+def build_dual_direction_confluence_universe(
+    symbols: List[str],
+    base_df: Optional[pd.DataFrame],
+    daily_map: Optional[Dict[str, pd.DataFrame]] = None,
+    sector_gates: Optional[Dict[str, Dict[str, Any]]] = None,
+    lot_sizes: Optional[Dict[str, int]] = None,
+    max_risk_inr: float = 25000.0,
+    allow_early_dist_override: bool = False,
+) -> pd.DataFrame:
+    """Build combined Long + Falling/Short Confluence candidate table without Stage 0 single-side exclusion."""
+    from sector_rotation_engine import STOCK_SECTOR_MAP
+    import darvas_box_engine
+    import bb_kc_squeeze_momentum_engine
+    import stage3_52w_high_50ema_short_engine
+
+    base = base_df.copy() if (base_df is not None and not base_df.empty) else pd.DataFrame()
+    d_map = daily_map or {}
+    s_gates = sector_gates or {}
+    if not s_gates:
+        try:
+            s_gates = dual_30w_sma_gatekeeper_engine.load_sector_gates_parquet()
+        except Exception:
+            s_gates = {}
+
+    # Backfill slope badges / S3 metadata / updated extension rules on pre-loaded snapshot rows
+    if not base.empty and (
+        "sector_slope_badge" not in base.columns
+        or "stock_slope_badge" not in base.columns
+        or "s3_override_eligible" not in base.columns
+        or "_playbook_v2" not in base.columns
+    ):
+        base = enrich_confluence_playbook_df(
+            base,
+            daily_cache=d_map,
+            allow_early_dist_override=allow_early_dist_override,
+            sector_gates=s_gates,
+        )
+
+    existing_syms = set()
+    if not base.empty:
+        sym_col = "Symbol" if "Symbol" in base.columns else ("ticker" if "ticker" in base.columns else None)
+        if sym_col:
+            existing_syms = set(base[sym_col].astype(str).str.replace(".NS", "", regex=False).str.strip().str.upper())
+
+    extra_rows: List[Dict[str, Any]] = []
+    for raw_s in (symbols or []):
+        sym = str(raw_s or "").replace(".NS", "").strip().upper()
+        if not sym or sym in existing_syms:
+            continue
+        df_d = d_map.get(sym)
+        if df_d is None or (isinstance(df_d, pd.DataFrame) and df_d.empty):
+            continue
+        d_norm = _normalize_daily_ohlcv(df_d)
+        if d_norm.empty or len(d_norm) < 30:
+            continue
+
+        gate = dual_30w_sma_gatekeeper_engine.check_stage0_stock_gate(
+            symbol=sym,
+            df_daily=d_norm,
+            sector_gates=s_gates,
+            primary_regime="Off (Show All Stocks)",
+            strict_sector_stock_align=False,
+            require_slope=True,
+            bypass_30w_early_dist=True,
+        )
+
+        curr_px = float(d_norm["Close"].iloc[-1])
+        d_state = "NONE"
+        d_upg = "NONE"
+        d_floor = np.nan
+        try:
+            d_box = darvas_box_engine.enrich_darvas_upgrades(darvas_box_engine.compute_darvas_box(d_norm))
+            d_snap = darvas_box_engine.extract_latest_darvas_snapshot(d_box)
+            d_state = str(d_snap.get("darvas_state", "NONE") or "NONE").upper()
+            d_upg = str(d_snap.get("darvas_upgrade_signal", "NONE") or "NONE").upper()
+            d_floor = d_snap.get("darvas_bottom", np.nan)
+        except Exception:
+            pass
+
+        bb_long_fire = False
+        bb_alert_d = "NONE"
+        try:
+            sq_snap = bb_kc_squeeze_momentum_engine.extract_latest_snapshot(
+                bb_kc_squeeze_momentum_engine.compute_bb_kc_squeeze(d_norm)
+            )
+            bb_long_fire = bool(sq_snap.get("long_fire", False))
+            bb_alert_d = str(sq_snap.get("alert_trigger", "NONE") or "NONE").upper()
+        except Exception:
+            pass
+
+        s3_active = False
+        s3_ema20 = np.nan
+        try:
+            s3_snap = stage3_52w_high_50ema_short_engine.evaluate_stage3_snapshot(d_norm)
+            s3_active = bool(s3_snap.get("stage3_active", False))
+            s3_ema20 = s3_snap.get("stage3_ema20", np.nan)
+        except Exception:
+            pass
+
+        lot_sz = int((lot_sizes or {}).get(sym, 0) or 0)
+        extra_rows.append({
+            "Symbol": sym,
+            "LTP": round(curr_px, 2),
+            "Parent_Sector": gate.get("parent_sector", STOCK_SECTOR_MAP.get(sym, "UNKNOWN")),
+            "Aligned_Regime": gate.get("aligned_regime", "NEUTRAL"),
+            "Stock_30W_SMA": gate.get("stock_30w_sma", np.nan),
+            "Stock_30W_Dist%": gate.get("stock_30w_dist_pct", np.nan),
+            "Stock_ATR_14": gate.get("atr_14", np.nan),
+            "Stock_30W_ATR_Mult": gate.get("stock_30w_atr_mult", np.nan),
+            "Stock_30W_Slope": gate.get("slope", "FLAT"),
+            "Stock_30W_Slope%": gate.get("stock_30w_slope_pct", np.nan),
+            "stock_slope_badge": gate.get("stock_slope_badge", "Flat (N/A)"),
+            "Sector_30W_Regime": gate.get("sector_30w_regime", "NEUTRAL"),
+            "Sector_30W_Dist%": gate.get("sector_30w_dist_pct", np.nan),
+            "Sector_30W_ATR_Mult": gate.get("sector_30w_atr_mult", np.nan),
+            "Sector_30W_Slope": gate.get("sector_30w_slope", "FLAT"),
+            "Sector_30W_Slope%": gate.get("sector_30w_slope_pct", np.nan),
+            "sector_slope_badge": gate.get("sector_slope_badge", "Flat (N/A)"),
+            "Weekly_Confirm_Status": gate.get("weekly_confirm_status", "UNCONFIRMED"),
+            "Is_Chop_Zone": bool(gate.get("is_chop_zone", False)),
+            "Weeks_Since_30W_Cross": int(gate.get("weeks_since_30w_cross", 0) or 0),
+            "UD_Vol_Ratio_50D": gate.get("ud_vol_ratio_50d", 1.0),
+            "Darvas_State_D": d_state,
+            "Darvas_Upgrade_Signal_D": d_upg,
+            "Darvas_Bottom_D": d_floor,
+            "Darvas_Any_Breakout": d_state in ("BREAKOUT", "BREAKOUT_LOW_VOL") or d_upg in ("RETEST_HOLD_LONG", "DARVAS_TRAP_LONG"),
+            "Darvas_Any_Breakdown": d_state in ("BREAKDOWN", "BREAKDOWN_LOW_VOL") or d_upg in ("RETEST_HOLD_SHORT", "DARVAS_TRAP_SHORT"),
+            "BB_KC_Long_Fire_D": bb_long_fire,
+            "BB_KC_Alert_D": bb_alert_d,
+            "Stage3_Active": s3_active,
+            "Stage3_EMA20": s3_ema20,
+            "Lot_Size": lot_sz,
+            "Contract_Series": "CURRENT_MONTH",
+            "Recommended_Lots": 1 if lot_sz > 0 else 0,
+            "Sizing_Status": "50%_PILOT" if str(gate.get("weekly_confirm_status", "")).startswith("UNCONFIRMED") else "OK",
+            "Risk_Per_Lot_INR": round(float(max_risk_inr) * 0.25, 2) if lot_sz > 0 else 0.0,
+        })
+
+    if not extra_rows:
+        return base
+
+    extra_df = enrich_confluence_playbook_df(
+        pd.DataFrame(extra_rows),
+        daily_cache=d_map,
+        allow_early_dist_override=allow_early_dist_override,
+        sector_gates=s_gates,
+    )
+    if base.empty:
+        return extra_df
+    return pd.concat([base, extra_df], ignore_index=True, sort=False)

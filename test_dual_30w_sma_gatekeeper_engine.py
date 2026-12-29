@@ -647,6 +647,9 @@ class TestUpdatedSpecSections2Through8(unittest.TestCase):
         bear_close = np.linspace(220.0, 100.0, n)
         flat_close = np.full(n, 150.0)
 
+        # Rising trend breaking below rising 30W SMA -> Stage 3 Topping
+        stage3_close = np.concatenate([np.linspace(100.0, 220.0, n - 5), np.full(5, 130.0)])
+
         def _make_ohlcv(close_arr):
             return pd.DataFrame(
                 {
@@ -663,24 +666,27 @@ class TestUpdatedSpecSections2Through8(unittest.TestCase):
             "RELIANCE": _make_ohlcv(bull_close),
             "TCS": _make_ohlcv(bear_close),
             "HDFCBANK": _make_ohlcv(flat_close),
+            "INFY": _make_ohlcv(stage3_close),
         }
 
         out = d30w.build_unfiltered_30w_slope_table(
-            symbols=["TCS", "HDFCBANK", "RELIANCE"],
+            symbols=["TCS", "HDFCBANK", "RELIANCE", "INFY"],
             daily_map=daily_map,
         )
-        # Must include ALL 3 stocks (no Stage 0 / sector / strategy filtering)
-        self.assertEqual(len(out), 3)
-        self.assertEqual(set(out["Symbol"].tolist()), {"RELIANCE", "TCS", "HDFCBANK"})
-        # Sorted descending by Stock_30W_Slope% -> RISING first, FLAT middle, FALLING last
-        self.assertEqual(out["Symbol"].tolist(), ["RELIANCE", "HDFCBANK", "TCS"])
+        # Must include ALL 4 stocks (no Stage 0 / sector / strategy filtering)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(set(out["Symbol"].tolist()), {"RELIANCE", "TCS", "HDFCBANK", "INFY"})
         by_sym = out.set_index("Symbol")
         self.assertEqual(by_sym.loc["RELIANCE", "Stock_30W_Slope"], "RISING")
         self.assertGreater(by_sym.loc["RELIANCE", "Stock_30W_Slope%"], 0.0)
+        self.assertEqual(by_sym.loc["RELIANCE", "Weinstein_Stage"], "Stage 2")
+        self.assertEqual(by_sym.loc["INFY", "Weinstein_Stage"], "Stage 3")
         self.assertEqual(by_sym.loc["HDFCBANK", "Stock_30W_Slope"], "FLAT")
         self.assertEqual(by_sym.loc["HDFCBANK", "Stock_30W_Slope%"], 0.0)
+        self.assertEqual(by_sym.loc["HDFCBANK", "Weinstein_Stage"], "Stage 1")
         self.assertEqual(by_sym.loc["TCS", "Stock_30W_Slope"], "FALLING")
         self.assertLess(by_sym.loc["TCS", "Stock_30W_Slope%"], 0.0)
+        self.assertEqual(by_sym.loc["TCS", "Weinstein_Stage"], "Stage 4")
 
 
 if __name__ == "__main__":

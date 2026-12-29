@@ -1731,11 +1731,25 @@ def fetch_universe_data_v2(
             "Stock_30W_ATR_Mult": stage0_info.get("stock_30w_atr_mult", np.nan),
             "Stock_30W_Slope": stage0_info["slope"],
             "Stock_30W_Slope%": stage0_info["stock_30w_slope_pct"],
+            "stock_slope_badge": stage0_info.get(
+                "stock_slope_badge",
+                dual_30w_sma_gatekeeper_engine.format_30w_slope_badge(
+                    stage0_info["slope"], stage0_info["stock_30w_slope_pct"]
+                ),
+            ),
             "Is_Extended": stage0_info["is_extended"],
             "Extended_Flag": stage0_info["extended_flag"],
             "Sector_30W_Regime": stage0_info["sector_30w_regime"],
             "Sector_30W_Dist%": stage0_info["sector_30w_dist_pct"],
             "Sector_30W_ATR_Mult": stage0_info.get("sector_30w_atr_mult", np.nan),
+            "Sector_30W_Slope": stage0_info.get("sector_30w_slope", "FLAT"),
+            "Sector_30W_Slope%": stage0_info.get("sector_30w_slope_pct", np.nan),
+            "sector_slope_badge": stage0_info.get(
+                "sector_slope_badge",
+                dual_30w_sma_gatekeeper_engine.format_30w_slope_badge(
+                    stage0_info.get("sector_30w_slope", "FLAT"), stage0_info.get("sector_30w_slope_pct", np.nan)
+                ),
+            ),
             "Stage0_Matrix_Verdict": stage0_info["stage0_verdict"],
             "Stage0_Early_Dist_Override": stage0_info["early_dist_override"],
             "Weekly_Confirm_Status": stage0_info["weekly_confirm_status"],
