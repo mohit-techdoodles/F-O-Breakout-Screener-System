@@ -48,6 +48,10 @@ class TestSectorRotationEngine(unittest.TestCase):
         self.assertEqual(STOCK_SECTOR_MAP["SUNTV"], "NIFTY_MEDIA")
         self.assertEqual(STOCK_SECTOR_MAP["PVRINOX"], "NIFTY_MEDIA")
         self.assertNotIn("BALRAMCHIN", VERIFIED_FO_STOCKS)
+        self.assertNotIn("INOXWIND", VERIFIED_FO_STOCKS)
+        for new_sym in ("CUPID", "GROWW", "HBLENGINE", "LENSKART", "LLOYDSME", "TDPOWERSYS", "WOCKPHARMA"):
+            self.assertIn(new_sym, VERIFIED_FO_STOCKS)
+            self.assertIn(new_sym, STOCK_SECTOR_MAP)
         from fo_stocks import parse_nse_fo_equities_csv
         sample_csv = (
             "UNDERLYING,SYMBOL,DEC-26\n"
