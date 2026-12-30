@@ -688,6 +688,33 @@ class TestUpdatedSpecSections2Through8(unittest.TestCase):
         self.assertLess(by_sym.loc["TCS", "Stock_30W_Slope%"], 0.0)
         self.assertEqual(by_sym.loc["TCS", "Weinstein_Stage"], "Stage 4")
 
+    def test_multi_ticker_slice_never_leaks_unrelated_stock_price(self):
+        import dual_30w_sma_gatekeeper_engine as d30w
+        import screener_v2_engine as sv2
+
+        dates = pd.bdate_range("2025-11-01", "2026-09-18")
+        n = len(dates)
+        df_a = pd.DataFrame(
+            {"Open": np.full(n, 2206.0), "High": np.full(n, 2210.0), "Low": np.full(n, 2200.0), "Close": np.full(n, 2206.2), "Volume": np.full(n, 10000.0)},
+            index=dates,
+        )
+        df_b = pd.DataFrame(
+            {"Open": np.full(n, 22.0), "High": np.full(n, 22.5), "Low": np.full(n, 21.8), "Close": np.full(n, 22.05), "Volume": np.full(n, 1000000.0)},
+            index=dates,
+        )
+        multi_df = pd.concat({"COFORGE.NS": df_a, "YESBANK.NS": df_b}, axis=1)
+
+        # Searching a missing symbol against multi-ticker df must return empty, never COFORGE's 2206.20!
+        sliced = sv2._slice_ticker_frame(multi_df, "YES BANK.NS", single_ticker_universe=True)
+        self.assertTrue(sliced.empty)
+
+        out_missing = d30w.build_unfiltered_30w_slope_table(symbols=["YES BANK"], df_1y=multi_df)
+        self.assertTrue(out_missing.empty)
+
+        out_ok = d30w.build_unfiltered_30w_slope_table(symbols=["YESBANK"], df_1y=multi_df)
+        self.assertEqual(len(out_ok), 1)
+        self.assertAlmostEqual(float(out_ok.iloc[0]["LTP"]), 22.05, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

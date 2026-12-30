@@ -976,8 +976,13 @@ def _slice_ticker_frame(df: Optional[pd.DataFrame], ticker: str, single_ticker_u
             elif ticker in lvl_last:
                 sub = df.xs(ticker, axis=1, level=-1).dropna(how="all")
             elif single_ticker_universe:
-                sub = df.dropna(how="all").copy()
                 ohlcv_names = {"Open", "High", "Low", "Close", "Volume", "Adj Close"}
+                other_lvl0 = {str(x) for x in lvl0 if str(x) not in ohlcv_names}
+                other_lvl_last = {str(x) for x in lvl_last if str(x) not in ohlcv_names}
+                # Never collapse a multi-ticker DataFrame into an unrelated stock when target ticker is missing
+                if len(other_lvl0) > 1 or len(other_lvl_last) > 1:
+                    return pd.DataFrame()
+                sub = df.dropna(how="all").copy()
                 if set(lvl0).intersection(ohlcv_names):
                     sub.columns = lvl0
                 else:

@@ -2026,7 +2026,12 @@ def build_unfiltered_30w_slope_table(
     if not clean_syms:
         return pd.DataFrame()
 
-    single_mode = len(clean_syms) == 1
+    df_1y_is_single = bool(
+        df_1y is not None
+        and not df_1y.empty
+        and not isinstance(df_1y.columns, pd.MultiIndex)
+        and "Close" in df_1y.columns
+    )
     d_map = daily_map or {}
     ltp_ovr = live_ltp_map or {}
     rows: List[Dict[str, Any]] = []
@@ -2035,9 +2040,9 @@ def build_unfiltered_30w_slope_table(
         df_d = d_map.get(sym)
         if (df_d is None or not isinstance(df_d, pd.DataFrame) or df_d.empty) and df_1y is not None and not df_1y.empty:
             yf_sym = f"{sym}.NS" if not sym.endswith(".NS") else sym
-            df_d = screener_v2_engine._slice_ticker_frame(df_1y, yf_sym, single_ticker_universe=single_mode)
+            df_d = screener_v2_engine._slice_ticker_frame(df_1y, yf_sym, single_ticker_universe=df_1y_is_single)
             if (df_d is None or df_d.empty) and sym in getattr(df_1y, "columns", []):
-                df_d = screener_v2_engine._slice_ticker_frame(df_1y, sym, single_ticker_universe=single_mode)
+                df_d = screener_v2_engine._slice_ticker_frame(df_1y, sym, single_ticker_universe=df_1y_is_single)
 
         if df_d is None or not isinstance(df_d, pd.DataFrame) or df_d.empty or "Close" not in df_d.columns:
             continue

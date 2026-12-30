@@ -730,9 +730,14 @@ def load_daily_map_from_parquet_cached(pq_path_str: str, pq_mtime: float = 0.0) 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_custom_daily_1y_cached(custom_syms_tuple: tuple) -> Dict[str, pd.DataFrame]:
     out_map: Dict[str, pd.DataFrame] = {}
-    if not custom_syms_tuple:
+    clean_items = []
+    for raw_s in (custom_syms_tuple or ()):
+        c_s = "".join(str(raw_s or "").replace(".NS", "").split()).upper()
+        if c_s and fo_stocks.sanitize_symbol(c_s) and c_s not in clean_items:
+            clean_items.append(c_s)
+    if not clean_items:
         return out_map
-    yf_list = [f"{s}.NS" if not str(s).endswith(".NS") else str(s) for s in custom_syms_tuple]
+    yf_list = [f"{s}.NS" for s in clean_items]
     try:
         raw_dl = yf.download(
             tickers=yf_list,
@@ -744,10 +749,10 @@ def fetch_custom_daily_1y_cached(custom_syms_tuple: tuple) -> Dict[str, pd.DataF
             progress=False,
         )
         single = len(yf_list) == 1
-        for sym, yf_s in zip(custom_syms_tuple, yf_list):
+        for sym, yf_s in zip(clean_items, yf_list):
             sub = screener_v2_engine._slice_ticker_frame(raw_dl, yf_s, single_ticker_universe=single)
             if sub is not None and not sub.empty:
-                out_map[str(sym).replace(".NS", "").strip().upper()] = sub
+                out_map[sym] = sub
     except Exception:
         pass
     return out_map
@@ -1986,26 +1991,51 @@ with tab_30w_slope:
 
     _universe_clean_syms = [str(x).replace(".NS", "").strip().upper() for x in selected_symbols]
     _all_known_fo = {str(x).replace(".NS", "").strip().upper() for x in get_fo_universe()} | set(_universe_clean_syms)
+    _compact_known_map: Dict[str, str] = {
+        "".join(ch for ch in s if ch.isalnum()): s for s in sorted(_all_known_fo)
+    }
+    _compact_known_map.update({
+        "STATEBANK": "SBIN",
+        "STATEBANKOFINDIA": "SBIN",
+        "TATAMOTORS": "TMPV",
+        "ZOMATO": "ETERNAL",
+        "KOTAKBANK": "KOTAKBANK",
+        "KOTAKMAHINDRABANK": "KOTAKBANK",
+        "LT": "LT",
+        "LARSENTOURBO": "LT",
+        "MM": "M&M",
+    })
     _matched_search_syms: list[str] = []
     _fetch_custom_syms: list[str] = []
     if _custom_syms_list:
         for _q_tok in _custom_syms_list:
-            if _q_tok in _all_known_fo:
-                if _q_tok not in _matched_search_syms:
-                    _matched_search_syms.append(_q_tok)
-                if _q_tok not in _base_daily_map and _q_tok not in _universe_clean_syms:
-                    _fetch_custom_syms.append(_q_tok)
+            _q_compact = "".join(ch for ch in _q_tok if ch.isalnum())
+            _resolved_tok = (
+                _q_tok if _q_tok in _all_known_fo
+                else _compact_known_map.get(_q_compact, "")
+            )
+            if _resolved_tok:
+                if _resolved_tok not in _matched_search_syms:
+                    _matched_search_syms.append(_resolved_tok)
+                if _resolved_tok not in _base_daily_map and _resolved_tok not in _universe_clean_syms:
+                    _fetch_custom_syms.append(_resolved_tok)
             else:
-                _sub_hits = [u for u in _universe_clean_syms if _q_tok in u]
+                _sub_hits = [
+                    u for u in sorted(_all_known_fo)
+                    if (_q_tok in u) or (_q_compact and len(_q_compact) >= 3 and _q_compact in "".join(c for c in u if c.isalnum()))
+                ]
                 if _sub_hits:
                     for _h in _sub_hits:
                         if _h not in _matched_search_syms:
                             _matched_search_syms.append(_h)
+                        if _h not in _base_daily_map and _h not in _universe_clean_syms:
+                            _fetch_custom_syms.append(_h)
                 else:
-                    if _q_tok not in _matched_search_syms:
-                        _matched_search_syms.append(_q_tok)
-                    if _q_tok not in _base_daily_map:
-                        _fetch_custom_syms.append(_q_tok)
+                    _clean_custom = "".join(_q_tok.split())
+                    if _clean_custom not in _matched_search_syms:
+                        _matched_search_syms.append(_clean_custom)
+                    if _clean_custom not in _base_daily_map:
+                        _fetch_custom_syms.append(_clean_custom)
         if _fetch_custom_syms:
             _base_daily_map.update(fetch_custom_daily_1y_cached(tuple(_fetch_custom_syms)))
         _all_check_syms = _matched_search_syms
