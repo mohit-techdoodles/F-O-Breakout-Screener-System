@@ -2051,8 +2051,18 @@ def build_unfiltered_30w_slope_table(
         if closes.empty:
             continue
 
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        today_ist = now_ist.date()
+        last_d_date = closes.index[-1].date() if hasattr(closes.index[-1], "date") else today_ist
+        prefer_d1_eod = bool(
+            (last_d_date == today_ist and (now_ist.hour, now_ist.minute) >= (15, 35))
+            or (last_d_date < today_ist and now_ist.weekday() >= 5)
+        )
         ltp_val = ltp_ovr.get(sym)
-        curr_px = float(ltp_val) if (ltp_val is not None and pd.notna(ltp_val) and float(ltp_val) > 0) else float(closes.iloc[-1])
+        if prefer_d1_eod:
+            curr_px = float(closes.iloc[-1])
+        else:
+            curr_px = float(ltp_val) if (ltp_val is not None and pd.notna(ltp_val) and float(ltp_val) > 0) else float(closes.iloc[-1])
         prev_px = float(closes.iloc[-2]) if len(closes) >= 2 else curr_px
         chg_pct = round(((curr_px - prev_px) / prev_px) * 100.0, 2) if prev_px > 0 else 0.0
 

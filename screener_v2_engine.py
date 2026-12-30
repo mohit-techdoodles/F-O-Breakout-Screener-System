@@ -34,6 +34,34 @@ from fo_stocks import get_yf_symbol, sanitize_symbol
 from volume_profile import calculate_volume_profile
 
 
+def resolve_session_ltp(
+    intra_ltp: float,
+    sub_1y: Optional[pd.DataFrame],
+    curr_date: datetime.date,
+    now_ist: Optional[datetime.datetime] = None,
+) -> float:
+    """Prefer official NSE 1D Closing Price over 15:25 intraday 5m tick once market is closed (>= 15:35 IST)."""
+    if sub_1y is None or sub_1y.empty or "Close" not in sub_1y.columns:
+        return float(intra_ltp)
+    try:
+        ref_now = now_ist or datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+        today_ist = ref_now.date()
+        is_post_close = (curr_date < today_ist) or (
+            curr_date == today_ist and (ref_now.hour, ref_now.minute) >= (15, 35)
+        )
+        if not is_post_close:
+            return float(intra_ltp)
+        d_last_idx = sub_1y.index[-1]
+        d_last_date = d_last_idx.date() if hasattr(d_last_idx, "date") else pd.to_datetime(d_last_idx).date()
+        if d_last_date == curr_date:
+            d1_close = float(sub_1y["Close"].iloc[-1])
+            if np.isfinite(d1_close) and d1_close > 0:
+                return d1_close
+    except Exception:
+        pass
+    return float(intra_ltp)
+
+
 def round_nse_tick(price: float) -> float:
     """Rounds price to nearest valid NSE tick size of 0.05 (e.g. .70 or .75)."""
     if np.isnan(price):
@@ -1172,7 +1200,7 @@ def fetch_universe_data_v2(
         sub_1y = _slice_ticker_frame(df_1y, t, single_ticker_universe=(len(yf_tickers) == 1))
 
         close_col = "Close" if "Close" in curr_candles.columns else curr_candles.columns[3]
-        ltp_stage0 = float(curr_candles[close_col].iloc[-1])
+        ltp_stage0 = resolve_session_ltp(float(curr_candles[close_col].iloc[-1]), sub_1y, curr_date)
 
         stage0_info = dual_30w_sma_gatekeeper_engine.check_stage0_stock_gate(
             symbol=sym,
@@ -1236,11 +1264,25 @@ def fetch_universe_data_v2(
         low_col = "Low" if "Low" in curr_candles.columns else curr_candles.columns[2]
 
         day_open = float(curr_candles[open_col].iloc[0])
-        ltp = float(curr_candles[close_col].iloc[-1])
+        raw_intra_ltp = float(curr_candles[close_col].iloc[-1])
+        ltp = resolve_session_ltp(raw_intra_ltp, sub_1y, curr_date)
         day_high = float(curr_candles[high_col].max())
         day_low = float(curr_candles[low_col].min())
         day_vol = float(curr_candles[vol_col].sum())
         prev_close = float(prev_candles[close_col].iloc[-1])
+        try:
+            if (
+                sub_1y is not None
+                and not sub_1y.empty
+                and len(sub_1y) >= 2
+                and sub_1y.index[-1].date() == curr_date
+                and ltp != raw_intra_ltp
+            ):
+                d_prev_close = float(sub_1y["Close"].iloc[-2])
+                if np.isfinite(d_prev_close) and d_prev_close > 0:
+                    prev_close = d_prev_close
+        except Exception:
+            pass
         chg_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
 
         # Prefer official daily bar Open/High/Low when today's 1d bar is present (captures 09:15 opening auction)

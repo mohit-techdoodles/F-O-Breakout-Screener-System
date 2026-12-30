@@ -715,6 +715,23 @@ class TestUpdatedSpecSections2Through8(unittest.TestCase):
         self.assertEqual(len(out_ok), 1)
         self.assertAlmostEqual(float(out_ok.iloc[0]["LTP"]), 22.05, places=2)
 
+    def test_resolve_session_ltp_prefers_official_1d_close_post_market(self):
+        import datetime as real_dt
+        from zoneinfo import ZoneInfo
+        import screener_v2_engine as sv2
+
+        tz = ZoneInfo("Asia/Kolkata")
+        sess_dt = real_dt.date(2026, 12, 30)
+        d1_df = pd.DataFrame({"Close": [8400.0, 8362.50]}, index=pd.to_datetime(["2026-12-29", "2026-12-30"]))
+
+        # During live market hours (14:00 IST), keep live intraday tick (8434.00)
+        live_now = real_dt.datetime(2026, 12, 30, 14, 0, tzinfo=tz)
+        self.assertAlmostEqual(sv2.resolve_session_ltp(8434.00, d1_df, sess_dt, now_ist=live_now), 8434.00)
+
+        # After NSE market close (15:35+ IST), prefer official 1D Close (8362.50)
+        post_now = real_dt.datetime(2026, 12, 30, 15, 45, tzinfo=tz)
+        self.assertAlmostEqual(sv2.resolve_session_ltp(8434.00, d1_df, sess_dt, now_ist=post_now), 8362.50)
+
 
 if __name__ == "__main__":
     unittest.main()

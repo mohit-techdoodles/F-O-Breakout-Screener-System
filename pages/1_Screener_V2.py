@@ -2036,8 +2036,26 @@ with tab_30w_slope:
                         _matched_search_syms.append(_clean_custom)
                     if _clean_custom not in _base_daily_map:
                         _fetch_custom_syms.append(_clean_custom)
+        _now_ist_30w = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+        _today_ist_30w = _now_ist_30w.date()
+        _past_close_30w = (_now_ist_30w.hour, _now_ist_30w.minute) >= (15, 35)
+        for _chk_s in _matched_search_syms:
+            _df_chk = _base_daily_map.get(_chk_s)
+            _needs_fresh = _df_chk is None or _df_chk.empty
+            if (not _needs_fresh) and _past_close_30w and _now_ist_30w.weekday() < 5:
+                try:
+                    _last_dt = pd.to_datetime(_df_chk.index[-1]).date()
+                    if _last_dt < _today_ist_30w:
+                        _needs_fresh = True
+                except Exception:
+                    pass
+            if _needs_fresh and _chk_s not in _fetch_custom_syms:
+                _fetch_custom_syms.append(_chk_s)
         if _fetch_custom_syms:
-            _base_daily_map.update(fetch_custom_daily_1y_cached(tuple(_fetch_custom_syms)))
+            _fresh_custom_map = fetch_custom_daily_1y_cached(tuple(_fetch_custom_syms))
+            for _fk, _fv in _fresh_custom_map.items():
+                if isinstance(_fv, pd.DataFrame) and not _fv.empty:
+                    _base_daily_map[_fk] = _fv
         _all_check_syms = _matched_search_syms
     else:
         _all_check_syms = _universe_clean_syms
