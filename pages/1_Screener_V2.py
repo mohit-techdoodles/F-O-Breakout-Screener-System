@@ -710,7 +710,9 @@ def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str, sn
 def get_weinstein_ad_breadth_cached(pq_mtime: float = 0.0, daily_pq_mtime: float = 0.0):
     _ = pq_mtime, daily_pq_mtime
     try:
-        return weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+        return weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad(
+            allow_yfinance_fallback=True,
+        )
     except Exception:
         return pd.DataFrame(), weinstein_ad_breadth_engine.extract_ad_breadth_summary(None)
 
@@ -1491,6 +1493,10 @@ _daily_pq_path = parquet_store_engine.DAILY_MULTI_PARQUET
 _ad_pq_mtime = _ad_pq_path.stat().st_mtime if _ad_pq_path.exists() else 0.0
 _daily_pq_mtime = _daily_pq_path.stat().st_mtime if _daily_pq_path.exists() else 0.0
 _ad_df_v2, _ad_sum_v2 = get_weinstein_ad_breadth_cached(_ad_pq_mtime, _daily_pq_mtime)
+if (_ad_df_v2 is None or _ad_df_v2.empty) and isinstance(base_meta.get("daily_cache"), dict) and base_meta.get("daily_cache"):
+    _ad_df_v2, _ad_sum_v2 = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad(
+        daily_cache=base_meta.get("daily_cache"),
+    )
 base_meta = {
     **base_meta,
     "market_breadth": weinstein_ad_breadth_engine.merge_ad_breadth_into_market_breadth(

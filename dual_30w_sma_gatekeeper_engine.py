@@ -1439,20 +1439,18 @@ def render_live_breadth_throttle_pill(
     c_pulse, c_pop = st.columns([4.2, 1.3], gap="small")
     with c_pulse:
         ov_tag = " &bull; <span style='color:#FBBF24;'>OVERRIDE ON</span>" if ((b_pct < 35.0 or is_ad_bear) and is_override) else ""
-        st.markdown(
-            f"""
-            <div style="background:{bg}; border:1px solid {border}; border-radius:10px; padding:10px 14px; margin-bottom:6px;
-                        display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 12px;">
-                <div style="font-size:0.92rem; font-weight:700; color:#EAECEF; line-height:1.35;">
-                    📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span>
-                    <span style="font-size:0.80rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>
-                    {ad_mom_html}{div_badge_html}
-                </div>
-                <div style="font-size:0.80rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(rule_txt)}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        pulse_html = (
+            f'<div style="background:{bg}; border:1px solid {border}; border-radius:10px; padding:10px 14px; margin-bottom:6px; '
+            f'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 12px;">'
+            f'<div style="font-size:0.92rem; font-weight:700; color:#EAECEF; line-height:1.35;">'
+            f'📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span> '
+            f'<span style="font-size:0.80rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>'
+            f'{ad_mom_html}{div_badge_html}'
+            f'</div>'
+            f'<div style="font-size:0.80rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(rule_txt)}</div>'
+            f'</div>'
         )
+        st.markdown(pulse_html, unsafe_allow_html=True)
     with c_pop:
         pop_lbl = f"🎛️ Breadth: {b_pct:.0f}% ({'Override' if is_override else tier_label})"
         with st.popover(pop_lbl, width="stretch"):

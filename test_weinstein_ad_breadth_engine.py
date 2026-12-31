@@ -190,6 +190,27 @@ class TestWeinsteinADBreadthEngine(unittest.TestCase):
         md_blob = "\n".join(m.value for m in at_pill.markdown)
         self.assertIn("A/D Mom (200D):", md_blob)
         self.assertIn("A/D Divergence", md_blob)
+        self.assertNotIn("\n            </div>", md_blob)
+
+        def _pill_no_ad_app():
+            import dual_30w_sma_gatekeeper_engine as gk
+
+            gk.render_live_breadth_throttle_pill(
+                {
+                    "fno_breadth_pct": 70.0,
+                    "above_30w_count": 21,
+                    "valid_count": 30,
+                    "breadth_regime": "RISK_ON_FULL_SIZE",
+                },
+                override_key="test_override_no_ad",
+            )
+
+        at_no_ad = AppTest.from_function(_pill_no_ad_app)
+        at_no_ad.run()
+        self.assertFalse(at_no_ad.exception, f"No-AD pill raised: {at_no_ad.exception}")
+        no_ad_md = "\n".join(m.value for m in at_no_ad.markdown)
+        self.assertIn("70.0% (Risk-On)", no_ad_md)
+        self.assertNotIn("\n                </div>", no_ad_md)
 
         def _confluence_bear_app():
             import pandas as pd

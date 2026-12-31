@@ -576,7 +576,9 @@ elif _p4_active == _p4_sections[1]:
                 "3-Row Synchronized Market Pulse: Nifty 50 + 30W SMA | Cumulative NSE F&O A/D Line "
                 "(Amber = Bearish Divergence) | 200-Day Weinstein Momentum Index (0.0 Regime Threshold)."
             )
-            _ad_df_rrg, _ad_sum_rrg = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+            _ad_df_rrg, _ad_sum_rrg = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad(
+                allow_yfinance_fallback=True,
+            )
             if _ad_df_rrg is None or _ad_df_rrg.empty:
                 st.info("ℹ️ Local F&O A/D breadth parquet is building or awaiting local F&O daily history.")
                 return
@@ -880,7 +882,9 @@ elif _p4_active == _p4_sections[6]:
             "Computed strictly on the active NSE F&O constituent list (`get_fo_universe()`). "
             "Tracks Cumulative A/D Line, Bearish Divergence vs Nifty 50, and 200-Day Weinstein Momentum Index."
         )
-        ad_df_p4, ad_sum_p4 = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+        ad_df_p4, ad_sum_p4 = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad(
+            allow_yfinance_fallback=True,
+        )
         if ad_df_p4 is None or ad_df_p4.empty:
             st.info("ℹ️ Local F&O A/D breadth parquet is not yet built. Run Screener V2 or the background snapshot worker.")
             return

@@ -421,12 +421,79 @@ def load_market_breadth_ad(parquet_path: Path | str = MARKET_BREADTH_AD_PARQUET)
         return pd.DataFrame()
 
 
+def _fetch_fo_universe_closes_fallback(
+    constituents: Iterable[str],
+    period: str = "18mo",
+) -> pd.DataFrame:
+    """Download F&O closes directly via yfinance when both local A/D and daily Parquet caches are absent (e.g. cold Cloud boot)."""
+    syms = [
+        str(s or "").replace(".NS", "").strip().upper()
+        for s in (constituents or fo_stocks.get_fo_universe())
+        if str(s or "").strip()
+    ]
+    if not syms:
+        return pd.DataFrame(columns=["date", "ticker", "close"])
+    try:
+        import yfinance as yf
+    except Exception:
+        return pd.DataFrame(columns=["date", "ticker", "close"])
+
+    frames: List[pd.DataFrame] = []
+    chunk_size = 75
+    for idx in range(0, len(syms), chunk_size):
+        batch = syms[idx : idx + chunk_size]
+        yf_batch = [f"{s}.NS" for s in batch]
+        try:
+            raw = yf.download(
+                yf_batch,
+                period=period,
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+                threads=True,
+            )
+            if raw is None or raw.empty:
+                continue
+            if isinstance(raw.columns, pd.MultiIndex):
+                lvl0 = set(raw.columns.get_level_values(0))
+                lvl1 = set(raw.columns.get_level_values(1))
+                for s in batch:
+                    yf_s = f"{s}.NS"
+                    sub_close = None
+                    if yf_s in lvl0 and "Close" in raw[yf_s]:
+                        sub_close = raw[yf_s]["Close"]
+                    elif "Close" in lvl0 and yf_s in lvl1:
+                        sub_close = raw["Close"][yf_s]
+                    if sub_close is not None:
+                        c = pd.to_numeric(sub_close, errors="coerce").dropna()
+                        if not c.empty:
+                            d_idx = pd.to_datetime(c.index, errors="coerce")
+                            if getattr(d_idx, "tz", None) is not None:
+                                d_idx = d_idx.tz_localize(None)
+                            frames.append(pd.DataFrame({"date": d_idx.normalize(), "ticker": s, "close": c.values}))
+            elif len(batch) == 1 and "Close" in raw.columns:
+                c = pd.to_numeric(raw["Close"], errors="coerce").dropna()
+                if not c.empty:
+                    d_idx = pd.to_datetime(c.index, errors="coerce")
+                    if getattr(d_idx, "tz", None) is not None:
+                        d_idx = d_idx.tz_localize(None)
+                    frames.append(pd.DataFrame({"date": d_idx.normalize(), "ticker": batch[0], "close": c.values}))
+        except Exception:
+            continue
+
+    if not frames:
+        return pd.DataFrame(columns=["date", "ticker", "close"])
+    return _normalize_stocks_long_df(pd.concat(frames, ignore_index=True))
+
+
 def load_or_compute_market_breadth_ad(
     universe_symbols: Optional[Iterable[str]] = None,
     daily_cache: Optional[Dict[str, pd.DataFrame]] = None,
     nifty_df: Optional[pd.DataFrame] = None,
     parquet_path: Path | str = MARKET_BREADTH_AD_PARQUET,
     daily_parquet_path: Path | str = parquet_store_engine.DAILY_MULTI_PARQUET,
+    allow_yfinance_fallback: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Read `market_breadth_ad.parquet` when available/fresh, or build atomically from local F&O Parquet."""
     cached_df = load_market_breadth_ad(parquet_path=parquet_path)
@@ -446,6 +513,17 @@ def load_or_compute_market_breadth_ad(
     )
     if not ad_df.empty:
         return ad_df, ad_sum
+
+    if allow_yfinance_fallback:
+        active_fo = list(universe_symbols) if universe_symbols is not None else fo_stocks.get_fo_universe()
+        remote_long = _fetch_fo_universe_closes_fallback(active_fo, period="18mo")
+        if not remote_long.empty:
+            n_df = _normalize_nifty_df(nifty_df) if (nifty_df is not None and not nifty_df.empty) else fetch_nifty50_daily(period="2y")
+            remote_ad = compute_weinstein_ad_metrics(remote_long, n_df)
+            if not remote_ad.empty:
+                parquet_store_engine.atomic_write_parquet(remote_ad, parquet_path)
+                return remote_ad, extract_ad_breadth_summary(remote_ad)
+
     return cached_df, extract_ad_breadth_summary(cached_df)
 
 
