@@ -235,6 +235,7 @@ def render_confluence_screener_tab(
     market_breadth_pct: float,
     load_ohlcv_fn: Callable[[str], Optional[pd.DataFrame]],
     render_deep_dive_fn: Optional[Callable[[pd.Series, Optional[pd.DataFrame]], None]] = None,
+    ad_breadth_summary: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Render Dual-Deck Stan Weinstein + Money Zone + Fib Confluence Screener tab (Spec Sec 5 / 5.1 / 5.2)."""
     st.markdown("#### 🎯 Confluence Screener & Swing Playbooks (Stan Weinstein + Money Zone + Fib)")
@@ -244,7 +245,22 @@ def render_confluence_screener_tab(
 
     df_base = _normalize_slope_columns(snapshot_df)
     breadth_val = float(market_breadth_pct) if pd.notna(market_breadth_pct) else 50.0
-    default_min = 80 if breadth_val < 35.0 else 70
+    ad_sum = dict(ad_breadth_summary or {})
+    ad_mom_val = pd.to_numeric(ad_sum.get("weinstein_mom_idx", np.nan), errors="coerce")
+    is_ad_bear = bool(pd.notna(ad_mom_val) and float(ad_mom_val) < 0.0)
+    is_ad_div = bool(ad_sum.get("bearish_ad_divergence", False))
+    default_min = 80 if (breadth_val < 35.0 or is_ad_bear) else 70
+
+    if is_ad_bear:
+        st.warning(
+            f"📉 **Bearish A/D Momentum Regime (`A/D Mom 200D: {float(ad_mom_val):+.1f}`):** "
+            f"Long Min Score auto-raised to **80+** and **Falling / Short Setups** prioritized as primary."
+        )
+    elif is_ad_div:
+        st.info(
+            "⚠️ **Narrowing Market / Bearish A/D Divergence Active:** Nifty near 20D high while F&O A/D Line is lagging — "
+            "`S3_CLIMAX_50EMA_BREAK` short override auto-enabled."
+        )
 
     # 1. Global Control Bar & 3-State Slope Pills (Spec Sec 5.1 & 5.2)
     g0, g1, g2, g3 = st.columns([1.4, 1.8, 1.1, 1.1])
@@ -308,9 +324,9 @@ def render_confluence_screener_tab(
             with r_c1:
                 allow_s3_override = st.toggle(
                     "Allow S3 Override (> 30W SMA)",
-                    value=False,
+                    value=bool(is_ad_div),
                     key="conf_allow_s3_override",
-                    help="Surface 52W High -> 50 EMA climax breakdowns (Stage 2C->3) even above the 30W SMA.",
+                    help="Surface 52W High -> 50 EMA climax breakdowns (Stage 2C->3) even above the 30W SMA (auto-enabled on Bearish A/D Divergence).",
                 )
             with r_c2:
                 block_capitulation = st.toggle(
@@ -418,29 +434,43 @@ def render_confluence_screener_tab(
                 f"displaying top **{len(wl_short)}** Stage-0 **Watchlist Candidates** (Score ≥ `40`) matching your 30W Slope, Capitulation & Max Distance filters."
             )
 
-    # 3. Split Long & Falling/Short Leaderboards
-    sub_long, sub_short = st.tabs([
-        f"📈 Long Setups ({len(long_df)})",
-        f"📉 Falling / Short Setups ({len(short_df)})",
-    ])
+    # 3. Split Long & Falling/Short Leaderboards (highlight Falling / Short primary when A/D Mom < 0)
+    long_tab_lbl = f"📈 Long Setups ({len(long_df)})"
+    short_tab_lbl = (
+        f"📉 Falling / Short Setups ({len(short_df)}) • PRIMARY"
+        if is_ad_bear else f"📉 Falling / Short Setups ({len(short_df)})"
+    )
     long_sel_idx: Optional[int] = None
     short_sel_idx: Optional[int] = None
 
-    with sub_long:
+    def _render_long_panel() -> Optional[int]:
         if long_fallback_msg:
             st.caption(long_fallback_msg)
         if long_df.empty:
             st.info("No Long Setups match the active Rising / Long filters. Try lowering Min Confluence Score, toggling on FLAT slopes, or widening Max Upside Dist.")
-        else:
-            long_sel_idx = _render_leaderboard_table(long_df, "confluence_long_leaderboard_table")
+            return None
+        return _render_leaderboard_table(long_df, "confluence_long_leaderboard_table")
 
-    with sub_short:
+    def _render_short_panel() -> Optional[int]:
         if short_fallback_msg:
             st.caption(short_fallback_msg)
         if short_df.empty:
             st.info("No Falling / Short Setups match the active filters. Try enabling Allow S3 Override (> 30W SMA), toggling on FLAT slopes, or lowering Min Confluence Score.")
-        else:
-            short_sel_idx = _render_leaderboard_table(short_df, "confluence_short_leaderboard_table")
+            return None
+        return _render_leaderboard_table(short_df, "confluence_short_leaderboard_table")
+
+    if is_ad_bear:
+        sub_short, sub_long = st.tabs([short_tab_lbl, long_tab_lbl])
+        with sub_short:
+            short_sel_idx = _render_short_panel()
+        with sub_long:
+            long_sel_idx = _render_long_panel()
+    else:
+        sub_long, sub_short = st.tabs([long_tab_lbl, short_tab_lbl])
+        with sub_long:
+            long_sel_idx = _render_long_panel()
+        with sub_short:
+            short_sel_idx = _render_short_panel()
 
     # 4. Lazy-Loaded Execution Drawer for whichever sub-tab row is clicked
     picked_row: Optional[pd.Series] = None

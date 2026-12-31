@@ -39,6 +39,7 @@ DAILY_1D_DIR = DATA_DIR / "1d"
 DAILY_MULTI_PARQUET = DATA_DIR / "ohlcv_daily.parquet"
 INTRA_MULTI_PARQUET = DATA_DIR / "ohlcv_intraday.parquet"
 SCREENER_SNAPSHOT_PARQUET = DATA_DIR / "screener_snapshot.parquet"
+MARKET_BREADTH_AD_PARQUET = DATA_DIR / "market_breadth_ad.parquet"
 FUNNEL_META_JSON = DATA_DIR / "screener_funnel_meta.json"
 
 

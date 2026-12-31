@@ -41,6 +41,8 @@ from sector_rotation_engine import (
     STOCK_SECTOR_MAP,
     run_sector_rotation_pipeline,
 )
+import weinstein_ad_breadth_engine
+importlib.reload(weinstein_ad_breadth_engine)
 from pwa_launcher import inject_pwa_headers, render_app_launcher_sidebar
 import ui_theme
 
@@ -279,6 +281,7 @@ _p4_sections = [
     "🎯 Simple RS Ratio & 50 SMA",
     "📊 Multi-Horizon Excess Returns",
     "🔍 F&O Stock-to-Sector Matrix",
+    "📡 Market Pulse (A/D Breadth)",
     "📁 CSV Ingestion (Bhavcopy)",
     "📖 Architecture & Rules",
 ]
@@ -565,6 +568,41 @@ elif _p4_active == _p4_sections[1]:
             width="stretch",
         )
 
+        st.markdown("---")
+        @st.fragment(parallel=True)
+        def _render_p4_rrg_market_pulse_fragment():
+            st.markdown("##### 📡 Stan Weinstein Advance-Decline & 200-Day Market Pulse")
+            st.caption(
+                "3-Row Synchronized Market Pulse: Nifty 50 + 30W SMA | Cumulative NSE F&O A/D Line "
+                "(Amber = Bearish Divergence) | 200-Day Weinstein Momentum Index (0.0 Regime Threshold)."
+            )
+            _ad_df_rrg, _ad_sum_rrg = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+            if _ad_df_rrg is None or _ad_df_rrg.empty:
+                st.info("ℹ️ Local F&O A/D breadth parquet is building or awaiting local F&O daily history.")
+                return
+            rm1, rm2, rm3, rm4 = st.columns(4)
+            rm1.metric("A/D Mom (200D)", f"{float(_ad_sum_rrg.get('weinstein_mom_idx', 0.0)):+.1f}", _ad_sum_rrg.get("mom_zero_cross", "NONE"))
+            rm2.metric("Market Regime", _ad_sum_rrg.get("ad_regime", "Healthy Bull"))
+            rm3.metric("10/30 A/D Oscillator", f"{float(_ad_sum_rrg.get('ad_osc_10_30', 0.0)):+.1f}")
+            rm4.metric("Bearish Divergence", "ACTIVE ⚠️" if _ad_sum_rrg.get("bearish_ad_divergence") else "None")
+            try:
+                _n_ohlc_rrg = weinstein_ad_breadth_engine.fetch_nifty50_daily(period="2y")
+            except Exception:
+                _n_ohlc_rrg = None
+            _fig_rrg_pulse = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(
+                _ad_df_rrg,
+                nifty_ohlc=_n_ohlc_rrg,
+                lookback_days=250,
+            )
+            st.plotly_chart(
+                _fig_rrg_pulse,
+                key="p4_rrg_weinstein_market_pulse_chart",
+                width="stretch",
+                config=ui_theme.get_mobile_chart_config(p4_compact_charts),
+            )
+
+        _render_p4_rrg_market_pulse_fragment()
+
 
 # ----------------- TAB 3: MANSFIELD RS CHART (ZERO-LINE) -----------------
 elif _p4_active == _p4_sections[2]:
@@ -833,8 +871,55 @@ elif _p4_active == _p4_sections[5]:
             st.dataframe(univ_df, width="stretch", height=min(450, 60 + len(univ_df) * 35))
 
 
-# ----------------- TAB 6: CSV INGESTION (BHAVCOPY) -----------------
+# ----------------- TAB 6: WEINSTEIN A/D MARKET PULSE -----------------
 elif _p4_active == _p4_sections[6]:
+    @st.fragment(parallel=True)
+    def _render_p4_weinstein_market_pulse_fragment():
+        st.markdown("#### 📡 Stan Weinstein Advance-Decline & 200-Day Market Pulse")
+        st.caption(
+            "Computed strictly on the active NSE F&O constituent list (`get_fo_universe()`). "
+            "Tracks Cumulative A/D Line, Bearish Divergence vs Nifty 50, and 200-Day Weinstein Momentum Index."
+        )
+        ad_df_p4, ad_sum_p4 = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+        if ad_df_p4 is None or ad_df_p4.empty:
+            st.info("ℹ️ Local F&O A/D breadth parquet is not yet built. Run Screener V2 or the background snapshot worker.")
+            return
+        pm1, pm2, pm3, pm4 = st.columns(4)
+        pm1.metric(
+            "A/D Mom (200D)",
+            f"{float(ad_sum_p4.get('weinstein_mom_idx', 0.0)):+.1f}",
+            ad_sum_p4.get("mom_zero_cross", "NONE"),
+        )
+        pm2.metric("Market Regime", ad_sum_p4.get("ad_regime", "Healthy Bull"))
+        pm3.metric(
+            "10/30 A/D Oscillator",
+            f"{float(ad_sum_p4.get('ad_osc_10_30', 0.0)):+.1f}",
+        )
+        pm4.metric(
+            "Bearish Divergence",
+            "ACTIVE ⚠️" if ad_sum_p4.get("bearish_ad_divergence") else "None",
+        )
+        try:
+            nifty_ohlc_p4 = weinstein_ad_breadth_engine.fetch_nifty50_daily(period="2y")
+        except Exception:
+            nifty_ohlc_p4 = None
+        fig_p4_pulse = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(
+            ad_df_p4,
+            nifty_ohlc=nifty_ohlc_p4,
+            lookback_days=250,
+        )
+        st.plotly_chart(
+            fig_p4_pulse,
+            key="p4_weinstein_market_pulse_chart",
+            width="stretch",
+            config=ui_theme.get_mobile_chart_config(p4_compact_charts),
+        )
+
+    _render_p4_weinstein_market_pulse_fragment()
+
+
+# ----------------- TAB 7: CSV INGESTION (BHAVCOPY) -----------------
+elif _p4_active == _p4_sections[7]:
     st.markdown("#### 📁 Ingest Official Historical CSV Files")
     st.caption("Section 2.1: Upload wide-format EOD closing files from `niftyindices.com` or NSE index Bhavcopy archives.")
 

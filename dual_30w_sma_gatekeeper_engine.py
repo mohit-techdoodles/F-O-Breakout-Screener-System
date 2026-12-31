@@ -1391,24 +1391,54 @@ def render_live_breadth_throttle_pill(
     b_reg = str(breadth_info.get("breadth_regime", "NEUTRAL_SELECTIVE"))
     is_override = bool(st.session_state.get(override_key, False))
 
-    if b_pct > 65.0:
+    ad_avail = bool(breadth_info.get("ad_available", False))
+    ad_mom = pd.to_numeric(breadth_info.get("weinstein_mom_idx", np.nan), errors="coerce")
+    ad_osc = pd.to_numeric(breadth_info.get("ad_osc_10_30", np.nan), errors="coerce")
+    ad_div = bool(breadth_info.get("bearish_ad_divergence", False))
+    ad_reg_lbl = str(breadth_info.get("ad_regime", "Neutral") or "Neutral")
+    is_ad_bear = bool(ad_avail and pd.notna(ad_mom) and float(ad_mom) < 0.0)
+
+    if b_pct > 65.0 and not is_ad_bear:
         tier_label, color, bg, border, rule_txt = (
-            "Risk-On", "#10B981", "rgba(16, 185, 129, 0.12)", "#10B981", "Full-size longs permitted"
+            "Risk-On", "#10B981", "rgba(16, 185, 129, 0.12)", "#10B981",
+            "Narrowing A/D Divergence: S3 Climax override auto-enabled" if ad_div else "Full-size longs permitted",
         )
-    elif b_pct < 35.0:
+    elif b_pct < 35.0 or is_ad_bear:
         tier_label, color, bg, border, rule_txt = (
             "Defensive", "#EF4444", "rgba(239, 68, 68, 0.12)", "#EF4444",
-            "Auto-Throttle Active: Longs require Score ≥ 80 (Shorts favored)"
-            if not is_override else "⚠️ Manual Override ACTIVE: Long ≥ 80 gate bypassed"
+            (
+                "Bearish A/D Momentum (200D < 0): Longs Score ≥ 80 • Shorts primary"
+                if (is_ad_bear and not is_override)
+                else (
+                    "Auto-Throttle Active: Longs require Score ≥ 80 (Shorts favored)"
+                    if not is_override
+                    else "⚠️ Manual Override ACTIVE: Long ≥ 80 gate bypassed"
+                )
+            ),
         )
     else:
         tier_label, color, bg, border, rule_txt = (
-            "Selective", "#F59E0B", "rgba(245, 158, 11, 0.12)", "#F59E0B", "Selective longs / standard sizing"
+            "Selective", "#F59E0B", "rgba(245, 158, 11, 0.12)", "#F59E0B",
+            "Narrowing A/D Divergence: S3 Climax override auto-enabled" if ad_div else "Selective longs / standard sizing",
         )
+
+    ad_mom_html = ""
+    if ad_avail and pd.notna(ad_mom):
+        mom_f = float(ad_mom)
+        mom_col = "#10B981" if mom_f > 0 else ("#FB7185" if mom_f < 0 else "#94A3B8")
+        ad_mom_html = (
+            f" &nbsp;|&nbsp; A/D Mom (200D): "
+            f"<span style='color:{mom_col}; font-variant-numeric:tabular-nums;'>{mom_f:+.1f}</span>"
+        )
+    div_badge_html = (
+        " &nbsp;<span style='background:rgba(245,158,11,0.20); color:#FCD34D; border:1px solid rgba(245,158,11,0.55); "
+        "border-radius:999px; padding:1px 8px; font-size:0.74rem; font-weight:700;'>⚠️ A/D Divergence</span>"
+        if ad_div else ""
+    )
 
     c_pulse, c_pop = st.columns([4.2, 1.3], gap="small")
     with c_pulse:
-        ov_tag = " &bull; <span style='color:#FBBF24;'>OVERRIDE ON</span>" if (b_pct < 35.0 and is_override) else ""
+        ov_tag = " &bull; <span style='color:#FBBF24;'>OVERRIDE ON</span>" if ((b_pct < 35.0 or is_ad_bear) and is_override) else ""
         st.markdown(
             f"""
             <div style="background:{bg}; border:1px solid {border}; border-radius:10px; padding:10px 14px; margin-bottom:6px;
@@ -1416,6 +1446,7 @@ def render_live_breadth_throttle_pill(
                 <div style="font-size:0.92rem; font-weight:700; color:#EAECEF; line-height:1.35;">
                     📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span>
                     <span style="font-size:0.80rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>
+                    {ad_mom_html}{div_badge_html}
                 </div>
                 <div style="font-size:0.80rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(rule_txt)}</div>
             </div>
@@ -1424,13 +1455,18 @@ def render_live_breadth_throttle_pill(
         )
     with c_pop:
         pop_lbl = f"🎛️ Breadth: {b_pct:.0f}% ({'Override' if is_override else tier_label})"
-        with st.popover(pop_lbl, width="stretch", on_change="rerun"):
+        with st.popover(pop_lbl, width="stretch"):
             st.markdown(f"**F&O Universe > 30W SMA:** `{b_pct:.1f}%` ({above_cnt}/{total_cnt})")
             st.markdown(f"**Regime:** `{b_reg}`")
+            if ad_avail:
+                mom_s = f"{float(ad_mom):+.2f}" if pd.notna(ad_mom) else "N/A"
+                osc_s = f"{float(ad_osc):+.2f}" if pd.notna(ad_osc) else "N/A"
+                st.markdown(f"**Weinstein A/D Regime:** `{ad_reg_lbl}`")
+                st.markdown(f"**A/D Mom (200D):** `{mom_s}` &bull; **10/30 Thrust:** `{osc_s}` &bull; **Divergence:** `{'ACTIVE ⚠️' if ad_div else 'Clear'}`")
             st.markdown(
-                "- **> 65% (Risk-On):** Full-size longs permitted\n"
-                "- **35%–65% (Selective):** Standard selective sizing\n"
-                "- **< 35% (Defensive):** Longs require **Score ≥ 80**"
+                "- **Healthy Bull (`Mom > 0` & no div):** Standard Long Score ≥ `70`\n"
+                "- **Narrowing (`Bearish Divergence`):** Auto-enables `S3` Short Override\n"
+                "- **Bearish (`Breadth < 35%` or `Mom < 0`):** Longs require **Score ≥ 80** & Shorts primary"
             )
             st.toggle(
                 "Override Throttle",

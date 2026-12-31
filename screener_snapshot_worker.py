@@ -31,6 +31,7 @@ import screener_v2_engine
 import sector_rotation_engine
 import stage3_52w_high_50ema_short_engine
 import swing_optimization_filters
+import weinstein_ad_breadth_engine
 from fo_stocks import TOP_30_LIQUID, get_fo_universe
 
 try:
@@ -71,6 +72,7 @@ def build_screener_snapshot_once(
     meta_path: Path | str = parquet_store_engine.FUNNEL_META_JSON,
     daily_multi_path: Path | str = parquet_store_engine.DAILY_MULTI_PARQUET,
     intra_multi_path: Path | str = parquet_store_engine.INTRA_MULTI_PARQUET,
+    market_breadth_ad_path: Path | str = parquet_store_engine.MARKET_BREADTH_AD_PARQUET,
     persist_ohlcv: bool = True,
 ) -> Dict[str, Any]:
     """Execute Stage 0-2 across universe and atomically persist `screener_snapshot.parquet`."""
@@ -142,6 +144,24 @@ def build_screener_snapshot_once(
             rot_df = pd.DataFrame()
     if rot_df is not None and not rot_df.empty and not all_df.empty:
         all_df = sector_rotation_engine.annotate_stocks_with_sector_rotation(all_df, rot_df, symbol_col="Symbol")
+
+    # Stage 0 Weight-of-Evidence: Compute active NSE F&O Advance-Decline Breadth & atomic market_breadth_ad.parquet
+    try:
+        ad_daily_cache = dict(base_meta.get("daily_cache", {}) or {})
+        if not ad_daily_cache and df_1y is not None and not df_1y.empty:
+            ad_daily_cache = _slice_per_symbol(df_1y, get_fo_universe())
+        _, ad_summary = weinstein_ad_breadth_engine.build_and_save_market_breadth_ad(
+            universe_symbols=get_fo_universe(),
+            daily_cache=ad_daily_cache,
+            daily_parquet_path=daily_multi_path,
+            output_path=market_breadth_ad_path,
+        )
+        base_meta["market_breadth"] = weinstein_ad_breadth_engine.merge_ad_breadth_into_market_breadth(
+            base_meta.get("market_breadth"),
+            ad_summary,
+        )
+    except Exception:
+        pass
 
     if not all_df.empty:
         all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(

@@ -37,6 +37,7 @@ import master_confluence_dedup
 import parquet_store_engine
 import stage3_52w_high_50ema_short_engine
 import dual_30w_sma_gatekeeper_engine
+import weinstein_ad_breadth_engine
 import confluence_screener_engine
 import tabs.confluence_screener
 import ui_theme
@@ -62,6 +63,7 @@ importlib.reload(darvas_box_engine)
 importlib.reload(master_confluence_dedup)
 importlib.reload(stage3_52w_high_50ema_short_engine)
 importlib.reload(dual_30w_sma_gatekeeper_engine)
+importlib.reload(weinstein_ad_breadth_engine)
 importlib.reload(confluence_screener_engine)
 importlib.reload(tabs.confluence_screener)
 
@@ -701,6 +703,23 @@ def load_screener_snapshot_cached(snapshot_path_str: str, meta_path_str: str, sn
         meta_path=meta_path_str,
         use_polars=True,
     )
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_weinstein_ad_breadth_cached(pq_mtime: float = 0.0, daily_pq_mtime: float = 0.0):
+    _ = pq_mtime, daily_pq_mtime
+    try:
+        return weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad()
+    except Exception:
+        return pd.DataFrame(), weinstein_ad_breadth_engine.extract_ad_breadth_summary(None)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_nifty50_pulse_ohlc_cached():
+    try:
+        return weinstein_ad_breadth_engine.fetch_nifty50_daily(period="2y")
+    except Exception:
+        return pd.DataFrame()
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -1457,11 +1476,23 @@ def _sync_and_filter_snoozed(df: pd.DataFrame) -> pd.DataFrame:
     return df[~df["Symbol"].isin(keep_snoozed)].copy()
 
 
-# Part I: NSE F&O Derivatives & Risk Layer Enrichment
+# Part I: NSE F&O Derivatives & Risk Layer Enrichment + Weinstein A/D Breadth Merge
 nse_ban_set = get_nse_ban_list_cached()
 nse_lot_map = get_nse_lot_sizes_cached()
 trading_days_exp = get_nse_trading_days_to_expiry_cached()
 _breadth_override_active = bool(st.session_state.get("breadth_throttle_override", False))
+_ad_pq_path = parquet_store_engine.MARKET_BREADTH_AD_PARQUET
+_daily_pq_path = parquet_store_engine.DAILY_MULTI_PARQUET
+_ad_pq_mtime = _ad_pq_path.stat().st_mtime if _ad_pq_path.exists() else 0.0
+_daily_pq_mtime = _daily_pq_path.stat().st_mtime if _daily_pq_path.exists() else 0.0
+_ad_df_v2, _ad_sum_v2 = get_weinstein_ad_breadth_cached(_ad_pq_mtime, _daily_pq_mtime)
+base_meta = {
+    **base_meta,
+    "market_breadth": weinstein_ad_breadth_engine.merge_ad_breadth_into_market_breadth(
+        base_meta.get("market_breadth"),
+        _ad_sum_v2,
+    ),
+}
 all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
     all_df,
     daily_cache=base_meta.get("daily_cache", {}),
@@ -1917,7 +1948,7 @@ if not all_df.empty:
             all_df = all_df[all_df["Has_Exact_Decimal_70_75"] == True].copy()
 
 # ----------------- Main View Tabs (Short Clean Labels) -----------------
-tab1, tab_playbooks, tab_30w_slope, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_risk, tab4, tab5 = st.tabs([
+tab1, tab_playbooks, tab_30w_slope, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swing, tab_market_pulse, tab_risk, tab4, tab5 = st.tabs([
     "🎯 Breakouts",
     "🧩 Playbooks",
     "📐 30W Slope",
@@ -1926,6 +1957,7 @@ tab1, tab_playbooks, tab_30w_slope, tab3, tab_mon_r1_s1, tab_fib, tab2, tab_swin
     "📐 Fibonacci",
     "📊 Vol & OI",
     "🚀 Swing",
+    "📡 Market Pulse",
     "🛡️ Risk & Journal",
     "📈 Charts",
     "📜 Spec"
@@ -2275,6 +2307,7 @@ with tab_playbooks:
         market_breadth_pct=_mkt_breadth_pct,
         load_ohlcv_fn=_load_lazy_200,
         render_deep_dive_fn=_render_pb_drawer_with_sizer,
+        ad_breadth_summary=_ad_sum_v2,
     )
 
 # =====================================================================
@@ -4855,6 +4888,49 @@ with tab_swing:
 
         _render_sector_rotation_map_fragment()
 
+        @st.fragment(parallel=True)
+        def _render_weinstein_market_pulse_fragment(chart_key: str = "sv2_weinstein_market_pulse_chart"):
+            st.markdown("##### 📡 Weinstein F&O Advance-Decline & Market Pulse (250-Day)")
+            st.caption(
+                "3-Row Synchronized Market Pulse: Nifty 50 + 30W SMA | Cumulative NSE F&O A/D Line "
+                "(Amber = Bearish Divergence) | 200-Day Weinstein Momentum Index (0.0 Regime Threshold)."
+            )
+            if _ad_df_v2 is None or _ad_df_v2.empty:
+                st.info("ℹ️ F&O A/D Breadth parquet is building or awaiting local F&O daily history.")
+                return
+            _m1, _m2, _m3, _m4 = st.columns(4)
+            _m1.metric(
+                "Weinstein 200D Mom Index",
+                f"{float(_ad_sum_v2.get('weinstein_mom_idx', 0.0)):+.1f}",
+                _ad_sum_v2.get("mom_zero_cross", "NONE"),
+            )
+            _m2.metric("A/D Regime", _ad_sum_v2.get("ad_regime", "Healthy Bull"))
+            _m3.metric(
+                "Short-Term 10/30 Thrust",
+                f"{float(_ad_sum_v2.get('ad_osc_10_30', 0.0)):+.1f}",
+            )
+            _m4.metric(
+                "Bearish Divergence",
+                "ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "None",
+            )
+            _nifty_pulse_ohlc = get_nifty50_pulse_ohlc_cached()
+            fig_pulse = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(
+                _ad_df_v2,
+                nifty_ohlc=_nifty_pulse_ohlc,
+                lookback_days=250,
+            )
+            st.plotly_chart(
+                fig_pulse,
+                key=chart_key,
+                width="stretch",
+                config=ui_theme.get_mobile_chart_config(
+                    compact=bool(st.session_state.get("sv2_mobile_preset", False))
+                ),
+            )
+
+        st.markdown("---")
+        _render_weinstein_market_pulse_fragment(chart_key="sv2_weinstein_market_pulse_chart")
+
         st.markdown("---")
         st.markdown("##### 🏛️ Sector Relative Strength vs. Nifty 750 (Institutional Capital Rotation)")
         st.caption("Benchmark: Nifty Total Market Index (750 stocks). Shows Mansfield RS and 50-day Signal MA status across all 13 NSE Sectoral Indices. Trade long setups whose parent sectors display positive RS tailwinds! Full interactive charts available on Page 4 in the sidebar.")
@@ -4980,6 +5056,49 @@ with tab_swing:
         - **Master Confluence:** Flagged when `(NR7 OR BB Squeeze)` aligns with a **Fibonacci** or **Money Zone** level.
         - **Purpose:** Pinpoints maximum coiled energy before explosive trend moves.
         """)
+
+
+# =====================================================================
+# TAB MARKET PULSE: WEINSTEIN A/D LINE, 200D MOMENTUM & NIFTY DIVERGENCE
+# =====================================================================
+with tab_market_pulse:
+    st.markdown("#### 📡 Stan Weinstein Advance-Decline & 200-Day Market Pulse")
+    st.caption(
+        "Computed strictly on the active NSE F&O constituent list (`get_fo_universe()`). "
+        "Tracks Cumulative A/D Line, Bearish Divergence vs Nifty 50, and 200-Day Weinstein Momentum Index."
+    )
+    if _ad_df_v2 is None or _ad_df_v2.empty:
+        st.info("ℹ️ F&O A/D Breadth parquet is building or awaiting local F&O daily history.")
+    else:
+        _mp1, _mp2, _mp3, _mp4 = st.columns(4)
+        _mp1.metric(
+            "Weinstein 200D Mom Index",
+            f"{float(_ad_sum_v2.get('weinstein_mom_idx', 0.0)):+.1f}",
+            _ad_sum_v2.get("mom_zero_cross", "NONE"),
+        )
+        _mp2.metric("A/D Regime", _ad_sum_v2.get("ad_regime", "Healthy Bull"))
+        _mp3.metric(
+            "Short-Term 10/30 Thrust",
+            f"{float(_ad_sum_v2.get('ad_osc_10_30', 0.0)):+.1f}",
+        )
+        _mp4.metric(
+            "Bearish Divergence",
+            "ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "None",
+        )
+        _nifty_pulse_tab_ohlc = get_nifty50_pulse_ohlc_cached()
+        _fig_pulse_tab = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(
+            _ad_df_v2,
+            nifty_ohlc=_nifty_pulse_tab_ohlc,
+            lookback_days=250,
+        )
+        st.plotly_chart(
+            _fig_pulse_tab,
+            key="sv2_weinstein_pulse_tab_chart",
+            width="stretch",
+            config=ui_theme.get_mobile_chart_config(
+                compact=bool(st.session_state.get("sv2_mobile_preset", False))
+            ),
+        )
 
 
 # =====================================================================
