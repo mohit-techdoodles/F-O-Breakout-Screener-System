@@ -416,6 +416,42 @@ class TestConfluenceScreenerEngine(unittest.TestCase):
         self.assertEqual(len(at.exception), 0)
         self.assertTrue(any(s.key == "confluence_long_leaderboard_table_mobile_pick" for s in at.selectbox))
 
+    def test_inverted_ext_target_rejected_for_long_and_short(self):
+        from confluence_screener_engine import enrich_confluence_playbook_df
+
+        dates = pd.bdate_range("2026-01-01", periods=220)
+        closes = np.linspace(800.0, 1083.0, len(dates))
+        df_d = pd.DataFrame({
+            "Open": closes * 0.995,
+            "High": closes * 1.008,
+            "Low": closes * 0.992,
+            "Close": closes,
+            "Volume": np.full(len(dates), 2500000.0),
+        }, index=dates)
+
+        snap = pd.DataFrame([
+            {
+                "Symbol": "SBIN",
+                "LTP": 1083.0,
+                "Aligned_Regime": "Stage 2",
+                "Sector_30W_Regime": "BULL",
+                "Stock_30W_Slope": "RISING",
+                "Stock_30W_Slope%": 1.25,
+                "Weekly_Confirm_Status": "CONFIRMED_BULL",
+                # Wrong-side bearish 1H Fib extension (< Close 1083.0) on a LONG Stage 2B setup
+                "Ext_Target_1": 1059.93,
+                "Fib_Target_1": 1055.00,
+                "Swing_High_1H": 1070.0,
+                "Swing_Low_1H": 1030.0,
+                "Darvas_Any_Breakout": True,
+                "Plan_SL": 984.80,
+            }
+        ])
+        out = enrich_confluence_playbook_df(snap, daily_cache={"SBIN": df_d})
+        self.assertEqual(out.loc[0, "bias"], "LONG")
+        self.assertGreater(float(out.loc[0, "target_1"]), 1083.0)
+        self.assertGreater(float(out.loc[0, "rr_ratio"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

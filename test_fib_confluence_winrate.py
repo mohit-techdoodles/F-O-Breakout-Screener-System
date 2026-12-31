@@ -183,6 +183,67 @@ class TestFibConfluenceWinrate(unittest.TestCase):
             self.assertIn("t1_win_rate_pct", agg)
             self.assertIn("t2_win_rate_pct", agg)
 
+    def test_directional_and_forward_fib_target_guards(self):
+        from fibonacci_screener_v2 import calculate_extension_breakouts, calculate_weekly_cpr_fib_expansion
+        from fibonacci_engine import calculate_fibonacci_levels
+
+        # 1. Bullish breakout above swing_high that already surpassed swing_low + 1.272 * r
+        _, ext_t1, ext_t2, _, _ = calculate_extension_breakouts(
+            swing_high=1050.0,
+            swing_low=1000.0,
+            ltp=1083.0,  # > 1000 + 1.272*50 = 1063.60
+            curr_vol=2000.0,
+            avg_vol=1000.0,
+            swing_type="Bullish",
+            chg_pct=2.1,
+        )
+        self.assertGreater(ext_t1, 1083.0)
+        self.assertGreater(ext_t2, ext_t1)
+
+        # 2. Inside range with Bearish pivot order but LTP >= midpoint & chg_pct > 0 -> Bullish forward target
+        _, mid_t1, mid_t2, _, mid_tag = calculate_extension_breakouts(
+            swing_high=1100.0,
+            swing_low=1020.0,
+            ltp=1083.0,
+            curr_vol=1000.0,
+            avg_vol=1500.0,
+            swing_type="Bearish",
+            chg_pct=1.4,
+        )
+        self.assertEqual(mid_tag, "Bullish Target")
+        self.assertGreater(mid_t1, 1083.0)
+        self.assertGreater(mid_t2, mid_t1)
+
+        # 3. Cat 4 Bearish Wick Rejection must yield bearish target even if Swing_Type_1H is Bullish
+        cat4_bear = pd.Series({
+            "LTP": 1000.0,
+            "Chg%": -1.2,
+            "Swing_High_1H": 1040.0,
+            "Swing_Low_1H": 980.0,
+            "Swing_Type_1H": "Bullish",
+            "Rejection_Tag": "Bearish Wick Rejection at 0.618",
+        })
+        c4_t1, c4_t2 = compute_live_targets_option1(cat4_bear, category_num=4)
+        self.assertLess(c4_t1, 1000.0)
+        self.assertLess(c4_t2, c4_t1)
+
+        # 4. fibonacci_engine.calculate_fibonacci_levels keeps target_1 above LTP on upside breakout
+        idx_15m = pd.date_range("2026-12-01 09:15", periods=80, freq="1h")
+        closes = np.concatenate([
+            np.linspace(1100, 1020, 40),
+            np.linspace(1025, 1130, 40),
+        ])
+        df_1h = pd.DataFrame({
+            "Open": closes - 2.0,
+            "High": closes + 4.0,
+            "Low": closes - 4.0,
+            "Close": closes,
+            "Volume": np.full(80, 10000),
+        }, index=idx_15m)
+        fib_res = calculate_fibonacci_levels(df_1h, ltp=1150.0, timeframe_mode="1-Hour (Macro)")
+        self.assertGreater(fib_res["target_1"], 1150.0)
+        self.assertGreater(fib_res["target_2"], fib_res["target_1"])
+
 
 if __name__ == "__main__":
     unittest.main()

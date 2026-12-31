@@ -227,32 +227,34 @@ def calculate_extension_breakouts(
 
     # 1. Active Breakdown below Swing Low
     if ltp < swing_low:
-        dist_pct = ((ltp - ext_1_bear) / ltp * 100.0) if ltp > 0 else 0.0
+        t1_bear, t2_bear = project_option1_extension_targets(swing_high, swing_low, ltp, is_bull=False)
+        dist_pct = ((ltp - t1_bear) / ltp * 100.0) if ltp > 0 else 0.0
         tag = "Bearish Extension" if vol_confirmed else "Bearish Breakdown (Low Vol)"
-        return bool(vol_confirmed), round(ext_1_bear, 2), round(ext_2_bear, 2), round(dist_pct, 2), tag
+        return bool(vol_confirmed), t1_bear, t2_bear, round(dist_pct, 2), tag
 
     # 2. Active Breakout above Swing High
     elif ltp > swing_high:
-        dist_pct = ((ext_1_bull - ltp) / ltp * 100.0) if ltp > 0 else 0.0
+        t1_bull, t2_bull = project_option1_extension_targets(swing_high, swing_low, ltp, is_bull=True)
+        dist_pct = ((t1_bull - ltp) / ltp * 100.0) if ltp > 0 else 0.0
         tag = "Bullish Blue Sky" if vol_confirmed else "Bullish Breakout (Low Vol)"
-        return bool(vol_confirmed), round(ext_1_bull, 2), round(ext_2_bull, 2), round(dist_pct, 2), tag
+        return bool(vol_confirmed), t1_bull, t2_bull, round(dist_pct, 2), tag
 
     # 3. Inside Range: Project target based on directional trend (swing_type / price location / Option A)
     else:
         mid_point = (swing_high + swing_low) / 2.0
         # Option A: Align with intraday momentum and 50% midpoint
         is_bearish = (
-            (swing_type == "Bearish") or
+            (swing_type == "Bearish" and not (ltp >= mid_point and chg_pct > 0)) or
             (ltp < mid_point and chg_pct < 0) or
             (ltp < mid_point and swing_type != "Bullish")
         )
-        
+        t1_rng, t2_rng = project_option1_extension_targets(swing_high, swing_low, ltp, is_bull=(not is_bearish))
         if is_bearish:
-            dist_pct = ((ltp - ext_1_bear) / ltp * 100.0) if ltp > 0 else 0.0
-            return False, round(ext_1_bear, 2), round(ext_2_bear, 2), round(dist_pct, 2), "Bearish Target"
+            dist_pct = ((ltp - t1_rng) / ltp * 100.0) if ltp > 0 else 0.0
+            return False, t1_rng, t2_rng, round(dist_pct, 2), "Bearish Target"
         else:
-            dist_pct = ((ext_1_bull - ltp) / ltp * 100.0) if ltp > 0 else 0.0
-            return False, round(ext_1_bull, 2), round(ext_2_bull, 2), round(dist_pct, 2), "Bullish Target"
+            dist_pct = ((t1_rng - ltp) / ltp * 100.0) if ltp > 0 else 0.0
+            return False, t1_rng, t2_rng, round(dist_pct, 2), "Bullish Target"
 
 
 def calculate_volume_profile_and_hvns(df_candles: pd.DataFrame, num_bins: int = 70) -> Tuple[float, List[float]]:
@@ -789,24 +791,22 @@ def calculate_weekly_cpr_fib_expansion(
     pw_vah = pw_c + pw_rng * 1.1 / 4.0  # H3
     pw_val = pw_c - pw_rng * 1.1 / 4.0  # L3
 
-    # Automated targets
-    t1_bull = pw_l + (pw_rng * 1.272)
-    t2_bull = pw_l + (pw_rng * 1.618)
-    t1_bear = pw_h - (pw_rng * 1.272)
-    t2_bear = pw_h - (pw_rng * 1.618)
+    # Automated forward targets (guaranteed ahead of LTP when price already extended past 1.272)
+    t1_bull, t2_bull = project_option1_extension_targets(pw_h, pw_l, ltp, is_bull=True)
+    t1_bear, t2_bear = project_option1_extension_targets(pw_h, pw_l, ltp, is_bull=False)
 
     is_exp_bull = is_squeeze and (ltp > pw_vah) and (ltp > cpr_top)
     is_exp_bear = is_squeeze and (ltp < pw_val) and (ltp < cpr_bot)
 
     if is_exp_bull:
-        return True, True, False, round(t1_bull, 2), round(t2_bull, 2)
+        return True, True, False, t1_bull, t2_bull
     elif is_exp_bear:
-        return True, False, True, round(t1_bear, 2), round(t2_bear, 2)
+        return True, False, True, t1_bear, t2_bear
     else:
         if ltp < w_pivot:
-            return is_squeeze, False, False, round(t1_bear, 2), round(t2_bear, 2)
+            return is_squeeze, False, False, t1_bear, t2_bear
         else:
-            return is_squeeze, False, False, round(t1_bull, 2), round(t2_bull, 2)
+            return is_squeeze, False, False, t1_bull, t2_bull
 
 
 def calculate_inside_week_gp_compression(

@@ -1362,7 +1362,13 @@ def compute_live_targets_option1(
             ltp, row.get("Cluster_Level_Price", np.nan), swing_type=st_type, chg_pct=chg
         )
     elif category_num == 4:
-        is_bull_dir = "Bullish" in str(row.get("Rejection_Tag", "")) or (st_type != "Bearish")
+        rej_tag_s = str(row.get("Rejection_Tag", ""))
+        if "Bullish" in rej_tag_s:
+            is_bull_dir = True
+        elif "Bearish" in rej_tag_s:
+            is_bull_dir = False
+        else:
+            is_bull_dir = (st_type != "Bearish")
     elif category_num == 5:
         is_b = bool(row.get("Is_Golden_Pivot_Bullish", False))
         is_s = bool(row.get("Is_Golden_Pivot_Bearish", False))
@@ -1381,7 +1387,9 @@ def compute_live_targets_option1(
     elif category_num == 11:
         is_bull_dir = bool(row.get("Is_Long_Buildup_2D", False)) or not bool(row.get("Is_Short_Buildup_2D", False))
     elif category_num == 12:
-        is_bull_dir = True
+        sq_bear = bool(row.get("BB_KC_Bear_Fire_D", False))
+        sq_bull = bool(row.get("BB_KC_Long_Fire_D", False))
+        is_bull_dir = False if (sq_bear and not sq_bull) else (True if sq_bull else (chg >= 0.0 if chg != 0.0 else (st_type != "Bearish")))
     elif category_num == 13:
         is_bull_dir = (chg >= 0.0) if chg != 0.0 else (st_type != "Bearish")
     else:

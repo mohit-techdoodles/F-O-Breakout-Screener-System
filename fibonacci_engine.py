@@ -178,6 +178,33 @@ def calculate_fibonacci_levels(
 
         retrace_pct = ((ltp - swing_low) / swing_range * 100.0) if swing_range > 0 else 0.0
 
+    # Option 1 directional & forward target alignment:
+    # Breakouts above Swing High always project upside targets; breakdowns below Swing Low project downside targets;
+    # and if LTP has already surpassed 1.272, advance T1/T2 ahead of LTP.
+    if pd.notna(ltp) and ltp > swing_high:
+        target_bull = True
+    elif pd.notna(ltp) and ltp < swing_low:
+        target_bull = False
+    elif swing_type == "Bullish":
+        target_bull = True
+    elif swing_type == "Bearish":
+        target_bull = False
+    else:
+        target_bull = bool(pd.notna(ltp) and ltp >= (swing_high + swing_low) / 2.0)
+
+    if target_bull:
+        target_1 = swing_high + (swing_range * 0.272)
+        target_2 = swing_high + (swing_range * 0.618)
+        if pd.notna(ltp) and float(ltp) > 0 and target_1 <= float(ltp):
+            target_1 = float(ltp) + (swing_range * 0.272)
+            target_2 = float(ltp) + (swing_range * 0.618)
+    else:
+        target_1 = swing_low - (swing_range * 0.272)
+        target_2 = swing_low - (swing_range * 0.618)
+        if pd.notna(ltp) and float(ltp) > 0 and target_1 >= float(ltp):
+            target_1 = float(ltp) - (swing_range * 0.272)
+            target_2 = float(ltp) - (swing_range * 0.618)
+
     # Distance to Golden Pocket (0.618)
     dist_0618_pct = abs(ltp - fib_0618) / fib_0618 * 100.0 if fib_0618 > 0 else 999.0
     is_golden_pocket = bool(dist_0618_pct <= 0.50)  # within 0.5% tolerance

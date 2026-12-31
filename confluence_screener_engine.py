@@ -739,13 +739,38 @@ def enrich_confluence_playbook_df(
     enriched_rows: List[Dict[str, Any]] = []
 
     def _resolve_t1_and_rr(close_v: float, stop_v: float, bias_v: str, rec_v: Dict[str, Any]) -> Tuple[float, float]:
-        cand_t1_v = rec_v.get("Ext_Target_1", rec_v.get("Fib_Target_1", rec_v.get("Plan_T1", np.nan)))
+        is_short = str(bias_v or "LONG").upper() == "SHORT"
+        cand_t1_v = np.nan
+        if pd.notna(close_v):
+            for key_c in ("Ext_Target_1", "Fib_Target_1", "Weekly_Fib_Target_1", "Plan_T1"):
+                raw_c = pd.to_numeric(rec_v.get(key_c, np.nan), errors="coerce")
+                if pd.notna(raw_c) and np.isfinite(float(raw_c)):
+                    val_c = float(raw_c)
+                    # Only accept an external target strictly on the profitable side of Entry/Close
+                    if (is_short and val_c < float(close_v)) or ((not is_short) and val_c > float(close_v)):
+                        cand_t1_v = val_c
+                        break
+            if pd.isna(cand_t1_v):
+                sh_1h = pd.to_numeric(rec_v.get("Swing_High_1H", np.nan), errors="coerce")
+                sl_1h = pd.to_numeric(rec_v.get("Swing_Low_1H", np.nan), errors="coerce")
+                if pd.notna(sh_1h) and pd.notna(sl_1h) and float(sh_1h) > float(sl_1h):
+                    try:
+                        from fibonacci_screener_v2 import project_option1_extension_targets
+                        opt_t1, _ = project_option1_extension_targets(
+                            float(sh_1h), float(sl_1h), float(close_v), is_bull=(not is_short)
+                        )
+                        if pd.notna(opt_t1):
+                            if (is_short and float(opt_t1) < float(close_v)) or ((not is_short) and float(opt_t1) > float(close_v)):
+                                cand_t1_v = float(opt_t1)
+                    except Exception:
+                        pass
         if pd.isna(cand_t1_v) and pd.notna(close_v) and pd.notna(stop_v):
-            rk_v = max(0.05, abs(close_v - stop_v))
-            cand_t1_v = close_v - 2.0 * rk_v if bias_v == "SHORT" else close_v + 2.0 * rk_v
+            rk_v = max(0.05, abs(float(close_v) - float(stop_v)))
+            cand_t1_v = float(close_v) - 2.0 * rk_v if is_short else float(close_v) + 2.0 * rk_v
         t1_out = round(float(cand_t1_v), 2) if pd.notna(cand_t1_v) else np.nan
-        if pd.notna(close_v) and pd.notna(stop_v) and pd.notna(t1_out) and abs(close_v - stop_v) > 0:
-            rr_out = round(abs(t1_out - close_v) / abs(close_v - stop_v), 2)
+        if pd.notna(close_v) and pd.notna(stop_v) and pd.notna(t1_out) and abs(float(close_v) - float(stop_v)) > 0:
+            reward_v = (float(close_v) - float(t1_out)) if is_short else (float(t1_out) - float(close_v))
+            rr_out = round(max(0.0, reward_v) / abs(float(close_v) - float(stop_v)), 2)
         else:
             rr_out = np.nan
         return t1_out, rr_out
