@@ -35,6 +35,7 @@ import telegram_bot_watchlist
 import darvas_box_engine
 import master_confluence_dedup
 import parquet_store_engine
+importlib.reload(parquet_store_engine)
 import stage3_52w_high_50ema_short_engine
 import dual_30w_sma_gatekeeper_engine
 import weinstein_ad_breadth_engine
@@ -1481,7 +1482,11 @@ nse_ban_set = get_nse_ban_list_cached()
 nse_lot_map = get_nse_lot_sizes_cached()
 trading_days_exp = get_nse_trading_days_to_expiry_cached()
 _breadth_override_active = bool(st.session_state.get("breadth_throttle_override", False))
-_ad_pq_path = parquet_store_engine.MARKET_BREADTH_AD_PARQUET
+_ad_pq_path = getattr(
+    parquet_store_engine,
+    "MARKET_BREADTH_AD_PARQUET",
+    weinstein_ad_breadth_engine.MARKET_BREADTH_AD_PARQUET,
+)
 _daily_pq_path = parquet_store_engine.DAILY_MULTI_PARQUET
 _ad_pq_mtime = _ad_pq_path.stat().st_mtime if _ad_pq_path.exists() else 0.0
 _daily_pq_mtime = _daily_pq_path.stat().st_mtime if _daily_pq_path.exists() else 0.0

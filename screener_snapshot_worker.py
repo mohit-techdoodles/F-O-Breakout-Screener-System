@@ -72,7 +72,11 @@ def build_screener_snapshot_once(
     meta_path: Path | str = parquet_store_engine.FUNNEL_META_JSON,
     daily_multi_path: Path | str = parquet_store_engine.DAILY_MULTI_PARQUET,
     intra_multi_path: Path | str = parquet_store_engine.INTRA_MULTI_PARQUET,
-    market_breadth_ad_path: Path | str = parquet_store_engine.MARKET_BREADTH_AD_PARQUET,
+    market_breadth_ad_path: Path | str = getattr(
+        parquet_store_engine,
+        "MARKET_BREADTH_AD_PARQUET",
+        parquet_store_engine.DATA_DIR / "market_breadth_ad.parquet",
+    ),
     persist_ohlcv: bool = True,
 ) -> Dict[str, Any]:
     """Execute Stage 0-2 across universe and atomically persist `screener_snapshot.parquet`."""

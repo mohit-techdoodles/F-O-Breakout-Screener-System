@@ -24,7 +24,16 @@ import fo_stocks
 import parquet_store_engine
 
 
-MARKET_BREADTH_AD_PARQUET: Path = parquet_store_engine.MARKET_BREADTH_AD_PARQUET
+_DEFAULT_DATA_DIR: Path = getattr(
+    parquet_store_engine,
+    "DATA_DIR",
+    Path(__file__).resolve().parent / "data",
+)
+MARKET_BREADTH_AD_PARQUET: Path = getattr(
+    parquet_store_engine,
+    "MARKET_BREADTH_AD_PARQUET",
+    _DEFAULT_DATA_DIR / "market_breadth_ad.parquet",
+)
 
 
 def _normalize_stocks_long_df(all_stocks_df: Optional[pd.DataFrame]) -> pd.DataFrame:
