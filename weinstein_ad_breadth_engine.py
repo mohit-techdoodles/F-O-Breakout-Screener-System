@@ -142,9 +142,17 @@ def compute_weinstein_ad_metrics(
     df["is_dec"] = ((df["close"] < df["prev_close"]) & has_prev).astype(int)
     df["has_obs"] = has_prev.astype(int)
 
+    # 52W (250D, min_periods=50) New Highs / New Lows for NH-NL Breadth & Divergence (Spec Sec 7)
+    roll_hi = df.groupby("ticker")["close"].transform(lambda s: s.rolling(250, min_periods=50).max().shift(1))
+    roll_lo = df.groupby("ticker")["close"].transform(lambda s: s.rolling(250, min_periods=50).min().shift(1))
+    df["is_nh"] = ((df["close"] >= roll_hi) & roll_hi.notna()).astype(int)
+    df["is_nl"] = ((df["close"] <= roll_lo) & roll_lo.notna()).astype(int)
+
     daily = df.groupby("date", as_index=False).agg(
         advances=("is_adv", "sum"),
         declines=("is_dec", "sum"),
+        new_highs=("is_nh", "sum"),
+        new_lows=("is_nl", "sum"),
         obs_count=("has_obs", "sum"),
     ).sort_values("date").reset_index(drop=True)
 
@@ -154,10 +162,12 @@ def compute_weinstein_ad_metrics(
         return pd.DataFrame(columns=[
             "date", "advances", "declines", "net_ad", "ad_line",
             "weinstein_mom_idx", "mom_zero_cross", "ad_osc_10_30",
+            "new_highs", "new_lows", "net_nh_nl", "nh_nl_divergence",
             "nifty_close", "bearish_ad_divergence",
         ])
 
     daily["net_ad"] = daily["advances"] - daily["declines"]
+    daily["net_nh_nl"] = daily["new_highs"] - daily["new_lows"]
 
     # 1. Cumulative A/D Line
     daily["ad_line"] = daily["net_ad"].cumsum()
@@ -219,11 +229,237 @@ def compute_weinstein_ad_metrics(
         & ad_lagging
     ).astype(bool)
 
+    nhnl_5d = merged["net_nh_nl"].rolling(5, min_periods=1).mean()
+    nhnl_has_activity = (merged["new_highs"] + merged["new_lows"]).rolling(5, min_periods=1).sum() > 0
+    merged["nh_nl_divergence"] = (
+        nifty_rolling_high.notna()
+        & nhnl_has_activity
+        & (merged["nifty_close"] >= (0.995 * nifty_rolling_high))
+        & ((merged["net_nh_nl"] < 0) | (nhnl_5d < 0))
+    ).astype(bool)
+
+    if not nifty_norm.empty:
+        n_struct = compute_nifty_structure_matrix(nifty_norm)
+        merged["nifty_monthly_vah"] = n_struct.get("nifty_monthly_vah", np.nan)
+        merged["nifty_monthly_val"] = n_struct.get("nifty_monthly_val", np.nan)
+        merged["nifty_monthly_poc"] = n_struct.get("nifty_monthly_poc", np.nan)
+        merged["nifty_structure_state"] = n_struct.get("nifty_structure_state", "NEUTRAL")
+        merged["nifty_structure_label"] = n_struct.get("nifty_structure_label", "Neutral Structure")
+
     return merged.reset_index(drop=True)
 
 
+def _compute_value_area_bins(df_period: pd.DataFrame, bins: int = 24) -> Tuple[float, float, float]:
+    """Compute Money Zone VAH, VAL, POC on daily slice (falls back to equal TPO weight when index volume == 0)."""
+    if df_period is None or df_period.empty:
+        return np.nan, np.nan, np.nan
+    closes = pd.to_numeric(df_period.get("close"), errors="coerce")
+    highs = pd.to_numeric(df_period.get("high", closes), errors="coerce").fillna(closes)
+    lows = pd.to_numeric(df_period.get("low", closes), errors="coerce").fillna(closes)
+    vols = pd.to_numeric(df_period.get("volume", pd.Series(1.0, index=df_period.index)), errors="coerce").fillna(0.0)
+    if float(vols.sum()) <= 0.0:
+        vols = pd.Series(1.0, index=df_period.index)
+
+    valid = closes.notna() & highs.notna() & lows.notna()
+    if not valid.any():
+        return np.nan, np.nan, np.nan
+    lo_px = float(lows[valid].min())
+    hi_px = float(highs[valid].max())
+    if hi_px <= lo_px:
+        val_px = round(float(closes[valid].iloc[-1]), 2)
+        return val_px, val_px, val_px
+
+    typ_px = (highs[valid] + lows[valid] + closes[valid]) / 3.0
+    hist, edges = np.histogram(typ_px.values, bins=bins, range=(lo_px, hi_px), weights=vols[valid].values)
+    if float(hist.sum()) <= 0.0:
+        val_px = round(float(closes[valid].iloc[-1]), 2)
+        return val_px, val_px, val_px
+
+    poc_idx = int(np.argmax(hist))
+    poc_px = float((edges[poc_idx] + edges[poc_idx + 1]) / 2.0)
+    target_w = 0.70 * float(hist.sum())
+    cum_w = float(hist[poc_idx])
+    l_i, r_i = poc_idx, poc_idx
+    while cum_w < target_w and (l_i > 0 or r_i < len(hist) - 1):
+        lw = float(hist[l_i - 1]) if l_i > 0 else -1.0
+        rw = float(hist[r_i + 1]) if r_i < len(hist) - 1 else -1.0
+        if rw >= lw and r_i < len(hist) - 1:
+            r_i += 1
+            cum_w += rw
+        elif l_i > 0:
+            l_i -= 1
+            cum_w += lw
+        else:
+            break
+    return round(float(edges[r_i + 1]), 2), round(float(edges[l_i]), 2), round(poc_px, 2)
+
+
+def compute_nifty_structure_matrix(nifty_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    """Spec Sec 7 & 7.1: Compute Nifty 50 Monthly VAH/VAL/POC & 0.50-0.618 / 1.272-1.618 Fib state."""
+    default: Dict[str, Any] = {
+        "nifty_close": np.nan,
+        "nifty_monthly_vah": np.nan,
+        "nifty_monthly_val": np.nan,
+        "nifty_monthly_poc": np.nan,
+        "nifty_fib_0500": np.nan,
+        "nifty_fib_0618": np.nan,
+        "nifty_fib_1272": np.nan,
+        "nifty_fib_1618": np.nan,
+        "nifty_failed_above_vah": False,
+        "nifty_below_monthly_val": False,
+        "nifty_below_monthly_poc": False,
+        "nifty_at_fib_ext_wall": False,
+        "nifty_in_gp_val_zone": False,
+        "nifty_structure_state": "NEUTRAL",
+        "nifty_structure_label": "Neutral Structure",
+    }
+    norm = _normalize_nifty_df(nifty_df)
+    if norm.empty or len(norm) < 10:
+        return default
+
+    work = norm.copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
+    if work.empty:
+        return default
+
+    n_close = float(work["close"].iloc[-1])
+    periods = work["date"].dt.to_period("M")
+    curr_m = periods.iloc[-1]
+    prev_ms = sorted({p for p in periods if p < curr_m})
+    m_slice = work[periods == prev_ms[-1]] if prev_ms else work.tail(min(21, len(work)))
+    mvah, mval, mpoc = _compute_value_area_bins(m_slice)
+
+    lb60 = work.tail(min(60, len(work)))
+    hi60 = float(lb60["high"].max()) if "high" in lb60.columns else float(lb60["close"].max())
+    lo60 = float(lb60["low"].min()) if "low" in lb60.columns else float(lb60["close"].min())
+    rng60 = max(0.0, hi60 - lo60)
+    fib_0500 = round(hi60 - 0.500 * rng60, 2) if rng60 > 0 else np.nan
+    fib_0618 = round(hi60 - 0.618 * rng60, 2) if rng60 > 0 else np.nan
+    fib_1272 = round(lo60 + 1.272 * rng60, 2) if rng60 > 0 else np.nan
+    fib_1618 = round(lo60 + 1.618 * rng60, 2) if rng60 > 0 else np.nan
+
+    recent10 = work.tail(min(10, len(work)))
+    r_highs = recent10["high"] if "high" in recent10.columns else recent10["close"]
+    failed_above_vah = bool(
+        pd.notna(mvah)
+        and int(((r_highs > float(mvah)) & (recent10["close"] < float(mvah))).sum()) >= 2
+    )
+    below_val = bool(pd.notna(mval) and n_close < float(mval))
+    below_poc = bool(pd.notna(mpoc) and n_close < float(mpoc))
+    at_fib_wall = bool(pd.notna(fib_1272) and rng60 > 0 and n_close >= float(fib_1272) * 0.992)
+    in_gp_val = bool(
+        pd.notna(fib_0618) and pd.notna(fib_0500) and pd.notna(mval)
+        and (float(fib_0618) * 0.99 <= n_close <= float(fib_0500) * 1.01)
+        and (n_close >= float(mval) * 0.995)
+    )
+    holding_vah = bool(pd.notna(mvah) and n_close >= float(mvah) and not failed_above_vah and not at_fib_wall)
+
+    if below_val:
+        st_code, st_lbl = "BELOW_VAL", "Below Monthly VAL"
+    elif failed_above_vah or (at_fib_wall and pd.notna(mvah) and n_close <= float(mvah) * 1.01):
+        st_code, st_lbl = "VAH_FIB_REJECT", "Rejected at VAH / 1.618 Fib"
+    elif in_gp_val:
+        st_code, st_lbl = "GP_VAL_PULLBACK", "0.50-0.618 GP + Monthly VAL Dip"
+    elif holding_vah:
+        st_code, st_lbl = "HOLDING_VAH", "Holding Monthly VAH (Open Air)"
+    elif at_fib_wall:
+        st_code, st_lbl = "VAH_FIB_REJECT", "Tagging 1.272/1.618 Fib Wall"
+    else:
+        st_code, st_lbl = "NEUTRAL", "Inside Monthly Value"
+
+    return {
+        "nifty_close": round(n_close, 2),
+        "nifty_monthly_vah": mvah,
+        "nifty_monthly_val": mval,
+        "nifty_monthly_poc": mpoc,
+        "nifty_fib_0500": fib_0500,
+        "nifty_fib_0618": fib_0618,
+        "nifty_fib_1272": fib_1272,
+        "nifty_fib_1618": fib_1618,
+        "nifty_failed_above_vah": failed_above_vah,
+        "nifty_below_monthly_val": below_val,
+        "nifty_below_monthly_poc": below_poc,
+        "nifty_at_fib_ext_wall": at_fib_wall,
+        "nifty_in_gp_val_zone": in_gp_val,
+        "nifty_structure_state": st_code,
+        "nifty_structure_label": st_lbl,
+    }
+
+
+def compute_weight_of_evidence_scorecard(
+    breadth_pct: float,
+    ad_summary: Optional[Dict[str, Any]],
+    nifty_struct: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Spec Sec 7.1: Pair 0-4 Weight of Evidence score with Nifty 50 Money Zone & Fib state."""
+    ad = dict(ad_summary or {})
+    ns = dict(nifty_struct or {})
+    b_pct = float(breadth_pct) if pd.notna(breadth_pct) else 50.0
+    mom_val = pd.to_numeric(ad.get("weinstein_mom_idx", np.nan), errors="coerce")
+    has_div = bool(ad.get("bearish_ad_divergence", False) or ad.get("nh_nl_divergence", False))
+    n_state = str(ns.get("nifty_structure_state") or ad.get("nifty_structure_state") or "NEUTRAL").upper()
+    n_label = str(ns.get("nifty_structure_label") or ad.get("nifty_structure_label") or "Inside Monthly Value")
+
+    c_breadth = bool(b_pct >= 50.0)
+    c_ad_mom = bool(pd.notna(mom_val) and float(mom_val) > 0.0)
+    c_no_div = not has_div
+    c_nifty = n_state not in ("BELOW_VAL", "VAH_FIB_REJECT")
+
+    score = int(c_breadth) + int(c_ad_mom) + int(c_no_div) + int(c_nifty)
+
+    if score >= 3 and n_state != "BELOW_VAL":
+        tier = "BULL_CONFIRMED"
+        sizing_cap = 1.0
+        min_long = 70
+        s3_auto = bool(has_div)
+        pri_shorts = False
+        if n_state == "GP_VAL_PULLBACK":
+            action_txt = "Prioritize L2_GOLDEN_VAH_RETEST dip entries in leading sectors"
+            preferred_pb = "L2_GOLDEN_VAH_RETEST"
+        else:
+            action_txt = "Full position sizing on L1, L2, and L3 long playbooks"
+            preferred_pb = "L1_L2_L3_FULL"
+    elif score == 2 and not (n_state == "BELOW_VAL" and pd.notna(mom_val) and float(mom_val) < 0.0):
+        tier = "NEUTRAL_MIXED"
+        sizing_cap = 0.50
+        min_long = 80 if (pd.notna(mom_val) and float(mom_val) < 0.0) else 75
+        s3_auto = bool(has_div or n_state == "VAH_FIB_REJECT")
+        pri_shorts = bool(pd.notna(mom_val) and float(mom_val) < 0.0)
+        action_txt = "Cap at 50% pilot size; auto-enable S3_CLIMAX_50EMA_BREAK override"
+        preferred_pb = "PILOT_50_S3_OVERRIDE"
+    else:
+        tier = "BEAR_CONFIRMED"
+        sizing_cap = 0.50
+        min_long = 85
+        s3_auto = bool(has_div)
+        pri_shorts = True
+        action_txt = "Prioritize S1 / S2 shorts; raise Long Min Score to 85+"
+        preferred_pb = "S1_S2_SHORTS_PRIMARY"
+
+    return {
+        "woe_score": score,
+        "woe_tier": tier,
+        "woe_label": f"{score}/4 ({tier})",
+        "woe_sizing_cap": sizing_cap,
+        "woe_long_min_score": min_long,
+        "woe_auto_s3_override": s3_auto,
+        "woe_prioritize_shorts": pri_shorts,
+        "woe_action": action_txt,
+        "woe_preferred_playbook": preferred_pb,
+        "nifty_structure_state": n_state,
+        "nifty_structure_label": n_label,
+        "woe_components": {
+            "breadth_ge_50": c_breadth,
+            "ad_mom_gt_0": c_ad_mom,
+            "no_divergence": c_no_div,
+            "nifty_structure_ok": c_nifty,
+        },
+    }
+
+
 def extract_ad_breadth_summary(ad_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
-    """Summarize latest Stan Weinstein A/D state & Spec Section 3 Market Breadth Throttle regime."""
+    """Summarize latest Stan Weinstein A/D state & Spec Section 3/7/7.1 Market Breadth Throttle regime."""
     default: Dict[str, Any] = {
         "ad_available": False,
         "ad_latest_date": "",
@@ -234,11 +470,20 @@ def extract_ad_breadth_summary(ad_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
         "weinstein_mom_idx": np.nan,
         "mom_zero_cross": "NONE",
         "ad_osc_10_30": np.nan,
+        "new_highs": 0,
+        "new_lows": 0,
+        "net_nh_nl": 0,
+        "nh_nl_divergence": False,
         "bearish_ad_divergence": False,
         "ad_regime": "UNAVAILABLE",
         "auto_enable_s3_override": False,
         "raise_long_min_80": False,
         "prioritize_shorts": False,
+        "nifty_monthly_vah": np.nan,
+        "nifty_monthly_val": np.nan,
+        "nifty_monthly_poc": np.nan,
+        "nifty_structure_state": "NEUTRAL",
+        "nifty_structure_label": "Neutral Structure",
     }
     if ad_df is None or not isinstance(ad_df, pd.DataFrame) or ad_df.empty:
         return default
@@ -250,13 +495,14 @@ def extract_ad_breadth_summary(ad_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
     osc_raw = pd.to_numeric(last.get("ad_osc_10_30", np.nan), errors="coerce")
     osc_val = round(float(osc_raw), 2) if pd.notna(osc_raw) and np.isfinite(float(osc_raw)) else np.nan
     div_flag = bool(last.get("bearish_ad_divergence", False))
+    nh_nl_div = bool(last.get("nh_nl_divergence", False))
 
     is_bear = pd.notna(mom_val) and mom_val < 0.0
     if is_bear and div_flag:
         ad_regime = "Bearish Regime + Divergence"
     elif is_bear:
         ad_regime = "Bearish Regime"
-    elif div_flag:
+    elif div_flag or nh_nl_div:
         ad_regime = "Narrowing / Divergence"
     elif pd.notna(mom_val) and mom_val > 0.0:
         ad_regime = "Healthy Bull"
@@ -265,6 +511,10 @@ def extract_ad_breadth_summary(ad_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
 
     dt_val = last.get("date", "")
     dt_str = str(pd.Timestamp(dt_val).date()) if pd.notna(dt_val) and str(dt_val) != "" else ""
+
+    def _safe_f(col_k: str) -> float:
+        rv = pd.to_numeric(last.get(col_k, np.nan), errors="coerce")
+        return round(float(rv), 2) if pd.notna(rv) and np.isfinite(float(rv)) else np.nan
 
     return {
         "ad_available": True,
@@ -276,23 +526,36 @@ def extract_ad_breadth_summary(ad_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
         "weinstein_mom_idx": mom_val,
         "mom_zero_cross": str(last.get("mom_zero_cross", "NONE") or "NONE"),
         "ad_osc_10_30": osc_val,
+        "new_highs": int(last.get("new_highs", 0) or 0),
+        "new_lows": int(last.get("new_lows", 0) or 0),
+        "net_nh_nl": int(last.get("net_nh_nl", 0) or 0),
+        "nh_nl_divergence": nh_nl_div,
         "bearish_ad_divergence": div_flag,
         "ad_regime": ad_regime,
         "auto_enable_s3_override": bool(div_flag),
         "raise_long_min_80": bool(is_bear),
         "prioritize_shorts": bool(is_bear),
+        "nifty_monthly_vah": _safe_f("nifty_monthly_vah"),
+        "nifty_monthly_val": _safe_f("nifty_monthly_val"),
+        "nifty_monthly_poc": _safe_f("nifty_monthly_poc"),
+        "nifty_structure_state": str(last.get("nifty_structure_state", "NEUTRAL") or "NEUTRAL"),
+        "nifty_structure_label": str(last.get("nifty_structure_label", "Neutral Structure") or "Neutral Structure"),
     }
 
 
 def merge_ad_breadth_into_market_breadth(
     market_breadth: Optional[Dict[str, Any]],
     ad_summary: Optional[Dict[str, Any]],
+    nifty_struct: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Upgrade Stage 0 `market_breadth` dict cleanly with Section 3 Weinstein A/D throttle outputs."""
+    """Upgrade Stage 0 `market_breadth` dict cleanly with Sec 3 & 7/7.1 Weinstein A/D + WoE rules."""
     merged = dict(market_breadth or {})
     ad_info = dict(ad_summary or {})
     if not ad_info.get("ad_available"):
         return merged
+
+    b_pct = float(merged.get("fno_breadth_pct", 50.0) or 50.0)
+    woe = compute_weight_of_evidence_scorecard(b_pct, ad_info, nifty_struct=nifty_struct)
 
     merged.update({
         "ad_available": True,
@@ -300,16 +563,35 @@ def merge_ad_breadth_into_market_breadth(
         "weinstein_mom_idx": ad_info.get("weinstein_mom_idx", np.nan),
         "mom_zero_cross": ad_info.get("mom_zero_cross", "NONE"),
         "ad_osc_10_30": ad_info.get("ad_osc_10_30", np.nan),
+        "new_highs": int(ad_info.get("new_highs", 0) or 0),
+        "new_lows": int(ad_info.get("new_lows", 0) or 0),
+        "net_nh_nl": int(ad_info.get("net_nh_nl", 0) or 0),
+        "nh_nl_divergence": bool(ad_info.get("nh_nl_divergence", False)),
         "bearish_ad_divergence": bool(ad_info.get("bearish_ad_divergence", False)),
         "ad_regime": ad_info.get("ad_regime", "Neutral"),
-        "auto_enable_s3_override": bool(ad_info.get("auto_enable_s3_override", False)),
-        "prioritize_shorts": bool(ad_info.get("prioritize_shorts", False)),
+        "auto_enable_s3_override": bool(ad_info.get("auto_enable_s3_override", False) or woe.get("woe_auto_s3_override", False)),
+        "prioritize_shorts": bool(ad_info.get("prioritize_shorts", False) or woe.get("woe_prioritize_shorts", False)),
+        "nifty_monthly_vah": (nifty_struct or {}).get("nifty_monthly_vah", ad_info.get("nifty_monthly_vah", np.nan)),
+        "nifty_monthly_val": (nifty_struct or {}).get("nifty_monthly_val", ad_info.get("nifty_monthly_val", np.nan)),
+        "nifty_monthly_poc": (nifty_struct or {}).get("nifty_monthly_poc", ad_info.get("nifty_monthly_poc", np.nan)),
+        "nifty_structure_state": woe["nifty_structure_state"],
+        "nifty_structure_label": woe["nifty_structure_label"],
+        "woe_score": woe["woe_score"],
+        "woe_tier": woe["woe_tier"],
+        "woe_label": woe["woe_label"],
+        "woe_sizing_cap": woe["woe_sizing_cap"],
+        "woe_long_min_score": woe["woe_long_min_score"],
+        "woe_action": woe["woe_action"],
+        "woe_preferred_playbook": woe["woe_preferred_playbook"],
+        "woe_components": woe["woe_components"],
     })
-    if ad_info.get("raise_long_min_80"):
-        prev_min = float(merged.get("min_long_confluence_score", 0.0) or 0.0)
+    prev_min = float(merged.get("min_long_confluence_score", 0.0) or 0.0)
+    if woe["woe_tier"] == "BEAR_CONFIRMED":
+        merged["min_long_confluence_score"] = max(prev_min, 85.0)
+    elif ad_info.get("raise_long_min_80"):
         merged["min_long_confluence_score"] = max(prev_min, 80.0)
-        if float(merged.get("fno_breadth_pct", 50.0) or 50.0) >= 35.0:
-            merged["breadth_regime"] = "BEARISH_AD_MOMENTUM"
+    if ad_info.get("raise_long_min_80") and b_pct >= 35.0:
+        merged["breadth_regime"] = "BEARISH_AD_MOMENTUM"
     return merged
 
 
@@ -497,7 +779,8 @@ def load_or_compute_market_breadth_ad(
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Read `market_breadth_ad.parquet` when available/fresh, or build atomically from local F&O Parquet."""
     cached_df = load_market_breadth_ad(parquet_path=parquet_path)
-    if not cached_df.empty:
+    _req_cols = {"new_highs", "new_lows", "net_nh_nl", "nh_nl_divergence", "nifty_structure_state"}
+    if not cached_df.empty and _req_cols.issubset(cached_df.columns):
         last_ad_dt = pd.to_datetime(cached_df["date"].iloc[-1]).date()
         last_dates = parquet_store_engine.get_last_cached_dates(parquet_path=daily_parquet_path)
         max_ohlcv_dt = max((ts.date() for ts in last_dates.values()), default=None) if last_dates else None

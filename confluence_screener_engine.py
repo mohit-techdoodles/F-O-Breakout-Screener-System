@@ -177,16 +177,19 @@ def _compute_period_value_area(df_slice: pd.DataFrame) -> Tuple[float, float, fl
 
 
 def _compute_money_zone_levels(df_d: pd.DataFrame, curr_px: float) -> Dict[str, Any]:
-    """Derive Monthly, Prior-Monthly, Yearly VAH/VAL/POC & overhead Quarterly/Yearly Virgin POCs."""
+    """Derive Monthly, Prior-Monthly, Quarterly, Yearly VAH/VAL/POC & Virgin POCs above/below."""
     out: Dict[str, Any] = {
         "monthly_vah": np.nan,
         "monthly_val": np.nan,
         "monthly_poc": np.nan,
         "prev_monthly_vah": np.nan,
         "prev_monthly_val": np.nan,
+        "quarterly_vah": np.nan,
+        "quarterly_val": np.nan,
         "yearly_vah": np.nan,
         "solid_base_coil": False,
         "virgin_pocs_above": [],
+        "virgin_pocs_below": [],
     }
     if df_d.empty or not isinstance(df_d.index, pd.DatetimeIndex):
         return out
@@ -210,29 +213,117 @@ def _compute_money_zone_levels(df_d: pd.DataFrame, curr_px: float) -> Dict[str, 
     curr_y = df_d.index[-1].to_period("Y")
     prev_years = sorted({p for p in df_d.index.to_period("Y") if p < curr_y})
     virgin_above: List[float] = []
+    virgin_below: List[float] = []
     if prev_years:
         y_df = df_d[df_d.index.to_period("Y") == prev_years[-1]]
         yvah, _, ypoc = _compute_period_value_area(y_df)
         out["yearly_vah"] = yvah
         after_y = df_d[df_d.index > y_df.index[-1]]
-        if pd.notna(ypoc) and ypoc > curr_px and not after_y.empty:
+        if pd.notna(ypoc) and not after_y.empty:
             touched = ((after_y["Low"] <= ypoc) & (after_y["High"] >= ypoc)).any()
             if not touched:
-                virgin_above.append(float(ypoc))
+                if ypoc > curr_px:
+                    virgin_above.append(float(ypoc))
+                elif ypoc < curr_px:
+                    virgin_below.append(float(ypoc))
 
     curr_q = df_d.index[-1].to_period("Q")
     prev_qs = sorted({p for p in df_d.index.to_period("Q") if p < curr_q})
+    if prev_qs:
+        q_last_df = df_d[df_d.index.to_period("Q") == prev_qs[-1]]
+        qvah, qval, _ = _compute_period_value_area(q_last_df)
+        out["quarterly_vah"], out["quarterly_val"] = qvah, qval
     for qp in prev_qs[-4:]:
         q_df = df_d[df_d.index.to_period("Q") == qp]
         _, _, qpoc = _compute_period_value_area(q_df)
         after_q = df_d[df_d.index > q_df.index[-1]]
-        if pd.notna(qpoc) and qpoc > curr_px and not after_q.empty:
+        if pd.notna(qpoc) and not after_q.empty:
             touched = ((after_q["Low"] <= qpoc) & (after_q["High"] >= qpoc)).any()
             if not touched:
-                virgin_above.append(float(qpoc))
+                if qpoc > curr_px:
+                    virgin_above.append(float(qpoc))
+                elif qpoc < curr_px:
+                    virgin_below.append(float(qpoc))
 
     out["virgin_pocs_above"] = sorted(set(round(v, 2) for v in virgin_above))
+    out["virgin_pocs_below"] = sorted(set(round(v, 2) for v in virgin_below), reverse=True)
     return out
+
+
+def evaluate_rr_gate_with_mz_fib(
+    close: float,
+    structural_stop: float,
+    fib_1272_target: float,
+    nearest_virgin_poc: Optional[float],
+    bias: str,
+    min_rr: float = 2.0,
+) -> Dict[str, Any]:
+    """Spec Sec 7.2: Compute true Risk-to-Reward using Virgin POC / Quarterly obstacles before Fib targets."""
+    if pd.isna(close) or pd.isna(structural_stop) or pd.isna(fib_1272_target):
+        return {"effective_target": fib_1272_target, "rr_ratio": np.nan, "passes_rr_gate": False}
+    close_f = float(close)
+    stop_f = float(structural_stop)
+    t1_f = float(fib_1272_target)
+    risk = abs(close_f - stop_f)
+    if risk <= 0:
+        return {"rr_ratio": 0.0, "passes_rr_gate": False, "effective_target": round(t1_f, 2)}
+
+    vp_val = pd.to_numeric(nearest_virgin_poc, errors="coerce")
+    has_vp = pd.notna(vp_val) and np.isfinite(float(vp_val))
+    vp_f = float(vp_val) if has_vp else None
+
+    if str(bias or "LONG").upper() == "LONG":
+        effective_target = min(t1_f, vp_f) if (vp_f is not None and vp_f > close_f) else t1_f
+        reward = effective_target - close_f
+    else:
+        effective_target = max(t1_f, vp_f) if (vp_f is not None and vp_f < close_f) else t1_f
+        reward = close_f - effective_target
+
+    rr_ratio = round(max(0.0, reward) / risk, 2)
+    return {
+        "effective_target": round(float(effective_target), 2),
+        "rr_ratio": rr_ratio,
+        "passes_rr_gate": bool(rr_ratio >= float(min_rr)),
+    }
+
+
+def detect_climax_val_trap(row: Dict[str, Any], require_mz_fib_sync: bool = False) -> Optional[str]:
+    """Spec Sec 7 & 7.2: Upgrade Stage 4 Selling Climax when panic wick sweeps Monthly/Quarterly VAL at Fib exhaustion."""
+    w_hi = pd.to_numeric(row.get("week_high", np.nan), errors="coerce")
+    w_lo = pd.to_numeric(row.get("week_low", np.nan), errors="coerce")
+    w_cl = pd.to_numeric(row.get("week_close", np.nan), errors="coerce")
+    ext_atr = pd.to_numeric(row.get("ext_atr", np.nan), errors="coerce")
+    vol_10w = pd.to_numeric(row.get("weekly_vol_ratio_10w", np.nan), errors="coerce")
+    if any(pd.isna(v) for v in (w_hi, w_lo, w_cl, ext_atr, vol_10w)):
+        return None
+
+    weekly_range = float(w_hi) - float(w_lo)
+    close_pos_pct = (float(w_cl) - float(w_lo)) / weekly_range if weekly_range > 0 else 0.0
+    is_selling_climax = (
+        float(ext_atr) <= -4.0
+        and float(vol_10w) >= 2.5
+        and close_pos_pct >= 0.60
+    )
+    if not is_selling_climax:
+        return None
+
+    if require_mz_fib_sync:
+        mz_sweep_ok = False
+        for lvl_k in ("monthly_val", "quarterly_val", "yearly_virgin_poc_below"):
+            lvl_v = pd.to_numeric(row.get(lvl_k, np.nan), errors="coerce")
+            if pd.notna(lvl_v) and float(w_lo) < float(lvl_v) <= float(w_cl):
+                mz_sweep_ok = True
+                break
+        fib_exhaust_ok = False
+        for fk in ("fib_neg_1618", "fib_neg_2618", "fib_786_long"):
+            fv = pd.to_numeric(row.get(fk, np.nan), errors="coerce")
+            if pd.notna(fv) and float(w_lo) <= float(fv) * 1.015:
+                fib_exhaust_ok = True
+                break
+        if not (mz_sweep_ok or fib_exhaust_ok):
+            return None
+
+    return "CLIMAX_VAL_TRAP"
 
 
 def compute_weinstein_enhancements(
@@ -264,6 +355,10 @@ def compute_weinstein_enhancements(
         "clear_air": False,
         "overhead_pct": np.nan,
         "weekly_vol_ratio_4w": 1.0,
+        "weekly_vol_ratio_10w": 1.0,
+        "week_high": np.nan,
+        "week_low": np.nan,
+        "week_close": np.nan,
         "pullback_vol_ratio_4w": 1.0,
         "bounce_vol_ratio_4w": 1.0,
         "base_weeks": 0,
@@ -272,12 +367,18 @@ def compute_weinstein_enhancements(
         "solid_base_coil": False,
         "sub_stage": "2B" if aligned_regime == "BULL" else ("4B" if aligned_regime == "BEAR" else "N/A"),
         "extension_tag": "NORMAL",
+        "climax_val_trap": False,
+        "seed_stage1_watchlist": False,
         "ext_atr": float(r.get("Stock_30W_ATR_Mult", 0.0) or 0.0) if pd.notna(r.get("Stock_30W_ATR_Mult", np.nan)) else 0.0,
         "abs_ext_atr": abs(float(r.get("Stock_30W_ATR_Mult", 0.0) or 0.0)) if pd.notna(r.get("Stock_30W_ATR_Mult", np.nan)) else 0.0,
         "monthly_vah": np.nan,
         "monthly_val": np.nan,
         "monthly_poc": np.nan,
+        "quarterly_vah": np.nan,
+        "quarterly_val": np.nan,
         "yearly_vah": np.nan,
+        "nearest_virgin_poc_above": np.nan,
+        "nearest_virgin_poc_below": np.nan,
         "stage3_churn": False,
         "stage3_vah_rejection": False,
         "broke_50ema_down": False,
@@ -327,6 +428,11 @@ def compute_weinstein_enhancements(
             curr_w_vol = float(w_vols.iloc[-1]) * (5.0 / min(5, days_in_curr_wk))
         prior_4w_vol = float(w_vols.iloc[-5:-1].mean()) if len(w_vols) >= 5 else float(w_vols.iloc[:-1].mean())
         weekly_vol_ratio_4w = round(curr_w_vol / max(prior_4w_vol, 1.0), 2)
+        prior_10w_vol = float(w_vols.iloc[-11:-1].mean()) if len(w_vols) >= 11 else float(w_vols.iloc[:-1].mean())
+        weekly_vol_ratio_10w = round(curr_w_vol / max(prior_10w_vol, 1.0), 2)
+        week_high = round(float(df_w["High"].iloc[-1]), 2)
+        week_low = round(float(df_w["Low"].iloc[-1]), 2)
+        week_close = round(float(df_w["Close"].iloc[-1]), 2)
 
         # Stage 1 Base Quality: count prior weeks consolidating with close within +-12% of 30W SMA & flat slope
         sma_slope_pct = sma_30w.pct_change(4, fill_method=None) * 100.0
@@ -371,18 +477,28 @@ def compute_weinstein_enhancements(
         )
     else:
         weekly_vol_ratio_4w = 1.0
+        weekly_vol_ratio_10w = 1.0
+        week_high = round(d_high, 2)
+        week_low = round(d_low, 2)
+        week_close = round(d_close, 2)
         base_weeks = 0
         base_low = round(float(df_d["Low"].tail(20).min()), 2)
         base_quality_tag = "SHALLOW_BASE"
         higher_low_stop = base_low
         stage3_churn = False
 
-    # Money Zone Levels (Monthly, Yearly VAH, Quarterly/Yearly Virgin POCs)
+    # Money Zone Levels (Monthly, Quarterly, Yearly VAH/VAL & Virgin POCs)
     mz = _compute_money_zone_levels(df_d, curr_px)
     m_vah = mz["monthly_vah"]
     m_val = mz["monthly_val"]
     m_poc = mz["monthly_poc"]
+    q_vah = mz["quarterly_vah"]
+    q_val = mz["quarterly_val"]
     y_vah = mz["yearly_vah"]
+    long_obstacles = list(mz["virgin_pocs_above"]) + ([float(q_vah)] if (pd.notna(q_vah) and float(q_vah) > curr_px) else [])
+    short_obstacles = list(mz["virgin_pocs_below"]) + ([float(q_val)] if (pd.notna(q_val) and float(q_val) < curr_px) else [])
+    nearest_vpoc_above = round(min(long_obstacles), 2) if long_obstacles else np.nan
+    nearest_vpoc_below = round(max(short_obstacles), 2) if short_obstacles else np.nan
 
     # Rule 1: Overhead Resistance ("Clear Air") Filter
     barriers: List[float] = list(mz["virgin_pocs_above"])
@@ -477,6 +593,29 @@ def compute_weinstein_enhancements(
         in_gp_long and near_vah_support and weekly_vol_ratio_4w < 0.70 and bullish_reversal_close
     )
 
+    # Spec Sec 7 & 7.2: Stage 4 Selling Climax -> CLIMAX_VAL_TRAP (short-cover + Stage 1 seed)
+    fib_neg_1618 = round(sl - 0.618 * sw_rng, 2) if sw_rng > 0 else np.nan
+    fib_neg_2618 = round(sl - 1.618 * sw_rng, 2) if sw_rng > 0 else np.nan
+    climax_sig = detect_climax_val_trap(
+        {
+            "week_high": week_high,
+            "week_low": week_low,
+            "week_close": week_close,
+            "ext_atr": ext_atr,
+            "weekly_vol_ratio_10w": weekly_vol_ratio_10w,
+            "monthly_val": m_val,
+            "quarterly_val": q_val,
+            "yearly_virgin_poc_below": nearest_vpoc_below,
+            "fib_neg_1618": fib_neg_1618,
+            "fib_neg_2618": fib_neg_2618,
+            "fib_786_long": fib_786_long,
+        },
+        require_mz_fib_sync=True,
+    )
+    climax_val_trap = bool(climax_sig == "CLIMAX_VAL_TRAP")
+    if climax_val_trap:
+        extension_tag = "CLIMAX_VAL_TRAP"
+
     return {
         "aligned_regime": aligned_regime,
         "close": round(d_close, 2),
@@ -484,6 +623,10 @@ def compute_weinstein_enhancements(
         "clear_air": clear_air_tag == "CLEAR_AIR",
         "overhead_pct": overhead_pct,
         "weekly_vol_ratio_4w": weekly_vol_ratio_4w,
+        "weekly_vol_ratio_10w": weekly_vol_ratio_10w,
+        "week_high": week_high,
+        "week_low": week_low,
+        "week_close": week_close,
         "pullback_vol_ratio_4w": weekly_vol_ratio_4w,
         "bounce_vol_ratio_4w": weekly_vol_ratio_4w,
         "base_weeks": int(base_weeks),
@@ -492,12 +635,18 @@ def compute_weinstein_enhancements(
         "solid_base_coil": bool(mz["solid_base_coil"]),
         "sub_stage": sub_stage,
         "extension_tag": extension_tag,
+        "climax_val_trap": climax_val_trap,
+        "seed_stage1_watchlist": climax_val_trap,
         "ext_atr": round(ext_atr, 2),
         "abs_ext_atr": round(abs(ext_atr), 2),
         "monthly_vah": m_vah,
         "monthly_val": m_val,
         "monthly_poc": m_poc,
+        "quarterly_vah": q_vah,
+        "quarterly_val": q_val,
         "yearly_vah": y_vah,
+        "nearest_virgin_poc_above": nearest_vpoc_above,
+        "nearest_virgin_poc_below": nearest_vpoc_below,
         "stage3_churn": bool(stage3_churn),
         "stage3_vah_rejection": bool(stage3_vah_rejection),
         "broke_50ema_down": bool(broke_50ema_down),
@@ -573,7 +722,7 @@ def classify_swing_trigger(row: Dict[str, Any], allow_early_dist_override: bool 
                 "stop": _safe_bound([row.get("darvas_floor"), m_poc, row.get("higher_low_stop")], min, 0.995),
             }
 
-    if regime == "BEAR" and ext_tag != "CAPITULATION_OVERSOLD":
+    if regime == "BEAR" and ext_tag not in ("CAPITULATION_OVERSOLD", "CLIMAX_VAL_TRAP"):
         m_val = row.get("monthly_val", np.nan)
         m_poc = row.get("monthly_poc", np.nan)
         if (
@@ -667,7 +816,7 @@ def score_confluence_playbook(row: Dict[str, Any], playbook_res: Optional[Dict[s
         score -= 10
         penalties.append("UNCONFIRMED(-10)")
     ext_tag = str(row.get("extension_tag", "NORMAL") or "NORMAL").upper()
-    if ext_tag in ("EXTENDED", "CLIMAX_OVERBOUGHT", "CAPITULATION_OVERSOLD"):
+    if ext_tag in ("EXTENDED", "CLIMAX_OVERBOUGHT", "CAPITULATION_OVERSOLD", "CLIMAX_VAL_TRAP"):
         score -= 10
         penalties.append(f"{ext_tag}(-10)")
     if str(row.get("clear_air_tag", "")) == "OVERHEAD_SUPPLY":
@@ -681,6 +830,10 @@ def score_confluence_playbook(row: Dict[str, Any], playbook_res: Optional[Dict[s
     pilot_cap = 0.5 if w_conf.startswith("UNCONFIRMED") else 1.0
     if bool(row.get("stage3_churn", False)):
         penalties.append("STAGE3_CHURN")
+    if bool(row.get("sector_fib_wall", False)):
+        penalties.append("SECTOR_FIB_WALL")
+    if bool(row.get("climax_val_trap", False)):
+        penalties.append("Short-Cover • Stage 1 Seed")
     guardrail_summary = ", ".join(penalties) if penalties else ("50% Pilot" if pilot_cap < 1.0 else "Clean")
     return {
         "confluence_score": clamped_score,
@@ -787,7 +940,17 @@ def enrich_confluence_playbook_df(
                 df_d = None
 
         enh = compute_weinstein_enhancements(df_d, row_dict=rec)
+        sector_name = str(rec.get("Parent_Sector", rec.get("sector", "UNKNOWN")) or "UNKNOWN")
+        sec_info = s_gates.get(sector_name, {}) if isinstance(s_gates, dict) else {}
+        sec_fib_wall = bool(rec.get("Sector_Fib_Wall", sec_info.get("sector_fib_wall", False)))
+        sec_peers_vah_pct = pd.to_numeric(
+            rec.get("Peers_Above_VAH%", sec_info.get("sector_peers_above_vah_pct", np.nan)),
+            errors="coerce",
+        )
+
         pb_input = build_playbook_input_row(rec, enh)
+        pb_input["sector_fib_wall"] = sec_fib_wall
+        pb_input["sector_peers_above_vah_pct"] = float(sec_peers_vah_pct) if pd.notna(sec_peers_vah_pct) else np.nan
         pb_res = classify_swing_trigger(pb_input, allow_early_dist_override=allow_early_dist_override)
         sc_res = score_confluence_playbook(pb_input, pb_res)
 
@@ -803,11 +966,33 @@ def enrich_confluence_playbook_df(
             rec.get("Plan_SL", close_px * (1.02 if bias == "SHORT" else 0.98)),
             bias=bias,
         )
-        t1_px, rr_val = _resolve_t1_and_rr(close_px, stop_px, bias, rec)
+        t1_raw, _ = _resolve_t1_and_rr(close_px, stop_px, bias, rec)
+        vp_obst = enh.get("nearest_virgin_poc_below") if str(bias).upper() == "SHORT" else enh.get("nearest_virgin_poc_above")
+        rr_gate = evaluate_rr_gate_with_mz_fib(
+            close=close_px,
+            structural_stop=stop_px,
+            fib_1272_target=t1_raw,
+            nearest_virgin_poc=vp_obst,
+            bias=bias,
+            min_rr=2.0,
+        )
+        t1_px = rr_gate["effective_target"]
+        rr_val = rr_gate["rr_ratio"]
+        passes_rr_gate = bool(rr_gate["passes_rr_gate"])
 
         if s3_eligible and pb_s3 is not None and s3_sc_res is not None:
             s3_stop = float(pb_s3["stop"])
-            s3_t1, s3_rr = _resolve_t1_and_rr(close_px, s3_stop, "SHORT", rec)
+            s3_t1_raw, _ = _resolve_t1_and_rr(close_px, s3_stop, "SHORT", rec)
+            s3_rr_gate = evaluate_rr_gate_with_mz_fib(
+                close=close_px,
+                structural_stop=s3_stop,
+                fib_1272_target=s3_t1_raw,
+                nearest_virgin_poc=enh.get("nearest_virgin_poc_below"),
+                bias="SHORT",
+                min_rr=2.0,
+            )
+            s3_t1 = s3_rr_gate["effective_target"]
+            s3_rr = s3_rr_gate["rr_ratio"]
             s3_score = int(s3_sc_res["confluence_score"])
             s3_guard = str(s3_sc_res["guardrail_summary"])
         else:
@@ -836,8 +1021,6 @@ def enrich_confluence_playbook_df(
             or dual_30w_sma_gatekeeper_engine.format_30w_slope_badge(stk_slope_st, stk_slope_pct_f)
         )
 
-        sector_name = str(rec.get("Parent_Sector", rec.get("sector", "UNKNOWN")) or "UNKNOWN")
-        sec_info = s_gates.get(sector_name, {}) if isinstance(s_gates, dict) else {}
         sec_slope_st = str(rec.get("Sector_30W_Slope", sec_info.get("slope", "")) or "").upper()
         sec_slope_pct = pd.to_numeric(rec.get("Sector_30W_Slope%", sec_info.get("slope_pct", np.nan)), errors="coerce")
         if sec_slope_st not in ("RISING", "FLAT", "FALLING"):
@@ -857,9 +1040,15 @@ def enrich_confluence_playbook_df(
             "confluence_score": sc_res["confluence_score"],
             "sub_stage": enh["sub_stage"],
             "extension_tag": enh["extension_tag"],
+            "climax_val_trap": bool(enh.get("climax_val_trap", False)),
+            "seed_stage1_watchlist": bool(enh.get("seed_stage1_watchlist", False)),
             "clear_air_tag": enh["clear_air_tag"],
             "clear_air": enh["clear_air"],
             "overhead_pct": enh["overhead_pct"],
+            "nearest_virgin_poc": vp_obst,
+            "passes_rr_gate": passes_rr_gate,
+            "sector_fib_wall": sec_fib_wall,
+            "sector_peers_above_vah_pct": round(float(sec_peers_vah_pct), 1) if pd.notna(sec_peers_vah_pct) else np.nan,
             "base_weeks": enh["base_weeks"],
             "base_quality_tag": enh["base_quality_tag"],
             "solid_base_coil": enh["solid_base_coil"],

@@ -256,6 +256,119 @@ class TestWeinsteinADBreadthEngine(unittest.TestCase):
         self.assertEqual(at_conf.session_state["conf_min_score"], 80)
         self.assertTrue(at_conf.session_state["conf_allow_s3_override"])
 
+    def test_sec7_rr_gate_climax_val_trap_peer_check_and_woe_matrix(self):
+        import confluence_screener_engine as cse
+        import sector_rotation_engine as sre
+
+        # 1. evaluate_rr_gate_with_mz_fib (LONG capped at overhead Virgin POC, never below close!)
+        res_cap = cse.evaluate_rr_gate_with_mz_fib(
+            close=1083.0,
+            structural_stop=1050.0,  # risk = 33
+            fib_1272_target=1200.0,  # reward = 117 -> 3.55R
+            nearest_virgin_poc=1120.0,  # obstacle at +37 -> 1.12R < 2.0
+            bias="LONG",
+            min_rr=2.0,
+        )
+        self.assertEqual(res_cap["effective_target"], 1120.0)
+        self.assertGreater(res_cap["effective_target"], 1083.0)
+        self.assertAlmostEqual(res_cap["rr_ratio"], 1.12, places=2)
+        self.assertFalse(res_cap["passes_rr_gate"])
+
+        res_open = cse.evaluate_rr_gate_with_mz_fib(
+            close=1000.0,
+            structural_stop=960.0,   # risk = 40
+            fib_1272_target=1120.0,  # reward = 120 -> 3.0R
+            nearest_virgin_poc=None,
+            bias="LONG",
+            min_rr=2.0,
+        )
+        self.assertTrue(res_open["passes_rr_gate"])
+        self.assertEqual(res_open["rr_ratio"], 3.0)
+
+        res_short = cse.evaluate_rr_gate_with_mz_fib(
+            close=500.0,
+            structural_stop=520.0,  # risk = 20
+            fib_1272_target=430.0,
+            nearest_virgin_poc=470.0,  # support caps downward reward to 30 -> 1.5R < 2.0
+            bias="SHORT",
+            min_rr=2.0,
+        )
+        self.assertEqual(res_short["effective_target"], 470.0)
+        self.assertLess(res_short["effective_target"], 500.0)
+        self.assertFalse(res_short["passes_rr_gate"])
+
+        # 2. detect_climax_val_trap (Sec 7.2)
+        self.assertEqual(
+            cse.detect_climax_val_trap({
+                "week_high": 520.0,
+                "week_low": 460.0,
+                "week_close": 508.0,  # close_pos = 48/60 = 0.80 >= 0.60
+                "ext_atr": -4.3,
+                "weekly_vol_ratio_10w": 2.9,
+            }),
+            "CLIMAX_VAL_TRAP",
+        )
+        self.assertIsNone(
+            cse.detect_climax_val_trap({
+                "week_high": 520.0,
+                "week_low": 460.0,
+                "week_close": 470.0,  # close_pos = 0.167 < 0.60
+                "ext_atr": -4.3,
+                "weekly_vol_ratio_10w": 2.9,
+            })
+        )
+
+        # 3. "No Lone Wolves" Peer Check: Sector stalling at 1.618 Weekly Fib while peers above VAH < 40%
+        d_idx = pd.bdate_range("2026-01-01", periods=85)
+        # Base swing [1000..1200] over 13W -> 1.618 Fib ext = 1000 + 1.618*200 = 1323.6; rallies & stalls at 1320
+        sec_vals = np.concatenate([
+            np.linspace(1000.0, 1200.0, 65),
+            np.linspace(1205.0, 1326.0, 15),
+            np.array([1325.0, 1322.0, 1320.0, 1319.0, 1318.0]),
+        ])
+        sec_closes = pd.DataFrame({"NIFTY_IT": sec_vals}, index=d_idx)
+        breadth_df = pd.DataFrame([{"Sector_Key": "NIFTY_IT", "sector_peers_above_vah_pct": 25.0}])
+        gates = sre.evaluate_sector_peer_mz_fib_check(sec_closes, {"NIFTY_IT": {"regime": "BULL"}}, breadth_df)
+        self.assertTrue(gates["NIFTY_IT"]["sector_fib_wall"])
+        self.assertEqual(gates["NIFTY_IT"]["sector_peer_warning"], "SECTOR_FIB_WALL")
+
+        # 4. 0-4 Weight of Evidence Scorecard (Sec 7.1): BEAR_CONFIRMED raises Long Min Score to 85+
+        woe_bear = weinstein_ad_breadth_engine.compute_weight_of_evidence_scorecard(
+            breadth_pct=30.0,
+            ad_summary={"weinstein_mom_idx": -9.5, "bearish_ad_divergence": True, "nh_nl_divergence": True},
+            nifty_struct={"nifty_structure_state": "BELOW_VAL", "nifty_structure_label": "Below Monthly VAL"},
+        )
+        self.assertEqual(woe_bear["woe_score"], 0)
+        self.assertEqual(woe_bear["woe_tier"], "BEAR_CONFIRMED")
+        self.assertEqual(woe_bear["woe_long_min_score"], 85)
+        self.assertTrue(woe_bear["woe_prioritize_shorts"])
+
+        # UI AppTest with BEAR_CONFIRMED confirms conf_min_score == 85 & WoE pill renders
+        def _bear85_app():
+            import pandas as pd
+            import dual_30w_sma_gatekeeper_engine as gk
+            import tabs.confluence_screener as cs
+            import weinstein_ad_breadth_engine as wad
+
+            mb = wad.merge_ad_breadth_into_market_breadth(
+                {"fno_breadth_pct": 30.0, "above_30w_count": 67, "valid_count": 224, "breadth_regime": "DEFENSIVE"},
+                {"ad_available": True, "weinstein_mom_idx": -9.5, "bearish_ad_divergence": True, "raise_long_min_80": True, "prioritize_shorts": True},
+                nifty_struct={"nifty_structure_state": "BELOW_VAL", "nifty_structure_label": "Below Monthly VAL"},
+            )
+            gk.render_live_breadth_throttle_pill(mb, override_key="test_ov_85")
+            cs.render_confluence_screener_tab(
+                snapshot_df=pd.DataFrame([{"Symbol": "TCS", "Close / LTP": 3800.0, "playbook": "S1_STAGE4A_TRAPDOOR", "bias": "SHORT", "confluence_score": 88}]),
+                market_breadth_pct=30.0,
+                load_ohlcv_fn=lambda sym: None,
+                ad_breadth_summary=mb,
+            )
+
+        at_85 = AppTest.from_function(_bear85_app)
+        at_85.run()
+        self.assertFalse(at_85.exception)
+        self.assertEqual(at_85.session_state["conf_min_score"], 85)
+        self.assertIn("WoE: 0/4 BEAR_CONFIRMED", "\n".join(m.value for m in at_85.markdown))
+
 
 if __name__ == "__main__":
     unittest.main()

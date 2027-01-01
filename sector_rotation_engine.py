@@ -630,6 +630,45 @@ def compute_sector_rotation(
     return summary_df, {"ratio": valid_ratio, "momentum": valid_mom, "ranks": ranks}
 
 
+def _series_monthly_vah_val(s: pd.Series, bins: int = 24) -> Tuple[float, float]:
+    """Compute prior-month (or trailing 21d) Value Area High/Low on a Close series."""
+    if s is None or len(s) < 10:
+        return np.nan, np.nan
+    s_clean = pd.to_numeric(s, errors="coerce").dropna()
+    if len(s_clean) < 10:
+        return np.nan, np.nan
+    if isinstance(s_clean.index, pd.DatetimeIndex):
+        pers = s_clean.index.to_period("M")
+        prev_ms = sorted({p for p in pers if p < pers[-1]})
+        m_slice = s_clean[pers == prev_ms[-1]] if prev_ms else s_clean.tail(21)
+    else:
+        m_slice = s_clean.tail(21)
+    if len(m_slice) < 3:
+        m_slice = s_clean.tail(min(21, len(s_clean)))
+    lo_px, hi_px = float(m_slice.min()), float(m_slice.max())
+    if hi_px <= lo_px:
+        return round(hi_px, 2), round(lo_px, 2)
+    hist, edges = np.histogram(m_slice.values, bins=bins, range=(lo_px, hi_px))
+    if float(hist.sum()) <= 0:
+        return round(hi_px, 2), round(lo_px, 2)
+    poc_idx = int(np.argmax(hist))
+    target_w = 0.70 * float(hist.sum())
+    cum_w = float(hist[poc_idx])
+    l_i, r_i = poc_idx, poc_idx
+    while cum_w < target_w and (l_i > 0 or r_i < len(hist) - 1):
+        lw = float(hist[l_i - 1]) if l_i > 0 else -1.0
+        rw = float(hist[r_i + 1]) if r_i < len(hist) - 1 else -1.0
+        if rw >= lw and r_i < len(hist) - 1:
+            r_i += 1
+            cum_w += rw
+        elif l_i > 0:
+            l_i -= 1
+            cum_w += lw
+        else:
+            break
+    return round(float(edges[r_i + 1]), 2), round(float(edges[l_i]), 2)
+
+
 def compute_sector_breadth(
     stock_closes_dict: Dict[str, pd.Series],
     stock_sector_map: Dict[str, str] = STOCK_SECTOR_MAP,
@@ -638,10 +677,9 @@ def compute_sector_breadth(
     bearish_max: float = 40.0,
 ) -> pd.DataFrame:
     """
-    Section 2.2 Internal Sector Breadth (Anti-Heavyweight Filter):
+    Section 2.2 Internal Sector Breadth (Anti-Heavyweight Filter) + Sec 7 Monthly VAH Peer Check:
       Breadth_% = (Count(Close > EMA_20) / Total_Sector_Constituents) * 100
-      Bullish Confirmation: Breadth_% > 60%
-      Bearish Confirmation: Breadth_% < 40%
+      sector_peers_above_vah_pct = (Count(Close > Monthly VAH) / Total_Sector_Constituents) * 100
     """
     sector_buckets: Dict[str, List[str]] = {}
     for sym, sec in stock_sector_map.items():
@@ -650,6 +688,7 @@ def compute_sector_breadth(
     rows = []
     for sec_key, constituents in sector_buckets.items():
         above_count = 0
+        above_vah_count = 0
         valid_count = 0
         leaders: List[str] = []
         laggards: List[str] = []
@@ -667,8 +706,12 @@ def compute_sector_breadth(
                 leaders.append(sym)
             else:
                 laggards.append(sym)
+            m_vah, _ = _series_monthly_vah_val(s)
+            if pd.notna(m_vah) and last_close > float(m_vah):
+                above_vah_count += 1
 
         breadth_pct = (above_count / valid_count * 100.0) if valid_count > 0 else np.nan
+        peers_vah_pct = (above_vah_count / valid_count * 100.0) if valid_count > 0 else np.nan
         bull_conf = bool(pd.notna(breadth_pct) and breadth_pct > bullish_min)
         bear_conf = bool(pd.notna(breadth_pct) and breadth_pct < bearish_max)
 
@@ -687,6 +730,7 @@ def compute_sector_breadth(
             "Valid_Constituents": valid_count,
             "Total_Mapped": len(constituents),
             "Breadth_%": round(breadth_pct, 1) if pd.notna(breadth_pct) else np.nan,
+            "sector_peers_above_vah_pct": round(peers_vah_pct, 1) if pd.notna(peers_vah_pct) else np.nan,
             "Bullish_Breadth_Confirmed": bull_conf,
             "Bearish_Breadth_Confirmed": bear_conf,
             "Breadth_Status": breadth_tag,
@@ -695,6 +739,71 @@ def compute_sector_breadth(
         })
 
     return pd.DataFrame(rows)
+
+
+def evaluate_sector_peer_mz_fib_check(
+    sector_closes: Optional[pd.DataFrame],
+    sector_gates: Optional[Dict[str, Dict[str, Any]]],
+    breadth_df: Optional[pd.DataFrame],
+) -> Dict[str, Dict[str, Any]]:
+    """Spec Sec 7 'No Lone Wolves' Peer Check: Weekly 1.618 Fib wall + Monthly VAH/VAL + peer alignment."""
+    gates_out: Dict[str, Dict[str, Any]] = {
+        str(k): dict(v) for k, v in (sector_gates or {}).items()
+    }
+    peer_vah_map: Dict[str, float] = {}
+    if breadth_df is not None and not breadth_df.empty and "Sector_Key" in breadth_df.columns:
+        for _, br in breadth_df.iterrows():
+            sk = str(br.get("Sector_Key", ""))
+            pv = pd.to_numeric(br.get("sector_peers_above_vah_pct", np.nan), errors="coerce")
+            if sk and pd.notna(pv):
+                peer_vah_map[sk] = float(pv)
+
+    if sector_closes is None or not isinstance(sector_closes, pd.DataFrame) or sector_closes.empty:
+        for sk, g in gates_out.items():
+            pv = peer_vah_map.get(sk, np.nan)
+            g["sector_peers_above_vah_pct"] = pv
+            g.setdefault("sector_fib_wall", False)
+            g.setdefault("sector_peer_warning", "")
+        return gates_out
+
+    for sk in set(list(gates_out.keys()) + list(sector_closes.columns)):
+        if sk not in sector_closes.columns:
+            continue
+        s = pd.to_numeric(sector_closes[sk], errors="coerce").dropna()
+        if s.empty:
+            continue
+        curr_c = float(s.iloc[-1])
+        sec_vah, sec_val = _series_monthly_vah_val(s)
+        sec_above_vah = bool(pd.notna(sec_vah) and curr_c > float(sec_vah))
+        sec_below_val = bool(pd.notna(sec_val) and curr_c < float(sec_val))
+
+        # 1.618 Weekly Fib Extension stalling check over trailing base swing
+        at_fib_1618 = False
+        if isinstance(s.index, pd.DatetimeIndex) and len(s) >= 25:
+            w_s = s.resample("W-FRI").agg(["max", "min", "last"]).dropna()
+            if len(w_s) >= 6:
+                base_w = w_s.iloc[-min(16, len(w_s)):-4] if len(w_s) >= 10 else w_s.iloc[:-2]
+                if not base_w.empty:
+                    w_hi = float(base_w["max"].max())
+                    w_lo = float(base_w["min"].min())
+                    w_rng = w_hi - w_lo
+                    if w_rng > 0:
+                        fib_1618_w = w_lo + 1.618 * w_rng
+                        peak_recent = float(w_s["max"].iloc[-2:].max())
+                        stalling = curr_c <= peak_recent * 0.998 or curr_c <= float(w_s["last"].iloc[-2])
+                        at_fib_1618 = bool((curr_c >= fib_1618_w * 0.985) and stalling)
+
+        peers_vah_pct = peer_vah_map.get(sk, np.nan)
+        fib_wall = bool(at_fib_1618 and pd.notna(peers_vah_pct) and float(peers_vah_pct) < 40.0)
+        g_entry = gates_out.setdefault(sk, {})
+        g_entry["sector_peers_above_vah_pct"] = round(float(peers_vah_pct), 1) if pd.notna(peers_vah_pct) else np.nan
+        g_entry["sec_above_monthly_vah"] = sec_above_vah
+        g_entry["sec_below_monthly_val"] = sec_below_val
+        g_entry["sec_at_weekly_fib_1618"] = at_fib_1618
+        g_entry["sector_fib_wall"] = fib_wall
+        g_entry["sector_peer_warning"] = "SECTOR_FIB_WALL" if fib_wall else ""
+
+    return gates_out
 
 
 def merge_rotation_and_breadth(
@@ -872,6 +981,18 @@ def run_sector_rotation_pipeline(
         slope_threshold_pct=slope_threshold_pct,
         is_backtest=False,
     )
+    breadth_df = compute_sector_breadth(
+        stock_closes_dict=stock_closes_dict,
+        stock_sector_map=STOCK_SECTOR_MAP,
+        ema_period=cfg.breadth_ema_period,
+        bullish_min=cfg.bullish_breadth_min,
+        bearish_max=cfg.bearish_breadth_max,
+    )
+    sector_gates = evaluate_sector_peer_mz_fib_check(
+        sector_closes=sector_closes,
+        sector_gates=sector_gates,
+        breadth_df=breadth_df,
+    )
     if use_parquet_cache and sector_gates:
         try:
             d30w.save_sector_gates_parquet(
@@ -890,13 +1011,6 @@ def run_sector_rotation_pipeline(
     if cached_df is not None and len(cached_df) == len(rot_df):
         merged_df = cached_df
     else:
-        breadth_df = compute_sector_breadth(
-            stock_closes_dict=stock_closes_dict,
-            stock_sector_map=STOCK_SECTOR_MAP,
-            ema_period=cfg.breadth_ema_period,
-            bullish_min=cfg.bullish_breadth_min,
-            bearish_max=cfg.bearish_breadth_max,
-        )
         merged_df = merge_rotation_and_breadth(
             rot_df,
             breadth_df,
@@ -931,6 +1045,16 @@ def run_sector_rotation_pipeline(
                 save_rotation_parquet(merged_df, cfg.benchmark_ticker, cfg, cache_path=parquet_path)
             except Exception:
                 pass
+
+    if not merged_df.empty:
+        merged_df["Peers_Above_VAH%"] = [
+            sector_gates.get(str(sk), {}).get("sector_peers_above_vah_pct", np.nan)
+            for sk in merged_df["Sector_Key"]
+        ]
+        merged_df["Sector_Fib_Wall"] = [
+            bool(sector_gates.get(str(sk), {}).get("sector_fib_wall", False))
+            for sk in merged_df["Sector_Key"]
+        ]
 
     return {
         "summary_df": merged_df,

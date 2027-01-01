@@ -1497,11 +1497,17 @@ if (_ad_df_v2 is None or _ad_df_v2.empty) and isinstance(base_meta.get("daily_ca
     _ad_df_v2, _ad_sum_v2 = weinstein_ad_breadth_engine.load_or_compute_market_breadth_ad(
         daily_cache=base_meta.get("daily_cache"),
     )
+_nifty_struct_v2 = None
+if _ad_sum_v2.get("ad_available") and (not _ad_sum_v2.get("nifty_structure_state") or _ad_sum_v2.get("nifty_structure_state") == "NEUTRAL"):
+    _n_ohlc_st = get_nifty50_pulse_ohlc_cached()
+    if _n_ohlc_st is not None and not _n_ohlc_st.empty:
+        _nifty_struct_v2 = weinstein_ad_breadth_engine.compute_nifty_structure_matrix(_n_ohlc_st)
 base_meta = {
     **base_meta,
     "market_breadth": weinstein_ad_breadth_engine.merge_ad_breadth_into_market_breadth(
         base_meta.get("market_breadth"),
         _ad_sum_v2,
+        nifty_struct=_nifty_struct_v2,
     ),
 }
 all_df = fno_derivatives_risk_layer.enrich_screener_v2_with_risk_layer(
@@ -2312,13 +2318,14 @@ with tab_playbooks:
         max_risk_inr=float(risk_max_inr),
         allow_early_dist_override=bool(stage0_cfg["bypass_early_dist"]),
     )
-    _mkt_breadth_pct = float((base_meta.get("market_breadth") or {}).get("fno_breadth_pct", 50.0) or 50.0)
+    _mkt_b_dict = base_meta.get("market_breadth") or {}
+    _mkt_breadth_pct = float(_mkt_b_dict.get("fno_breadth_pct", 50.0) or 50.0)
     tabs.confluence_screener.render_confluence_screener_tab(
         snapshot_df=_pb_tab_df,
         market_breadth_pct=_mkt_breadth_pct,
         load_ohlcv_fn=_load_lazy_200,
         render_deep_dive_fn=_render_pb_drawer_with_sizer,
-        ad_breadth_summary=_ad_sum_v2,
+        ad_breadth_summary=_mkt_b_dict,
     )
 
 # =====================================================================
@@ -4842,7 +4849,8 @@ with tab_swing:
                     c for c in [
                         "Momentum_Rank", "Sector_Name", "Sector_30W_Regime", "Sector_30W_SMA", "30W_SMA_Status",
                         "Quadrant", "Stage0_Matrix_Verdict", "RS_Ratio", "RS_Momentum",
-                        "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Gatekeeper_Status", "Swing_Action"
+                        "Rank_Delta", "Velocity_Trigger", "Breadth_%", "Peers_Above_VAH%", "Sector_Fib_Wall",
+                        "Gatekeeper_Status", "Swing_Action"
                     ] if c in rot_summary_df.columns
                 ]].copy()
                 st.dataframe(
@@ -4850,7 +4858,8 @@ with tab_swing:
                         "RS_Ratio": "{:.2f}",
                         "RS_Momentum": "{:.2f}",
                         "Rank_Delta": "{:+d}",
-                        "Breadth_%": "{:.1f}%"
+                        "Breadth_%": "{:.1f}%",
+                        "Peers_Above_VAH%": "{:.1f}%",
                     }, na_rep="N/A"),
                     key="sector_rotation_summary_grid",
                     width="stretch",
@@ -4909,20 +4918,23 @@ with tab_swing:
             if _ad_df_v2 is None or _ad_df_v2.empty:
                 st.info("ℹ️ F&O A/D Breadth parquet is building or awaiting local F&O daily history.")
                 return
+            _mb_v2 = base_meta.get("market_breadth") or _ad_sum_v2
             _m1, _m2, _m3, _m4 = st.columns(4)
             _m1.metric(
                 "Weinstein 200D Mom Index",
                 f"{float(_ad_sum_v2.get('weinstein_mom_idx', 0.0)):+.1f}",
                 _ad_sum_v2.get("mom_zero_cross", "NONE"),
             )
-            _m2.metric("A/D Regime", _ad_sum_v2.get("ad_regime", "Healthy Bull"))
+            _m2.metric("Weight of Evidence", _mb_v2.get("woe_label", _ad_sum_v2.get("ad_regime", "Healthy Bull")))
             _m3.metric(
-                "Short-Term 10/30 Thrust",
-                f"{float(_ad_sum_v2.get('ad_osc_10_30', 0.0)):+.1f}",
+                "F&O Net NH-NL",
+                f"{int(_ad_sum_v2.get('net_nh_nl', 0)):+d}",
+                f"{int(_ad_sum_v2.get('new_highs', 0))} NH / {int(_ad_sum_v2.get('new_lows', 0))} NL",
             )
             _m4.metric(
-                "Bearish Divergence",
-                "ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "None",
+                "Nifty Structure",
+                _mb_v2.get("nifty_structure_label", "Neutral"),
+                "A/D Div ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "No Divergence",
             )
             _nifty_pulse_ohlc = get_nifty50_pulse_ohlc_cached()
             fig_pulse = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(
@@ -5081,20 +5093,23 @@ with tab_market_pulse:
     if _ad_df_v2 is None or _ad_df_v2.empty:
         st.info("ℹ️ F&O A/D Breadth parquet is building or awaiting local F&O daily history.")
     else:
+        _mb_tab = base_meta.get("market_breadth") or _ad_sum_v2
         _mp1, _mp2, _mp3, _mp4 = st.columns(4)
         _mp1.metric(
             "Weinstein 200D Mom Index",
             f"{float(_ad_sum_v2.get('weinstein_mom_idx', 0.0)):+.1f}",
             _ad_sum_v2.get("mom_zero_cross", "NONE"),
         )
-        _mp2.metric("A/D Regime", _ad_sum_v2.get("ad_regime", "Healthy Bull"))
+        _mp2.metric("Weight of Evidence", _mb_tab.get("woe_label", _ad_sum_v2.get("ad_regime", "Healthy Bull")))
         _mp3.metric(
-            "Short-Term 10/30 Thrust",
-            f"{float(_ad_sum_v2.get('ad_osc_10_30', 0.0)):+.1f}",
+            "F&O Net NH-NL",
+            f"{int(_ad_sum_v2.get('net_nh_nl', 0)):+d}",
+            f"{int(_ad_sum_v2.get('new_highs', 0))} NH / {int(_ad_sum_v2.get('new_lows', 0))} NL",
         )
         _mp4.metric(
-            "Bearish Divergence",
-            "ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "None",
+            "Nifty Structure",
+            _mb_tab.get("nifty_structure_label", "Neutral"),
+            "A/D Div ACTIVE ⚠️" if _ad_sum_v2.get("bearish_ad_divergence") else "No Divergence",
         )
         _nifty_pulse_tab_ohlc = get_nifty50_pulse_ohlc_cached()
         _fig_pulse_tab = weinstein_ad_breadth_engine.build_market_pulse_3row_figure(

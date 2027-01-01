@@ -249,21 +249,53 @@ def render_confluence_screener_tab(
     ad_mom_val = pd.to_numeric(ad_sum.get("weinstein_mom_idx", np.nan), errors="coerce")
     is_ad_bear = bool(pd.notna(ad_mom_val) and float(ad_mom_val) < 0.0)
     is_ad_div = bool(ad_sum.get("bearish_ad_divergence", False))
-    default_min = 80 if (breadth_val < 35.0 or is_ad_bear) else 70
+    woe_score = ad_sum.get("woe_score")
+    woe_tier = str(ad_sum.get("woe_tier", "") or "").upper()
+    woe_action = str(ad_sum.get("woe_action", "") or "")
+    woe_pref = str(ad_sum.get("woe_preferred_playbook", "") or "")
+    n_struct_lbl = str(ad_sum.get("nifty_structure_label", "") or "")
+    auto_s3_on = bool(is_ad_div or ad_sum.get("auto_enable_s3_override", False))
 
-    if is_ad_bear:
+    if woe_tier == "BEAR_CONFIRMED":
+        default_min = 85
+    elif breadth_val < 35.0 or is_ad_bear:
+        default_min = 80
+    elif woe_tier == "NEUTRAL_MIXED":
+        default_min = 75
+    else:
+        default_min = 70
+
+    if woe_tier == "BEAR_CONFIRMED":
+        st.warning(
+            f"📉 **0–1 (`BEAR_CONFIRMED`) • {n_struct_lbl}:** "
+            f"{woe_action or 'Long Min Score auto-raised to 85+ and Falling / Short Setups prioritized.'}"
+        )
+    elif is_ad_bear:
         st.warning(
             f"📉 **Bearish A/D Momentum Regime (`A/D Mom 200D: {float(ad_mom_val):+.1f}`):** "
-            f"Long Min Score auto-raised to **80+** and **Falling / Short Setups** prioritized as primary."
+            f"Long Min Score auto-raised to **{default_min}+** and **Falling / Short Setups** prioritized as primary."
         )
-    elif is_ad_div:
+    elif woe_tier == "NEUTRAL_MIXED" or is_ad_div:
         st.info(
-            "⚠️ **Narrowing Market / Bearish A/D Divergence Active:** Nifty near 20D high while F&O A/D Line is lagging — "
-            "`S3_CLIMAX_50EMA_BREAK` short override auto-enabled."
+            f"⚠️ **Weight of Evidence {woe_score if woe_score is not None else 2}/4 (`{woe_tier or 'Narrowing'}`) • {n_struct_lbl or 'Nifty'}:** "
+            f"{woe_action or 'Cap at 50% pilot size; S3_CLIMAX_50EMA_BREAK short override auto-enabled.'}"
+        )
+    elif woe_pref == "L2_GOLDEN_VAH_RETEST":
+        st.success(
+            f"🎯 **{woe_score}/4 (`BULL_CONFIRMED`) • {n_struct_lbl}:** {woe_action}"
         )
 
-    # 1. Global Control Bar & 3-State Slope Pills (Spec Sec 5.1 & 5.2)
-    g0, g1, g2, g3 = st.columns([1.4, 1.8, 1.1, 1.1])
+    # Surface any Stage 4 Climax VAL Trap short-cover & Stage 1 watchlist seeds cleanly
+    if "climax_val_trap" in df_base.columns and df_base["climax_val_trap"].any():
+        trap_syms = df_base.loc[df_base["climax_val_trap"] == True, "ticker"].astype(str).tolist()
+        if trap_syms:
+            st.info(
+                f"🔔 **`CLIMAX_VAL_TRAP` Short-Cover & Stage 1 Watchlist Seed ({len(trap_syms)}):** "
+                + ", ".join(f"`{s}`" for s in trap_syms[:12])
+            )
+
+    # 1. Global Control Bar & 3-State Slope Pills (Spec Sec 5.1, 5.2 & 7.2)
+    g0, g1, g2, g3, g4 = st.columns([1.25, 1.65, 1.05, 1.05, 1.15])
     with g0:
         only_triggered = st.toggle(
             "Only Triggered Playbooks",
@@ -277,6 +309,13 @@ def render_confluence_screener_tab(
         fri_only = st.toggle("Friday Confirmed Only", value=False, key="conf_fri_only")
     with g3:
         hide_snz = st.toggle("Hide Snoozed Today", value=True, key="conf_hide_snz")
+    with g4:
+        enforce_rr_2 = st.toggle(
+            "1:2 Min R:R Gate (≥ 2.0×)",
+            value=False,
+            key="conf_enforce_rr_2",
+            help="Require R:R ≥ 2.0× after capping targets at overhead Quarterly/Yearly Virgin POCs & VAH/VAL.",
+        )
 
     sel_slopes = st.pills(
         "30W SMA Slope Filter",
@@ -291,6 +330,11 @@ def render_confluence_screener_tab(
         df_base = df_base[df_base["weekly_confirm_status"].isin(["CONFIRMED_BULL", "CONFIRMED_BEAR"])]
     if hide_snz and "ticker" in df_base.columns:
         df_base = df_base[~df_base["ticker"].isin(st.session_state.get("snoozed_today", set()))]
+    if enforce_rr_2:
+        if "passes_rr_gate" in df_base.columns:
+            df_base = df_base[df_base["passes_rr_gate"] == True]
+        elif "rr_ratio" in df_base.columns:
+            df_base = df_base[pd.to_numeric(df_base["rr_ratio"], errors="coerce").fillna(0.0) >= 2.0]
 
     # 2. Dual Visible Filter Deck: Rising / Long Left | Falling / Short Right
     deck_l, deck_r = st.columns(2, gap="medium")
@@ -324,9 +368,9 @@ def render_confluence_screener_tab(
             with r_c1:
                 allow_s3_override = st.toggle(
                     "Allow S3 Override (> 30W SMA)",
-                    value=bool(is_ad_div),
+                    value=bool(auto_s3_on),
                     key="conf_allow_s3_override",
-                    help="Surface 52W High -> 50 EMA climax breakdowns (Stage 2C->3) even above the 30W SMA (auto-enabled on Bearish A/D Divergence).",
+                    help="Surface 52W High -> 50 EMA climax breakdowns (Stage 2C->3) even above the 30W SMA (auto-enabled on Bearish A/D Divergence or Neutral/Rejected Nifty VAH).",
                 )
             with r_c2:
                 block_capitulation = st.toggle(
@@ -374,7 +418,7 @@ def render_confluence_screener_tab(
             if is_long and block_climax:
                 sub = sub[(ext_v < 4.5) & (ext_t != "CLIMAX_OVERBOUGHT")]
             elif (not is_long) and block_capitulation:
-                sub = sub[(ext_v > -4.0) & (ext_t != "CAPITULATION_OVERSOLD")]
+                sub = sub[(ext_v > -4.0) & (~ext_t.isin(["CAPITULATION_OVERSOLD", "CLIMAX_VAL_TRAP"]))]
         if not sub.empty and "stock_dist_30w_pct" in sub.columns:
             dist_v = pd.to_numeric(sub["stock_dist_30w_pct"], errors="coerce")
             if is_long:

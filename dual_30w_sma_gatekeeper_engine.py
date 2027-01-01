@@ -1432,8 +1432,39 @@ def render_live_breadth_throttle_pill(
         )
     div_badge_html = (
         " &nbsp;<span style='background:rgba(245,158,11,0.20); color:#FCD34D; border:1px solid rgba(245,158,11,0.55); "
-        "border-radius:999px; padding:1px 8px; font-size:0.74rem; font-weight:700;'>⚠️ A/D Divergence</span>"
+        "border-radius:999px; padding:1px 8px; font-size:0.74rem; font-weight:700; white-space:nowrap;'>⚠️ A/D Divergence</span>"
         if ad_div else ""
+    )
+
+    woe_score = breadth_info.get("woe_score")
+    woe_tier = str(breadth_info.get("woe_tier", "") or "").upper()
+    woe_action = str(breadth_info.get("woe_action", "") or "")
+    n_struct_lbl = str(breadth_info.get("nifty_structure_label", "") or "")
+    nh_cnt = int(breadth_info.get("new_highs", 0) or 0)
+    nl_cnt = int(breadth_info.get("new_lows", 0) or 0)
+    net_nhnl = int(breadth_info.get("net_nh_nl", 0) or 0)
+    nhnl_div = bool(breadth_info.get("nh_nl_divergence", False))
+    n_mvah = pd.to_numeric(breadth_info.get("nifty_monthly_vah", np.nan), errors="coerce")
+    n_mval = pd.to_numeric(breadth_info.get("nifty_monthly_val", np.nan), errors="coerce")
+    n_mpoc = pd.to_numeric(breadth_info.get("nifty_monthly_poc", np.nan), errors="coerce")
+
+    woe_badge_html = ""
+    if woe_score is not None and woe_tier:
+        w_col, w_bg = (
+            ("#10B981", "rgba(16,185,129,0.16)")
+            if woe_tier == "BULL_CONFIRMED"
+            else (("#FBBF24", "rgba(245,158,11,0.16)") if woe_tier == "NEUTRAL_MIXED" else ("#FB7185", "rgba(239,68,68,0.18)"))
+        )
+        woe_badge_html = (
+            f" &nbsp;<span style='background:{w_bg}; color:{w_col}; border:1px solid {w_col}; "
+            f"border-radius:999px; padding:1px 8px; font-size:0.74rem; font-weight:700; white-space:nowrap;'>"
+            f"WoE: {int(woe_score)}/4 {html.escape(woe_tier)}</span>"
+        )
+    nifty_badge_html = (
+        f" &nbsp;<span style='background:rgba(56,189,248,0.12); color:#7DD3FC; border:1px solid rgba(56,189,248,0.38); "
+        f"border-radius:999px; padding:1px 8px; font-size:0.72rem; font-weight:600; white-space:nowrap;'>"
+        f"Nifty: {html.escape(n_struct_lbl)}</span>"
+        if n_struct_lbl else ""
     )
 
     c_pulse, c_pop = st.columns([4.2, 1.3], gap="small")
@@ -1442,12 +1473,12 @@ def render_live_breadth_throttle_pill(
         pulse_html = (
             f'<div style="background:{bg}; border:1px solid {border}; border-radius:10px; padding:10px 14px; margin-bottom:6px; '
             f'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 12px;">'
-            f'<div style="font-size:0.92rem; font-weight:700; color:#EAECEF; line-height:1.35;">'
-            f'📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span> '
-            f'<span style="font-size:0.80rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span>'
-            f'{ad_mom_html}{div_badge_html}'
+            f'<div style="font-size:0.90rem; font-weight:700; color:#EAECEF; line-height:1.45; display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px;">'
+            f'<span>📡 Breadth: <span style="color:{color}; font-variant-numeric:tabular-nums;">{b_pct:.1f}% ({tier_label})</span> '
+            f'<span style="font-size:0.78rem; color:#94A3B8; font-weight:500;">({above_cnt}/{total_cnt} &gt; 30W SMA &bull; {html.escape(b_reg)}){ov_tag}</span></span>'
+            f'{ad_mom_html}{div_badge_html}{woe_badge_html}{nifty_badge_html}'
             f'</div>'
-            f'<div style="font-size:0.80rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(rule_txt)}</div>'
+            f'<div style="font-size:0.79rem; color:#CBD5E1; font-weight:600; line-height:1.3;">{html.escape(woe_action or rule_txt)}</div>'
             f'</div>'
         )
         st.markdown(pulse_html, unsafe_allow_html=True)
@@ -1460,11 +1491,17 @@ def render_live_breadth_throttle_pill(
                 mom_s = f"{float(ad_mom):+.2f}" if pd.notna(ad_mom) else "N/A"
                 osc_s = f"{float(ad_osc):+.2f}" if pd.notna(ad_osc) else "N/A"
                 st.markdown(f"**Weinstein A/D Regime:** `{ad_reg_lbl}`")
-                st.markdown(f"**A/D Mom (200D):** `{mom_s}` &bull; **10/30 Thrust:** `{osc_s}` &bull; **Divergence:** `{'ACTIVE ⚠️' if ad_div else 'Clear'}`")
+                st.markdown(f"**A/D Mom (200D):** `{mom_s}` &bull; **10/30 Thrust:** `{osc_s}` &bull; **A/D Div:** `{'ACTIVE ⚠️' if ad_div else 'Clear'}`")
+                st.markdown(f"**F&O NH–NL:** `{nh_cnt} NH / {nl_cnt} NL` (`Net {net_nhnl:+d}` &bull; `Div: {'ACTIVE ⚠️' if nhnl_div else 'Clear'}`)")
+            if woe_score is not None and woe_tier:
+                st.markdown(f"**Weight of Evidence:** `{int(woe_score)}/4 ({woe_tier})` &bull; **Playbook Rule:** `{woe_action}`")
+            if pd.notna(n_mvah) and pd.notna(n_mval):
+                poc_s = f"{float(n_mpoc):,.0f}" if pd.notna(n_mpoc) else "N/A"
+                st.markdown(f"**Nifty Monthly MZ:** `VAH {float(n_mvah):,.0f} | POC {poc_s} | VAL {float(n_mval):,.0f}` ({n_struct_lbl})")
             st.markdown(
-                "- **Healthy Bull (`Mom > 0` & no div):** Standard Long Score ≥ `70`\n"
-                "- **Narrowing (`Bearish Divergence`):** Auto-enables `S3` Short Override\n"
-                "- **Bearish (`Breadth < 35%` or `Mom < 0`):** Longs require **Score ≥ 80** & Shorts primary"
+                "- **3–4 (`BULL_CONFIRMED`):** Standard `70+` (prioritize `L2` on GP + Monthly VAL dip)\n"
+                "- **2 (`NEUTRAL_MIXED`):** Cap **50% pilot size** + auto-enable `S3` Override on div/reject\n"
+                "- **0–1 (`BEAR_CONFIRMED`):** Prioritize `S1`/`S2` shorts + raise Long Min Score to **`85+`**"
             )
             st.toggle(
                 "Override Throttle",
