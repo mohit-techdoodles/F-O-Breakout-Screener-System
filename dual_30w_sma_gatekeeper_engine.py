@@ -1920,7 +1920,7 @@ _OPPOSITE_SUPPRESS_SPEC: Dict[str, Dict[str, Any]] = {
         "bool_cols": (
             "Bearish_Breakdown", "MTF_Bearish", "Opt_A_Bear", "Opt_B_Bear", "Opt_C_Bear",
             "Is_Golden_Pivot_Bearish", "Is_Camarilla_Trap_Bear", "Is_Prem_Disc_Overbought",
-            "Is_Macro_Anchor_Bear", "Is_Inside_Week_GP_Bear",
+            "Is_Macro_Anchor_Bear", "Is_Inside_Week_GP_Bear", "Weekly_Fib_Exp_Bear",
             "Is_Bearish_High_Conviction", "Is_Short_Buildup_2D",
             "Sector_Bear_Pass", "Darvas_Any_Breakdown",
         ),
@@ -1941,7 +1941,7 @@ _OPPOSITE_SUPPRESS_SPEC: Dict[str, Dict[str, Any]] = {
         "bool_cols": (
             "Bullish_Breakout", "MTF_Bullish", "Opt_A_Bull", "Opt_B_Bull", "Opt_C_Bull",
             "Is_Golden_Pivot_Bullish", "Is_Camarilla_Trap_Bull", "Is_Prem_Disc_Oversold",
-            "Is_Macro_Anchor_Bull", "Is_Inside_Week_GP_Bull",
+            "Is_Macro_Anchor_Bull", "Is_Inside_Week_GP_Bull", "Weekly_Fib_Exp_Bull",
             "Is_Bullish_High_Conviction", "Is_Long_Buildup_2D",
             "Sector_Bull_Pass", "Darvas_Any_Breakout",
         ),

@@ -746,6 +746,7 @@ def calculate_weekly_cpr_fib_expansion(
     df_daily: pd.DataFrame,
     ltp: float,
     df_w: Optional[pd.DataFrame] = None,
+    chg_pct: float = 0.0,
     **kwargs
 ) -> Tuple[bool, bool, bool, float, float]:
     """
@@ -803,7 +804,7 @@ def calculate_weekly_cpr_fib_expansion(
     elif is_exp_bear:
         return True, False, True, t1_bear, t2_bear
     else:
-        if ltp < w_pivot:
+        if ltp < w_pivot and float(chg_pct or 0.0) <= 0.0:
             return is_squeeze, False, False, t1_bear, t2_bear
         else:
             return is_squeeze, False, False, t1_bull, t2_bull
@@ -1173,7 +1174,9 @@ def calculate_fibonacci_v2_enhancements(
     default_res["macro_anchor_tag"] = ma_tag
 
     # Point 9: Weekly CPR Squeeze & Fib Expansion
-    is_w_cpr, is_w_bull, is_w_bear, wt1, wt2 = calculate_weekly_cpr_fib_expansion(df_d, ltp, df_w=df_w)
+    is_w_cpr, is_w_bull, is_w_bear, wt1, wt2 = calculate_weekly_cpr_fib_expansion(
+        df_d, ltp, df_w=df_w, chg_pct=chg_pct
+    )
     default_res["weekly_cpr_squeeze_active"] = is_w_cpr
     default_res["weekly_fib_exp_bull"] = is_w_bull
     default_res["weekly_fib_exp_bear"] = is_w_bear

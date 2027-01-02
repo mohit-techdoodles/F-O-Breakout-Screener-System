@@ -244,6 +244,61 @@ class TestFibConfluenceWinrate(unittest.TestCase):
         self.assertGreater(fib_res["target_1"], 1150.0)
         self.assertGreater(fib_res["target_2"], fib_res["target_1"])
 
+        # 5. Cat 12 (14-Day RS Leaders) & Cat 13 (Coiled Spring): Stage 2 Bullish BAJFINANCE with Chg%=-0.19%
+        #    must still project upside Target 1 & Target 2 above LTP (never downside 1024/999)
+        dates_d = pd.bdate_range("2026-11-01", periods=30)
+        df_b = pd.DataFrame({
+            "Open": np.linspace(1040.0, 1104.0, 30),
+            "High": np.linspace(1050.0, 1112.0, 30),
+            "Low": np.linspace(1030.0, 1095.0, 30),
+            "Close": np.linspace(1042.0, 1102.0, 30),
+            "Volume": np.full(30, 1000000),
+        }, index=dates_d)
+        baj_row_12 = pd.Series({
+            "LTP": 1102.0,
+            "Chg%": -0.19,
+            "Aligned_Regime": "Stage 2",
+            "RS_Alpha%": 4.2,
+            "Swing_High_1H": 1112.0,
+            "Swing_Low_1H": 1070.0,
+            "Swing_Type_1H": "Bearish",
+        })
+        b12_t1, b12_t2 = compute_live_targets_option1(baj_row_12, category_num=12, df_d=df_b)
+        self.assertGreater(b12_t1, 1102.0)
+        self.assertGreater(b12_t2, b12_t1)
+
+        b13_t1, b13_t2 = compute_live_targets_option1(baj_row_12, category_num=13, df_d=df_b)
+        self.assertGreater(b13_t1, 1102.0)
+        self.assertGreater(b13_t2, b13_t1)
+
+        # 6. Cat 9 (Weekly CPR Squeeze): Stage 2 stock with compressed 0.2% Weekly_Fib_Target_1 or below-LTP T1
+        #    upgrades to meaningful upside Target 1 >= 1.5% above LTP
+        baj_row_9 = pd.Series({
+            "LTP": 1102.0,
+            "Chg%": -0.19,
+            "Aligned_Regime": "Stage 2",
+            "Weekly_Fib_Exp_Bull": True,
+            "Weekly_Fib_Exp_Bear": False,
+            "Weekly_Fib_Target_1": 1104.28,  # compressed +0.21% CPR squeeze
+            "Weekly_Fib_Target_2": 1119.26,
+        })
+        b9_t1, b9_t2 = compute_live_targets_option1(baj_row_9, category_num=9, df_d=df_b)
+        self.assertGreaterEqual(b9_t1, 1102.0 * 1.015 - 0.02)
+        self.assertGreater(b9_t2, b9_t1)
+
+        icici_row_9 = pd.Series({
+            "LTP": 1627.40,
+            "Chg%": 0.22,
+            "Aligned_Regime": "Stage 2",
+            "Weekly_Fib_Exp_Bull": False,
+            "Weekly_Fib_Exp_Bear": False,
+            "Weekly_Fib_Target_1": 1598.70,  # inverted below LTP on Stage 2 positive day
+            "Weekly_Fib_Target_2": 1586.10,
+        })
+        i9_t1, i9_t2 = compute_live_targets_option1(icici_row_9, category_num=9, df_d=None)
+        self.assertGreater(i9_t1, 1627.40)
+        self.assertGreater(i9_t2, i9_t1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1337,24 +1337,83 @@ def compute_live_targets_option1(
     Computes live actionable Option 1 Fibonacci Extension prices (1.272 and 1.618)
     tailored to each category (1–13).
     """
+    sh = row.get("Swing_High_1H", np.nan)
+    sl = row.get("Swing_Low_1H", np.nan)
+    st_type = str(row.get("Swing_Type_1H", "Neutral"))
+    ltp_raw = pd.to_numeric(row.get("LTP", np.nan), errors="coerce")
+    ltp = float(ltp_raw) if pd.notna(ltp_raw) and float(ltp_raw) > 0 else np.nan
+    chg = float(row.get("Chg%", 0.0)) if pd.notna(row.get("Chg%", 0.0)) else 0.0
+    reg_u = str(row.get("Aligned_Regime", row.get("Stock_30W_Regime", "")) or "").upper()
+    reg_is_bull = ("STAGE 2" in reg_u) or ("BULL" in reg_u)
+    reg_is_bear = ("STAGE 4" in reg_u) or ("BEAR" in reg_u)
+
+    def _apply_daily_swing_floor(t1_cur: float, t2_cur: float, is_bull: bool) -> Tuple[float, float]:
+        """Ensure compressed weekly/intraday targets reflect meaningful Option 1 directional swing distance."""
+        t1_out, t2_out = t1_cur, t2_cur
+        min_step = 0.015 * ltp if pd.notna(ltp) else 0.0
+        if df_d is not None and len(df_d) >= 15:
+            d_clean = _clean_daily_frame(df_d)
+            if len(d_clean) >= 14:
+                d_sh = float(d_clean["High"].iloc[-14:].max())
+                d_sl = float(d_clean["Low"].iloc[-14:].min())
+                d_rng = d_sh - d_sl
+                if d_rng > 0:
+                    if is_bull:
+                        d_t1 = max(d_sl + 1.272 * d_rng, (ltp + min_step) if pd.notna(ltp) else 0.0)
+                        d_t2 = max(d_sl + 1.618 * d_rng, d_t1 * 1.01)
+                        if pd.isna(t1_out) or (pd.notna(ltp) and (t1_out <= ltp or (t1_out - ltp) < min_step)):
+                            t1_out, t2_out = d_t1, d_t2
+                    else:
+                        d_t1 = min(d_sh - 1.272 * d_rng, (ltp - min_step) if pd.notna(ltp) else 1e12)
+                        d_t2 = min(d_sh - 1.618 * d_rng, d_t1 * 0.99)
+                        if pd.isna(t1_out) or (pd.notna(ltp) and (t1_out >= ltp or (ltp - t1_out) < min_step)):
+                            t1_out, t2_out = d_t1, d_t2
+        if pd.notna(ltp) and pd.notna(t1_out):
+            if is_bull and (t1_out <= ltp or (t1_out - ltp) < min_step):
+                t1_out = ltp + min_step
+                t2_out = max(t2_out if pd.notna(t2_out) else 0.0, t1_out * 1.015)
+            elif (not is_bull) and (t1_out >= ltp or (ltp - t1_out) < min_step):
+                t1_out = ltp - min_step
+                t2_out = min(t2_out if pd.notna(t2_out) else 1e12, t1_out * 0.985)
+        return round(float(t1_out), 2), round(float(t2_out), 2)
+
     # Category 2 & Category 9 already compute exact 1.272 / 1.618 extension columns
     if category_num == 2:
         t1 = row.get("Ext_Target_1", np.nan)
         t2 = row.get("Ext_Target_2", np.nan)
         if pd.notna(t1) and pd.notna(t2):
-            return round(float(t1), 2), round(float(t2), 2)
+            t1_f, t2_f = float(t1), float(t2)
+            if pd.notna(ltp):
+                if reg_is_bull and t1_f <= ltp:
+                    if pd.notna(sh) and pd.notna(sl) and float(sh) > float(sl):
+                        return project_option1_extension_targets(float(sh), float(sl), ltp, True)
+                    return _apply_daily_swing_floor(np.nan, np.nan, True)
+                if reg_is_bear and t1_f >= ltp:
+                    if pd.notna(sh) and pd.notna(sl) and float(sh) > float(sl):
+                        return project_option1_extension_targets(float(sh), float(sl), ltp, False)
+                    return _apply_daily_swing_floor(np.nan, np.nan, False)
+            return round(t1_f, 2), round(t2_f, 2)
 
     if category_num == 9:
         t1 = row.get("Weekly_Fib_Target_1", np.nan)
         t2 = row.get("Weekly_Fib_Target_2", np.nan)
         if pd.notna(t1) and pd.notna(t2):
-            return round(float(t1), 2), round(float(t2), 2)
-
-    sh = row.get("Swing_High_1H", np.nan)
-    sl = row.get("Swing_Low_1H", np.nan)
-    st_type = str(row.get("Swing_Type_1H", "Neutral"))
-    ltp = float(row.get("LTP", np.nan))
-    chg = float(row.get("Chg%", 0.0)) if pd.notna(row.get("Chg%", 0.0)) else 0.0
+            t1_f, t2_f = float(t1), float(t2)
+            if pd.isna(ltp):
+                return round(t1_f, 2), round(t2_f, 2)
+            w_bull = bool(row.get("Weekly_Fib_Exp_Bull", False))
+            w_bear = bool(row.get("Weekly_Fib_Exp_Bear", False))
+            if reg_is_bull and not w_bear:
+                is_bull_9 = True
+            elif reg_is_bear and not w_bull:
+                is_bull_9 = False
+            elif w_bull and not w_bear:
+                is_bull_9 = True
+            elif w_bear and not w_bull:
+                is_bull_9 = False
+            else:
+                is_bull_9 = (chg >= 0.0) if chg != 0.0 else (t1_f >= ltp)
+            return _apply_daily_swing_floor(t1_f, t2_f, is_bull_9)
 
     # Determine direction by category
     if category_num == 1:
@@ -1387,13 +1446,25 @@ def compute_live_targets_option1(
     elif category_num == 11:
         is_bull_dir = bool(row.get("Is_Long_Buildup_2D", False)) or not bool(row.get("Is_Short_Buildup_2D", False))
     elif category_num == 12:
-        sq_bear = bool(row.get("BB_KC_Bear_Fire_D", False))
-        sq_bull = bool(row.get("BB_KC_Long_Fire_D", False))
-        is_bull_dir = False if (sq_bear and not sq_bull) else (True if sq_bull else (chg >= 0.0 if chg != 0.0 else (st_type != "Bearish")))
+        # Cat 12 is 14-Day Relative Strength Leaders (RS Alpha > 0%): Bullish RS outperformers unless Stage 4 Bear
+        rs_a = pd.to_numeric(row.get("RS_Alpha%", np.nan), errors="coerce")
+        if reg_is_bear:
+            is_bull_dir = False
+        elif pd.notna(rs_a):
+            is_bull_dir = float(rs_a) >= 0.0
+        else:
+            is_bull_dir = True
     elif category_num == 13:
-        is_bull_dir = (chg >= 0.0) if chg != 0.0 else (st_type != "Bearish")
+        # Cat 13 Coiled Spring: respect Stage 2 / Stage 4 regime & Coiled_Spring_Tag before intraday Chg% tick
+        cs_tag_s = str(row.get("Coiled_Spring_Tag", "") or "")
+        if "Bull" in cs_tag_s or reg_is_bull:
+            is_bull_dir = True
+        elif "Bear" in cs_tag_s or reg_is_bear:
+            is_bull_dir = False
+        else:
+            is_bull_dir = (chg >= 0.0) if chg != 0.0 else (st_type != "Bearish")
     else:
-        is_bull_dir = (st_type == "Bullish") if st_type in ("Bullish", "Bearish") else (chg >= 0.0)
+        is_bull_dir = True if reg_is_bull else (False if reg_is_bear else ((st_type == "Bullish") if st_type in ("Bullish", "Bearish") else (chg >= 0.0)))
 
     # Multi-day positional categories (8, 10, 11, 12, 13) use daily swing range when available
     if category_num in (8, 10, 11, 12, 13) and df_d is not None and len(df_d) >= 15:
